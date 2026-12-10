@@ -148,7 +148,7 @@ Three layers, in increasing order of how much they actually prove:
      doing this. See "Bugs found and fixed" below.
    - `run-retention-time.sh` is not a container itest like the sixteen
      above: it runs `internal/engine`'s `TestForgetKeepDailyTimeBased`
-     (build-tag `integration`) inside a throwaway `golang:1.25` + `restic`
+     (build-tag `integration`) inside a throwaway `golang:1.26` + `restic`
      container, seeding a repository with snapshots at controlled synthetic
      times via `restic backup --time` and exercising the real
      `engine.Restic.Forget` code path with `RetentionPolicy{Daily: 3}`. See
@@ -156,7 +156,7 @@ Three layers, in increasing order of how much they actually prove:
      proves and does not.
    - `run-ensurerepo-guard.sh` is also an engine-level test, not a container
      itest: it runs `internal/engine`'s `TestEnsureRepoGuard` (build-tag
-     `integration`) inside a throwaway `golang:1.25` + `restic` container,
+     `integration`) inside a throwaway `golang:1.26` + `restic` container,
      driving `engine.Restic.EnsureRepo` against a real restic repository to
      prove both branches of the auto-init guard (`Repo.GuardInit`): a
      genuinely new service auto-initializes, while a service whose guard

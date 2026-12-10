@@ -18,7 +18,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.14'
+          go-version: '1.26.11'
 
       - name: Build
         run: go build ./...
@@ -28,6 +28,9 @@ jobs:
 
       - name: Test
         run: go test ./...
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
 
       # Enforceability layer (Testing Standard, task #552): skip budget,
       # wiring-package coverage floor, deadcode, and the docs/TESTING.md

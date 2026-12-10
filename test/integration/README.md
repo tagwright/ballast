@@ -93,7 +93,7 @@ each proving a different path:
   `ssh` binary) — see docs/TESTING.md's "Bugs found and fixed".
 - **`run-retention-time.sh`** — not a container itest like the sixteen
   above: it runs `internal/engine`'s `TestForgetKeepDailyTimeBased`
-  (build-tag `integration`) inside a throwaway `golang:1.25` + `restic`
+  (build-tag `integration`) inside a throwaway `golang:1.26` + `restic`
   container, seeding a repository with snapshots at controlled synthetic
   times via `restic backup --time` and exercising the real
   `engine.Restic.Forget` with a `keep-daily` policy — the one thing no
