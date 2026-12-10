@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/tagwright/ballast/internal/config"
+	"github.com/tagwright/ballast/internal/safename"
 	"github.com/tagwright/core/runtime"
 )
 
@@ -181,6 +182,20 @@ func mergeExcludes(global, perService []string) []string {
 // validate enforces the grammar's cross-field rules that discovery, not the
 // orchestrator, is responsible for rejecting up front.
 func validate(spec *BackupSpec, cfg *config.Config) error {
+	// Label values that are joined into paths: the service name and the
+	// password-secret name are single names (no "/" and no ".."), and
+	// repo.path is a sub-path that may hold "/" but no ".." segment.
+	if err := safename.Name(spec.Service); err != nil {
+		return fmt.Errorf("discovery: service %q: invalid service name (ballast.name): %w", spec.Service, err)
+	}
+	if err := safename.RelPath(spec.RepoPath); err != nil {
+		return fmt.Errorf("discovery: service %q: invalid ballast.repo.path: %w", spec.Service, err)
+	}
+	if spec.PasswordSecret != "" {
+		if err := safename.Name(spec.PasswordSecret); err != nil {
+			return fmt.Errorf("discovery: service %q: invalid ballast.password-secret: %w", spec.Service, err)
+		}
+	}
 	if spec.Stop && len(spec.Streams) > 0 {
 		return fmt.Errorf("discovery: service %q: stop=true is incompatible with stream backups", spec.Service)
 	}

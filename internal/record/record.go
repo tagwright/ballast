@@ -21,6 +21,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/tagwright/ballast/internal/safename"
 )
 
 // RecordType is the discriminator every run record carries.
@@ -181,6 +183,9 @@ func CountSuccessfulRuns(stateDir, service string) (int, error) {
 // Write persists r under stateDir/runs/<service>/<run_id>.json and returns the
 // path it wrote. Parent directories are created as needed.
 func Write(stateDir string, r *Run) (string, error) {
+	if err := safename.Name(r.Service); err != nil {
+		return "", fmt.Errorf("record: invalid service name: %w", err)
+	}
 	dir := filepath.Join(stateDir, "runs", r.Service)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("record: create dir %q: %w", dir, err)

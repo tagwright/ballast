@@ -151,3 +151,39 @@ func TestDiscoverVolumesTokenMatchingNothingWarns(t *testing.T) {
 		t.Errorf("warned about a token that matched: %q", joined)
 	}
 }
+
+// TestDiscoverRejectsUnsafePathLabels: ballast.name and ballast.password-secret
+// are single names and ballast.repo.path is a sub-path. Each is joined into a
+// filesystem path or repository URL, so a ".." segment (or a "/" in a single
+// name) is rejected at discovery.
+func TestDiscoverRejectsUnsafePathLabels(t *testing.T) {
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	cases := []struct {
+		label, value string
+		reject       bool
+	}{
+		{"ballast.name", "../../etc", true},
+		{"ballast.name", "a/b", true},
+		{"ballast.name", "..", true},
+		{"ballast.name", "photos-db", false},
+		{"ballast.repo.path", "../other", true},
+		{"ballast.repo.path", "a/../../b", true},
+		{"ballast.repo.path", "team/photos", false},
+		{"ballast.password-secret", "../../etc/passwd", true},
+		{"ballast.password-secret", "a/b", true},
+		{"ballast.password-secret", "photos-pw", false},
+	}
+	for _, tc := range cases {
+		c := runtime.Container{ID: "c1", Name: "app", Labels: map[string]string{"ballast.enable": "true", tc.label: tc.value}}
+		_, _, err := Discover(c, cfg)
+		if tc.reject && err == nil {
+			t.Errorf("%s=%q accepted, want rejected", tc.label, tc.value)
+		}
+		if !tc.reject && err != nil {
+			t.Errorf("%s=%q rejected: %v", tc.label, tc.value, err)
+		}
+	}
+}

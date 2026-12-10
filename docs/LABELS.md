@@ -33,10 +33,10 @@ precedence between the two.
 | Label | Type | Default | Description |
 |---|---|---|---|
 | `enable` | bool | `false` | Opts the service in. Every other label is ignored unless this is `true`. |
-| `name` | string | compose service name, else container name | Pins the identity used for service naming, repository path, and the master-key-derived repo password. Set this before renaming a service if you want to keep its backup history; see [docs/RECOVERY.md](RECOVERY.md). |
+| `name` | string | compose service name, else container name | Pins the identity used for service naming, repository path, and the master-key-derived repo password. Set this before renaming a service if you want to keep its backup history; see [docs/RECOVERY.md](RECOVERY.md). A single name: it may not contain `/` or `\`, and may not be `.` or `..`. |
 | `repo` | string | `default_destination` from `ballast.yml` | Selects a destination by name from the `destinations` map in `ballast.yml`. |
-| `repo.path` | string | resolved service name | Sub-path within the destination's repository namespace. |
-| `password-secret` | string (secret name) | unset | Names a secret holding this service's repository password directly, bypassing master-key derivation. |
+| `repo.path` | string | resolved service name | Sub-path within the destination's repository namespace. `/` is allowed inside it, but a `..` segment is rejected. |
+| `password-secret` | string (secret name) | unset | Names a secret holding this service's repository password directly, bypassing master-key derivation. A single name, with the same rule as `name`. |
 | `volumes` | CSV of tokens, or `none` | all eligible mounts | Restricts filesystem discovery to the listed mounts. A bare token matches a named volume's name; a token starting with `/` matches a mount's container-side destination. `none` disables filesystem backup for this service entirely (streams and hooks still run). |
 | `volumes.exclude` | CSV of tokens | none excluded | Same token grammar as `volumes`, but drops matches instead of selecting them. Applied after `volumes` narrows the set. |
 | `exclude` | CSV of restic glob patterns | none | Paths to exclude from the backup. Mutually exclusive with `exclude.<n>`; setting both is a validation error. |

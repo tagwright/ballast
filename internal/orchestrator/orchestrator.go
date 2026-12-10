@@ -26,6 +26,7 @@ import (
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/record"
+	"github.com/tagwright/ballast/internal/safename"
 	"github.com/tagwright/ballast/internal/secret"
 	"github.com/tagwright/ballast/internal/ulid"
 	"github.com/tagwright/core/runtime"
@@ -213,6 +214,17 @@ func BuildRepo(spec *discovery.BackupSpec, cfg *config.Config, resolver secret.R
 
 	passwordSecret := spec.PasswordSecret
 	service := spec.Service
+	if err := safename.Name(service); err != nil {
+		return engine.Repo{}, fmt.Errorf("orchestrator: invalid service name: %w", err)
+	}
+	if err := safename.RelPath(spec.RepoPath); err != nil {
+		return engine.Repo{}, fmt.Errorf("orchestrator: invalid repo path: %w", err)
+	}
+	if spec.PasswordSecret != "" {
+		if err := safename.Name(spec.PasswordSecret); err != nil {
+			return engine.Repo{}, fmt.Errorf("orchestrator: invalid password secret name: %w", err)
+		}
+	}
 	password := func() (string, error) {
 		if passwordSecret != "" {
 			return resolver(passwordSecret)

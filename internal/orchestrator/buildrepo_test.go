@@ -57,3 +57,25 @@ func TestBuildRepoUnknownDestinationListsConfigured(t *testing.T) {
 		t.Errorf("error %q used the empty-config phrasing for a non-empty config", msg)
 	}
 }
+
+// TestBuildRepoRejectsUnsafeLabelPaths: RepoPath is joined onto the
+// destination URL and PasswordSecret names a file under the secrets dir, so a
+// traversing value is refused before any repo is built.
+func TestBuildRepoRejectsUnsafeLabelPaths(t *testing.T) {
+	cfg := &config.Config{Destinations: map[string]config.Destination{"local": {URL: "/repos"}}}
+	bad := []*discovery.BackupSpec{
+		{Service: "svc", Destination: "local", RepoPath: "../other"},
+		{Service: "svc", Destination: "local", RepoPath: "a/../../b"},
+		{Service: "svc", Destination: "local", RepoPath: "svc", PasswordSecret: "../x"},
+		{Service: "../svc", Destination: "local", RepoPath: "svc"},
+	}
+	for _, spec := range bad {
+		if _, err := BuildRepo(spec, cfg, noopResolver); err == nil {
+			t.Errorf("BuildRepo accepted %+v", *spec)
+		}
+	}
+	ok := &discovery.BackupSpec{Service: "svc", Destination: "local", RepoPath: "team/svc", PasswordSecret: "svc-pw"}
+	if _, err := BuildRepo(ok, cfg, noopResolver); err != nil {
+		t.Errorf("BuildRepo rejected a valid spec: %v", err)
+	}
+}

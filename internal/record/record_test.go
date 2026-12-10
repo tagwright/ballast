@@ -100,3 +100,18 @@ func TestCountSuccessfulRuns_SkipsUnparseableAndNonJSON(t *testing.T) {
 		t.Errorf("count = %d, want 1 (corrupt and non-json entries skipped)", n)
 	}
 }
+
+// TestWriteRejectsTraversingService: Write joins the service name into a path
+// under the state dir, so a name that climbs out of it must be refused.
+func TestWriteRejectsTraversingService(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(root, "state")
+	for _, svc := range []string{"../escape", "a/b", ".."} {
+		if _, err := Write(state, &Run{Service: svc, RunID: "r1"}); err == nil {
+			t.Errorf("Write accepted service %q", svc)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "escape")); err == nil {
+		t.Error("Write created a directory outside the state dir")
+	}
+}

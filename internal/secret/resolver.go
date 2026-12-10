@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/tagwright/ballast/internal/safename"
 )
 
 // DefaultSecretsDir is used when a caller does not set BALLAST_SECRETS_DIR
@@ -55,6 +57,10 @@ func FileEnvResolver(secretsDir string) Resolver {
 	return func(name string) (string, error) {
 		if name == "" {
 			return "", fmt.Errorf("secret: empty secret name")
+		}
+
+		if err := safename.Name(name); err != nil {
+			return "", fmt.Errorf("secret: invalid secret name: %w", err)
 		}
 
 		path := filepath.Join(secretsDir, name)
