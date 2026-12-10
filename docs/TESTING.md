@@ -45,7 +45,7 @@ Three layers, in increasing order of how much they actually prove:
      path: a real Postgres container, a `ballast.stream.db.*` labeled dump,
      restore, and a failure-path check that a bogus dump command leaves no
      snapshot behind.
-   - `run-s3.sh`: the restic S3 backend against a local MinIO standing in
+   - `run-s3.sh`: the restic S3 backend against a local SeaweedFS S3 gateway standing in
      for Cloudflare R2 (see the R2 note below), including the
      `destination.env` → child-process-env → restic credential path.
    - `run-retention.sh`: forces five real backups of a `ballast.retention.
@@ -282,8 +282,8 @@ Categories, precisely:
 | Label discovery / parsing (`internal/discovery`) | **Unit-tested + Integration-proven** | Unit: default host-roots merge, `ballast.notify.*` labels including the `tagwright.backup.*` alias, the prefix-conflict error carrying a usable spec (`TestDiscoverPrefixConflictReturnsSpecAlongsideError`), and the global `exclude` list merging with a service's own (`TestDiscoverGlobalExcludeMergesWithLabel`). Integration: `ballast.enable`, `ballast.repo`, `ballast.volumes=none`, and `ballast.stream.<id>.*` end to end (`run-stream.sh`); named-volume mount discovery (`run.sh`, `run-s3.sh`); `ballast.volumes`/`ballast.volumes.exclude` narrowing, `ballast.exclude`, and `ballast.exclude-caches` (`run-volumes.sh`); `ballast.name` service-identity override and the duplicate-service-name rejection rule (`run-dupe.sh`); the `tagwright.backup.*` alias end to end including `tags` and `retention.last` (`run-alias.sh`); the `ballast.*`/`tagwright.backup.*` conflict-rejection rule via both the daemon and the CLI (`run-conflict.sh`); `ballast.password-secret` (`run-password-secret.sh`); and `ballast.repo.path` (`run-repo-path.sh`). Still not covered by any test: individual `retention.hourly`/`.weekly`/`.monthly`/`.yearly`/`.within`/`.keep-tags` label parsing beyond `retention.last` (`retention.daily`'s *outcome* is proven, but not from a label -- see the retention rows above), and the indexed `exclude.<n>` escape hatch (only the CSV `exclude` form has run). |
 | Stream / DB-dump path (exec → `restic backup --stdin`) | **Integration-proven** | `run-stream.sh`: a real Postgres `pg_dump` piped through docker exec into restic, restored, and diffed against the original schema + canary row. Also proves the `BALLAST_ENABLE_EXEC` gate and `stream=<id>` snapshot tagging. |
 | Stream dump failure path | **Integration-proven** | `run-stream.sh`: a bogus `stream.<id>.command` (`false`) makes the backup abort with a non-zero exit and leaves **no snapshot** behind. This was not true before this test suite found it. See the "Bug found and fixed" section below. |
-| S3 backend + credential passing | **Integration-proven (via MinIO)** | `run-s3.sh`: a local MinIO stands in for the S3-compatible endpoint; the destination's `env` map resolves through the same secret → child-process-env → restic path a real S3-compatible destination uses, and the backup, snapshot listing, and restore all work against it, with objects confirmed present in the bucket. |
-| Real Cloudflare R2 | **Not yet tested (requires operator credentials)** | R2 is just an S3-compatible endpoint from restic's point of view; MinIO exercises the identical code path (`internal/engine/restic.go`'s `childEnv`, the `s3:` URL scheme, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env). What MinIO cannot prove: R2-specific network/auth behavior (real TLS endpoint, real R2 account restrictions, R2's actual latency/throughput characteristics). Someone with real R2 credentials should run a manual backup/restore against a throwaway R2 bucket before depending on this in production. |
+| S3 backend + credential passing | **Integration-proven (via SeaweedFS)** | `run-s3.sh`: a local SeaweedFS S3 gateway stands in for the S3-compatible endpoint; the destination's `env` map resolves through the same secret → child-process-env → restic path a real S3-compatible destination uses, and the backup, snapshot listing, and restore all work against it, with objects confirmed present in the bucket. |
+| Real Cloudflare R2 | **Not yet tested (requires operator credentials)** | R2 is just an S3-compatible endpoint from restic's point of view; SeaweedFS exercises the identical code path (`internal/engine/restic.go`'s `childEnv`, the `s3:` URL scheme, `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY` env). What a local S3 server cannot prove: R2-specific network/auth behavior (real TLS endpoint, real R2 account restrictions, R2's actual latency/throughput characteristics). Someone with real R2 credentials should run a manual backup/restore against a throwaway R2 bucket before depending on this in production. |
 | SFTP backend | **Integration-proven** | `run-sftp.sh`: a throwaway `atmoz/sftp` server, key-based auth via a fresh itest-only Ed25519 keypair, `strict host-key checking disabled` (a real deployment should pin the real server's host key instead -- this is a throwaway itest server whose host key is regenerated every run). Found and fixed a real production gap: the shipped image had no `ssh` binary, and restic's sftp backend execs one to open the connection -- an `sftp:` destination was accepted as config but every operation against it would have failed with "executable file not found in $PATH". See "SFTP backend needs an ssh client, fixed" below. |
 | `ballast.password-secret` override | **Integration-proven** | `run-password-secret.sh`: a real backup + restore round-trips through a service's named secret, and -- the part a mere round-trip can't prove, since it would also pass if the override silently did nothing -- direct `restic` invocations (same binary Ballast bundles) confirm the master-key-derived password (`ballast key`) does **not** open the repository while the named secret's own value does. |
 | `ballast.repo.path` override | **Integration-proven** | `run-repo-path.sh`: a real backup lands at the overridden sub-path on the host-visible repos directory (a real restic `config` object found there) and explicitly does **not** exist at the default, un-overridden service-name path; restore round-trips through the same override. |
@@ -509,9 +509,21 @@ pins this at the unit level (the adapter and its test moved to core with the
 drop of ballast's embedded `pkg/runtime`); `run-podman.sh`'s final step
 reproduces the live scenario end to end against a real socket.
 
+## Running the harness in a throwaway dind
+
+Start the daemon with
+`docker run -d --name ballast-dind --privileged --label autogatus.enable=false --memory 4g --memory-swap 4g -e DOCKER_TLS_CERTDIR= -v ballast-dind-target:/var/lib/docker docker:dind`
+(create the volume with `--label org.techgaud.reap=ttl` so it is reused and
+reaped). `docker:dind` exports `DOCKER_HOST=tcp://docker:2375`, so run inner
+commands as `docker exec -e DOCKER_HOST=unix:///var/run/docker.sock ballast-dind ...`.
+Install the scripts' needs with `apk add --no-cache bash openssl`, stream the
+tree in with `tar --exclude=.git -cf - . | docker exec -i ballast-dind tar -xf - -C /w/ballast`,
+then run it with `docker exec -w /w/ballast ballast-dind bash test/integration/run-s3.sh` (or `run-all.sh`).
+The scripts bind-mount the dind's own socket, never the host's.
+
 ## What's still unproven, bluntly
 
-- **Real R2.** MinIO proves the code path; it does not prove R2 itself. Run
+- **Real R2.** The local S3 server proves the code path; it does not prove R2 itself. Run
   a manual backup/restore against a throwaway R2 bucket before trusting a
   production R2 destination.
 - **Time-based retention beyond `keep-daily`** (`keep-hourly`/

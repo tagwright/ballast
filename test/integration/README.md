@@ -15,9 +15,9 @@ each proving a different path:
   `ballast.stream.db.*` labeled dump gated by `BALLAST_ENABLE_EXEC`,
   restore, byte-diff against the original dump, and a failure-path check
   (a bogus dump command must leave no snapshot behind).
-- **`run-s3.sh`** — the restic S3 backend against a local MinIO standing in
+- **`run-s3.sh`** — the restic S3 backend against a local SeaweedFS S3 gateway standing in
   for Cloudflare R2 (an S3-compatible endpoint, same code path): a user
-  network, a throwaway MinIO server and bucket, a labeled service backed
+  network, a throwaway SeaweedFS S3 server and bucket, a labeled service backed
   up to it, confirming objects land in the bucket and the restore
   byte-matches.
 - **`run-retention.sh`** — retention (`Forget`), prune, and check: a
@@ -144,7 +144,7 @@ are gitignored so they never land in the repo regardless.
 bash test/integration/run.sh              # fs backup, snapshots, restore, daemon smoke test
 bash test/integration/run.sh --skip-daemon # skip the daemon step (faster iteration)
 bash test/integration/run-stream.sh        # stream (exec-to-stdin) backup/restore + failure path
-bash test/integration/run-s3.sh            # S3 (MinIO) backup/restore
+bash test/integration/run-s3.sh            # S3 (SeaweedFS) backup/restore
 bash test/integration/run-retention.sh     # keep-last retention, prune, check
 bash test/integration/run-hooks.sh         # exec.pre/exec.post hooks + failure path
 bash test/integration/run-stop.sh          # ballast.stop stop-for-consistency + discovery rejection
@@ -188,12 +188,12 @@ already prints in full.
   `conflict.itest.yml`, `password-secret.itest.yml`, `repo-path.itest.yml`,
   `sftp.itest.yml`, `podman.itest.yml` — committed. Minimal configs for each script: one
   destination each (`local` for all but `run-s3.sh`, which points
-  `s3test` at the MinIO container, and `run-sftp.sh`, which points `sftp`
+  `s3test` at the S3 server container, and `run-sftp.sh`, which points `sftp`
   at the atmoz/sftp container). None configure `notifications` except
   `notify.itest.yml`, whose whole point is exercising that config path
   against a real ntfy server; everywhere else the notifier falls back to
   beacon's built-in `log` channel and needs no secrets beyond the master
-  key (and, for `run-s3.sh`, the MinIO credentials; `run-sftp.sh` needs no
+  key (and, for `run-s3.sh`, the S3 credentials; `run-sftp.sh` needs no
   destination secrets at all, since its auth goes through a mounted SSH
   key, not a Ballast-resolved credential).
   `stream.itest.yml`/`hooks.itest.yml` are the ones that need
@@ -227,7 +227,7 @@ already prints in full.
   isolation from the Docker-adapter suites). A fresh `openssl rand -base64
   32` master key, generated once and reused across runs.
 - `secrets-s3/` — generated, gitignored. `run-s3.sh`'s own master key plus
-  `r2-access-key-id`/`r2-secret-access-key` (the MinIO root credentials,
+  `r2-access-key-id`/`r2-secret-access-key` (the S3 server credentials,
   named after the real R2 secret names so the destination config exercises
   the exact same secret-name wiring a real R2 destination uses).
 - `secrets-password-secret/` — generated, gitignored. `run-password-secret.sh`'s
@@ -248,7 +248,7 @@ already prints in full.
   `restore-repo-path/`, `restore-sftp/`, `repos-podman/`, `restore-podman/`
   — generated, gitignored. The restic
   repositories and restore targets for each script's run (`run-s3.sh`
-  writes to MinIO and `run-sftp.sh` writes to the SFTP server, neither a
+  writes to the S3 server and `run-sftp.sh` writes to the SFTP server, neither a
   local repo path, so neither has a `repos-*/`; `run-retention.sh`,
   `run-notify.sh`, `run-watch.sh`, `run-dupe.sh`, and `run-conflict.sh`
   never restore into a local directory, so none of them has a

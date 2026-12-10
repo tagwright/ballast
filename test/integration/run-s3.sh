@@ -3,17 +3,17 @@
 # Copyright (C) 2026 techgaud
 #
 # Ballast S3 object-storage backend integration test: proves the restic S3
-# code path against a local MinIO standing in for Cloudflare R2 (real R2 is
+# code path against a local SeaweedFS S3 gateway standing in for Cloudflare R2 (real R2 is
 # out of scope here, no credentials, and R2 is just an S3-compatible
 # endpoint restic talks to the same way). It exercises the identical
 # destination.env -> child-process-env -> restic S3 credential path a real
 # R2 destination uses.
 #
-# It creates a user network, starts a throwaway MinIO server on it, creates
+# It creates a user network, starts a throwaway SeaweedFS S3 server on it, creates
 # a bucket, starts a throwaway labeled service (busybox with canary data in
 # a volume, ballast.repo=s3test), runs ballast backup/restore attached to
-# that network so it resolves the MinIO container by name, confirms objects
-# landed in the MinIO bucket, and diffs the restored canary against the
+# that network so it resolves the S3 container by name, confirms objects
+# landed in the bucket, and diffs the restored canary against the
 # original.
 #
 # Every Docker object this script creates is named with the prefix
@@ -38,7 +38,7 @@ for arg in "$@"; do
 done
 
 NET=ballast-itest-net
-MINIO=ballast-itest-minio
+S3SRV=ballast-itest-s3srv
 SVC=ballast-itest-s3-svc
 VOL=ballast-itest-s3-data
 IMAGE=ballast:itest
@@ -46,9 +46,23 @@ CFG="$HARNESS_DIR/s3.itest.yml"
 SECRETS="$HARNESS_DIR/secrets-s3"
 RESTORE="$HARNESS_DIR/restore-s3"
 
-MINIO_ROOT_USER=itestkey
-MINIO_ROOT_PASSWORD=itestsecret123
+# Both images are pinned by digest. The tags are what the digests were pulled
+# as. The MinIO images this test first used (minio/minio, minio/mc) are no
+# longer published, so SeaweedFS serves S3 and the AWS CLI makes the bucket
+# and lists it.
+S3_IMAGE=chrislusf/seaweedfs@sha256:ac75168c58bd25cb9a01ae7e41647373c53a20894ed5696f3aa2d17f12a29e6f   # chrislusf/seaweedfs:latest
+CLI_IMAGE=amazon/aws-cli@sha256:79f6b42c51f4a3666db5f387a68c997e68910d2f1224183381cf6f39e947bbb9   # amazon/aws-cli:latest
+S3_PORT=8333
+S3_ACCESS_KEY=itestkey
+S3_SECRET_KEY=itestsecret123
 BUCKET=ballast-itest
+
+aws() {
+  docker run --rm --network "$NET" --entrypoint aws \
+    -e AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY" -e AWS_SECRET_ACCESS_KEY="$S3_SECRET_KEY" \
+    -e AWS_DEFAULT_REGION=us-east-1 "$CLI_IMAGE" \
+    --endpoint-url "http://$S3SRV:$S3_PORT" "$@"
+}
 
 log() { printf '\n=== %s ===\n' "$1"; }
 
@@ -59,7 +73,7 @@ cleanup() {
   fi
   log "cleanup"
   docker rm -f "$SVC" >/dev/null 2>&1 || true
-  docker rm -f "$MINIO" >/dev/null 2>&1 || true
+  docker rm -f "$S3SRV" >/dev/null 2>&1 || true
   docker volume rm "$VOL" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   rm -rf "${RESTORE:?}"/* 2>/dev/null || true
@@ -86,34 +100,32 @@ if [ ! -s "$SECRETS/repo-master-key" ]; then
   log "generating repo-master-key"
   openssl rand -base64 32 > "$SECRETS/repo-master-key"
 fi
-printf '%s' "$MINIO_ROOT_USER" > "$SECRETS/r2-access-key-id"
-printf '%s' "$MINIO_ROOT_PASSWORD" > "$SECRETS/r2-secret-access-key"
+printf '%s' "$S3_ACCESS_KEY" > "$SECRETS/r2-access-key-id"
+printf '%s' "$S3_SECRET_KEY" > "$SECRETS/r2-secret-access-key"
 
 # --- build ---------------------------------------------------------------
 
 log "building $IMAGE"
 docker build -f "$REPO_ROOT/Dockerfile" -t "$IMAGE" "$REPO_ROOT"
 
-# --- network + MinIO ---------------------------------------------------------
+# --- network + S3 server ---------------------------------------------------
 
 log "creating $NET"
 docker network rm "$NET" >/dev/null 2>&1 || true
 docker network create "$NET" >/dev/null
 
-log "starting $MINIO"
-docker rm -f "$MINIO" >/dev/null 2>&1 || true
-docker run -d --name "$MINIO" \
+log "starting $S3SRV"
+docker rm -f "$S3SRV" >/dev/null 2>&1 || true
+docker run -d --name "$S3SRV" \
   --network "$NET" \
-  -e MINIO_ROOT_USER="$MINIO_ROOT_USER" \
-  -e MINIO_ROOT_PASSWORD="$MINIO_ROOT_PASSWORD" \
-  minio/minio server /data
+  -e AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY" \
+  -e AWS_SECRET_ACCESS_KEY="$S3_SECRET_KEY" \
+  "$S3_IMAGE" server -s3 -dir=/data
 
 log "creating bucket $BUCKET"
 ready=0
 for i in $(seq 1 60); do
-  if docker run --rm --network "$NET" --entrypoint sh minio/mc \
-      -c "mc alias set itest http://$MINIO:9000 $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD >/dev/null 2>&1 && mc mb itest/$BUCKET" \
-      >/dev/null 2>&1; then
+  if aws s3 mb "s3://$BUCKET" >/dev/null 2>&1; then
     echo "bucket ready after ${i}s"
     ready=1
     break
@@ -121,8 +133,8 @@ for i in $(seq 1 60); do
   sleep 1
 done
 if [ "$ready" -ne 1 ]; then
-  echo "FAIL: MinIO did not become ready / bucket creation failed in time" >&2
-  docker logs "$MINIO" 2>&1 | tail -40
+  echo "FAIL: the S3 server did not become ready / bucket creation failed in time" >&2
+  docker logs "$S3SRV" 2>&1 | tail -40
   exit 1
 fi
 
@@ -154,21 +166,19 @@ ballast() {
 
 # --- backup ------------------------------------------------------------------
 
-log "ballast backup $SVC (destination s3test / MinIO)"
+log "ballast backup $SVC (destination s3test / SeaweedFS S3)"
 ballast backup "$SVC"
 
-# --- confirm objects landed in the MinIO bucket -------------------------------
+# --- confirm objects landed in the the bucket -------------------------------
 
-log "checking MinIO bucket for objects"
-OBJ_COUNT="$(docker run --rm --network "$NET" --entrypoint sh minio/mc \
-  -c "mc alias set itest http://$MINIO:9000 $MINIO_ROOT_USER $MINIO_ROOT_PASSWORD >/dev/null 2>&1 && mc ls --recursive itest/$BUCKET" \
-  | grep -c . || true)"
+log "checking the bucket for objects"
+OBJ_COUNT="$(aws s3 ls --recursive "s3://$BUCKET" | grep -c . || true)"
 echo "objects in bucket: $OBJ_COUNT"
 if [ "$OBJ_COUNT" -eq 0 ]; then
-  echo "FAIL: no objects found in MinIO bucket $BUCKET after backup" >&2
+  echo "FAIL: no objects found in the bucket $BUCKET after backup" >&2
   exit 1
 fi
-echo "PASS: backup wrote objects into the MinIO bucket"
+echo "PASS: backup wrote objects into the bucket"
 
 # --- snapshots ---------------------------------------------------------------
 
@@ -199,6 +209,6 @@ if [ "$ORIGINAL_CANARY" != "$RESTORED_CANARY" ]; then
   echo "FAIL: restored canary does not match the original" >&2
   exit 1
 fi
-echo "PASS: restored canary byte-matches the original, from the S3 (MinIO) backend"
+echo "PASS: restored canary byte-matches the original, from the S3 (SeaweedFS) backend"
 
 log "done"
