@@ -139,9 +139,9 @@ func remainingTimeout(ctx context.Context) time.Duration {
 }
 
 // expectMatches reports whether the probe's (trimmed) stdout satisfies expect.
-// expect is treated as a regular expression when it compiles as one (the
-// documented and common case, e.g. "^[1-9][0-9]*$"), and as a plain substring
-// otherwise, so a literal that happens not to be valid regex still works.
+// A bare expect is a literal substring. An expect with the "re:" prefix is a
+// regular expression (e.g. "re:^[1-9][0-9]*$"); one that does not compile
+// matches nothing.
 func expectMatches(expect, stdout string) bool {
 	s := strings.TrimSpace(stdout)
 	// #519: regex is opt-in via a "re:" prefix; a bare expect is a LITERAL

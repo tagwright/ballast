@@ -2,7 +2,7 @@
 #
 #   docker build -t ghcr.io/tagwright/ballast:dev .
 #
-# beacon is consumed as a published module (github.com/tagwright/beacon).
+# courier is consumed as a published module (github.com/tagwright/courier).
 # GOPRIVATE makes the build fetch tagwright's own modules directly from their
 # source rather than through the public module proxy; go.sum still verifies
 # their integrity.

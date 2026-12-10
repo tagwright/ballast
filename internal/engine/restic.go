@@ -366,8 +366,8 @@ type runResult struct {
 }
 
 // resticError describes a restic invocation that exited non-zero. Its
-// message includes the restic subcommand, its exit code, and a truncated
-// tail of stderr; it never includes the repository password, which restic
+// message includes the restic subcommand, its exit code, and the head of
+// stderr, truncated to a cap; it never includes the repository password, which restic
 // only ever receives via a 0600 temp file, not argv and not a log line.
 type resticError struct {
 	command  string
@@ -388,7 +388,7 @@ func (e *resticError) Unwrap() error { return e.cause }
 // run executes `restic <args...>` against repo. stdin, if non-nil, is piped
 // to the child's standard input (used for streamed backups). Stdout and
 // stderr are captured separately; a non-zero exit produces a *resticError
-// carrying the exit code and a truncated tail of stderr.
+// carrying the exit code and the head of stderr, truncated to a cap.
 func (r *Restic) run(ctx context.Context, repo Repo, stdin io.Reader, args ...string) (runResult, error) {
 	env, cleanup, err := r.childEnv(repo)
 	if err != nil {
@@ -519,7 +519,8 @@ func mergeEnv(base []string, overrides map[string]string, strip []string) []stri
 }
 
 // truncateOutput trims surrounding whitespace from b and caps it at max
-// bytes, so a large stderr blob can't blow up an error message.
+// bytes, keeping the head and dropping the rest, so a large stderr blob
+// can't blow up an error message.
 func truncateOutput(b []byte, max int) string {
 	s := strings.TrimSpace(string(b))
 	if len(s) > max {
