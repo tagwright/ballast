@@ -5,6 +5,7 @@ package discovery
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/tagwright/ballast/internal/config"
@@ -117,4 +118,36 @@ func writeTempConfig(t *testing.T, contents string) string {
 		t.Fatalf("write temp config: %v", err)
 	}
 	return path
+}
+
+// TestDiscoverVolumesTokenMatchingNothingWarns: a ballast.volumes token that
+// selects no mount silently produced zero paths. It must warn, naming the
+// container and the token.
+func TestDiscoverVolumesTokenMatchingNothingWarns(t *testing.T) {
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	c := runtime.Container{
+		ID:     "c1",
+		Name:   "app",
+		Labels: map[string]string{"ballast.enable": "true", "ballast.volumes": "dta,/nope"},
+		Mounts: []runtime.Mount{{
+			Type: runtime.MountVolume, Name: "data",
+			Source: "/var/lib/docker/volumes/data/_data", Destination: "/data",
+		}},
+	}
+	spec, warnings, _ := Discover(c, cfg)
+	if spec == nil || len(spec.Paths) != 0 {
+		t.Fatalf("want a spec with no paths, got %+v", spec)
+	}
+	joined := strings.Join(warnings, "\n")
+	for _, want := range []string{"app", `"dta"`, `"/nope"`} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("warnings %q missing %q", joined, want)
+		}
+	}
+	if strings.Contains(joined, `"data"`) {
+		t.Errorf("warned about a token that matched: %q", joined)
+	}
 }

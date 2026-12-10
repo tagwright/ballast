@@ -173,7 +173,15 @@ func resolveVolumes(c runtime.Container, norm map[string]string, cfg *config.Con
 
 	selected := eligible
 	if hasVolumes && strings.TrimSpace(volumesLabel) != "" {
-		selected = selectByTokens(eligible, splitCSV(volumesLabel))
+		tokens := splitCSV(volumesLabel)
+		selected = selectByTokens(eligible, tokens)
+		for _, t := range tokens {
+			if len(selectByTokens(eligible, []string{t})) == 0 {
+				warnings = append(warnings, fmt.Sprintf(
+					"ballast.volumes token %q on container %q matches no eligible mount",
+					t, c.Name))
+			}
+		}
 	}
 	selected = excludeByTokens(selected, splitCSV(norm["volumes.exclude"]))
 

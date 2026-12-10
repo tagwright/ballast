@@ -99,7 +99,7 @@ func buildRunRecord(spec *discovery.BackupSpec, d Deps, out *runOutcome, runErr 
 		// record reflects that as a non-success rather than claim a passing
 		// backup with a null snapshot, which the schema forbids under exit 0.
 		r.Exit = 1
-		s := "orchestrator: run produced no snapshot"
+		s := errNoSnapshot.Error()
 		r.Error = &s
 	default:
 		r.Exit = 0

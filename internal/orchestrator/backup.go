@@ -5,6 +5,7 @@ package orchestrator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,10 @@ import (
 	"github.com/tagwright/ballast/internal/manifest"
 	"github.com/tagwright/core/runtime"
 )
+
+// errNoSnapshot is the run error when neither the filesystem pass nor any
+// stream produced a snapshot. The run record carries the same text.
+var errNoSnapshot = errors.New("orchestrator: run produced no snapshot")
 
 // runBackupSteps runs the stop/backup/start portion of the lifecycle
 // (RunBackup's steps 4-7), then applies retention (step 8) if the backups
@@ -64,6 +69,12 @@ func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine
 			if serr != nil {
 				err = combine(err, fmt.Errorf("stream %q backup: %w", stream.ID, serr))
 			}
+		}
+		// A run with no filesystem snapshot and no stream snapshot backed
+		// nothing up (a service with no paths and no streams, for example).
+		// That is a failure, so the outcome, Health and the run record agree.
+		if err == nil && resolveSnapshotID(out) == "" {
+			err = errNoSnapshot
 		}
 		return err
 	}()

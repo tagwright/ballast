@@ -112,7 +112,7 @@ func selfHealDeps(resolver secret.Resolver) Deps {
 func TestRunBackup_MasterAbsentFailsLoudly_ThenSelfHeals(t *testing.T) {
 	secrets := newMutableSecrets() // master deliberately absent
 	deps := selfHealDeps(secrets.resolve)
-	spec := &discovery.BackupSpec{Service: "svc", Destination: "local", RepoPath: "svc"}
+	spec := &discovery.BackupSpec{Service: "svc", Destination: "local", RepoPath: "svc", Paths: []string{"/data"}}
 
 	// Run 1: master absent -> loud failure carrying the load error.
 	err := RunBackup(context.Background(), spec, deps)
