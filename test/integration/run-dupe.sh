@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast duplicate-service-name integration test: proves
 # internal/daemon/registry.go's register() duplicate-rejection rule against
 # a live daemon, not just the unit tests added alongside it in 4643aca. Two

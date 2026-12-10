@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast S3 object-storage backend integration test: proves the restic S3
 # code path against a local MinIO standing in for Cloudflare R2 (real R2 is
 # out of scope here, no credentials, and R2 is just an S3-compatible

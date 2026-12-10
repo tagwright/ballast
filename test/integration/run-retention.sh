@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast retention/forget/prune/check integration test: proves the
 # lifecycle paths run.sh, run-stream.sh, and run-s3.sh never exercised past
 # "the call didn't error" — that a retention policy actually keeps and

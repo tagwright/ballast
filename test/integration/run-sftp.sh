@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast SFTP destination integration test: proves an
 # "sftp:user@host:path" destination URL actually works end to end against a
 # real SFTP server, not just that restic's local and S3 backends do

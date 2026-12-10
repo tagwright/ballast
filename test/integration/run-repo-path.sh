@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast ballast.repo.path override integration test: proves a service's
 # repository actually lands at the labeled sub-path under its destination
 # (internal/orchestrator/backup.go's joinRepoURL), not at the default

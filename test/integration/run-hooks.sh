@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast exec pre/post hook integration test: the third real end-to-end
 # exercise of Ballast against a live Docker socket, proving
 # internal/orchestrator's runHook path (RunBackup steps 3 and 9), which

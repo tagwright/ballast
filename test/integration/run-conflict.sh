@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast ballast.*/tagwright.backup.* prefix-conflict integration test:
 # proves internal/discovery/labels.go's normalizeLabels conflict rule (the
 # same label suffix set to two different values under the two recognized

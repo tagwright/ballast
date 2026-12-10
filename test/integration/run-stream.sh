@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast stream (exec-to-restic-stdin) integration test: the second real
 # end-to-end exercise of Ballast against a live Docker socket, proving the
 # docker-exec-stdout-piped-into-restic-stdin path, the exec gate

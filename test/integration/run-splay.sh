@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast multiple-services / splay / concurrency integration test.
 #
 # The splay-slot-distinctness half of this claim (that a fleet of services

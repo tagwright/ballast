@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast multiple-volumes / narrowing / exclude integration test: proves
 # internal/discovery/volumes.go's ballast.volumes / ballast.volumes.exclude
 # narrowing and internal/discovery's ballast.exclude / ballast.exclude-caches

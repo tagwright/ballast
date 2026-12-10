@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast live daemon watch integration test: the first real end-to-end
 # exercise of internal/daemon/watch.go's socket-event path. Every prior
 # itest run only proved startup discovery (discoverAll, run once before the

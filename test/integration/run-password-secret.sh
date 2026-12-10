@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast password-secret override integration test: proves
 # ballast.password-secret=<name> actually makes the repository password come
 # from that named secret, not from the master-key HKDF derivation

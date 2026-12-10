@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast stop-for-consistency integration test: proves the ballast.stop /
 # BALLAST_ENABLE_STOP path in internal/orchestrator/backup.go's
 # runBackupSteps, which until this script existed had never actually

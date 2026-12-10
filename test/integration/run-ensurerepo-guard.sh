@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast EnsureRepo auto-init guard integration test: proves, end to end
 # against a real restic repository, that EnsureRepo's would-init guard
 # (Repo.GuardInit) both auto-initializes a genuinely new service and refuses

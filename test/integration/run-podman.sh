@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast Podman-adapter integration test: the first real end-to-end
 # exercise of pkg/runtime/podman.go against a live Podman socket, not just
 # a compile check. Every prior itest run drove the Docker adapter only.

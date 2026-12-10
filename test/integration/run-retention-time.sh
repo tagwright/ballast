@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast time-based retention (keep-daily) integration test: proves the
 # one piece of Forget's behavior run-retention.sh structurally cannot,
 # because keep-daily/weekly/monthly/yearly bucket snapshots by real

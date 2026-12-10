@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast tagwright.backup.* alias integration test: proves the org-namespaced
 # label prefix (internal/discovery/labels.go's tagwrightPrefix) discovers and
 # backs up a service identically to ballast.*, end to end against a live

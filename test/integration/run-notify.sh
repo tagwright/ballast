@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast live notification delivery integration test: proves the real gap
 # no other itest closes: config -> internal/daemon.BuildNotifier ->
 # orchestrator.reportOutcome -> beacon -> an actual notification arriving at

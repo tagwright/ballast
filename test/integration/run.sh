@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
 # Ballast integration test harness: the first real end-to-end exercise of
 # Ballast against a live Docker socket. It builds the image, brings up a
 # single throwaway labeled container with known data in a volume, drives
