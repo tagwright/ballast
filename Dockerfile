@@ -18,14 +18,14 @@ COPY . .
 
 RUN CGO_ENABLED=0 go build -buildvcs=false -ldflags "-s -w -X main.version=$(cat VERSION)" -o /out/ballast ./cmd/ballast
 
-FROM alpine:3.20
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
 
-# Alpine 3.20's restic package is stuck on 0.16.4. Pull a current,
+# Alpine's packaged restic lags upstream. Pull a current,
 # checksum-verified release straight from GitHub instead. This targets
 # linux/amd64 only (the server this image runs on); arm64 support is a
 # follow-up if it's ever needed.
-ARG RESTIC_VERSION=0.19.1
-ARG RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
+ARG RESTIC_VERSION=0.20.0
+ARG RESTIC_SHA256=0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7
 
 RUN apk add --no-cache ca-certificates tzdata bzip2 wget openssh-client \
     && wget -O /tmp/restic.bz2 "https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_amd64.bz2" \
