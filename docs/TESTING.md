@@ -518,7 +518,7 @@ reaped). `docker:dind` exports `DOCKER_HOST=tcp://docker:2375`, so run inner
 commands as `docker exec -e DOCKER_HOST=unix:///var/run/docker.sock ballast-dind ...`.
 Install the scripts' needs with `apk add --no-cache bash openssl`, stream the
 tree in with `tar --exclude=.git -cf - . | docker exec -i ballast-dind tar -xf - -C /w/ballast`,
-then run it with `docker exec -w /w/ballast ballast-dind bash test/integration/run-s3.sh` (or `run-all.sh`).
+then run `test/integration/run-s3.sh` or `test/integration/run-all.sh` with bash, using docker exec with the working directory set to /w/ballast.
 The scripts bind-mount the dind's own socket, never the host's.
 
 ## What's still unproven, bluntly
