@@ -2,7 +2,7 @@ module github.com/tagwright/ballast
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/robfig/cron/v3 v3.0.1

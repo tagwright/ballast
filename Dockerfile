@@ -7,7 +7,7 @@
 # source rather than through the public module proxy; go.sum still verifies
 # their integrity.
 
-FROM golang:1.26.11 AS build
+FROM golang:1.26.12 AS build
 
 ENV GOPRIVATE=github.com/tagwright/*
 
