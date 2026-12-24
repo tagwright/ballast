@@ -32,7 +32,8 @@ func testRepo() Repo {
 
 // TestResticListParsesLsJSON runs List against a stand-in restic that prints
 // real `restic ls --json` shapes: the snapshot header, the listed directory
-// itself, its direct children, and a deeper node.
+// itself, its direct children, and a deeper node. List returns every node but
+// the header and leaves the filtering to the caller.
 func TestResticListParsesLsJSON(t *testing.T) {
 	out := strings.Join([]string{
 		`{"time":"2026-12-24T03:00:00Z","tree":"abc","paths":["/b"],"hostname":"h","id":"6ddbafdc","struct_type":"snapshot"}`,
@@ -47,8 +48,10 @@ func TestResticListParsesLsJSON(t *testing.T) {
 		t.Fatalf("List: %v", err)
 	}
 	want := []Node{
+		{Name: "b", Type: "dir", Path: "/b"},
 		{Name: "2026-12-24", Type: "dir", Path: "/b/2026-12-24"},
 		{Name: "pull.log", Type: "file", Path: "/b/pull.log"},
+		{Name: "x", Type: "file", Path: "/b/2026-12-24/x"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("List = %+v, want %+v", got, want)
@@ -67,24 +70,5 @@ func TestResticListFailureSurfaces(t *testing.T) {
 	bin, _ = fakeRestic(t, "not json", 0)
 	if _, err := NewRestic(bin).List(context.Background(), testRepo(), "6ddbafdc", "/b"); err == nil {
 		t.Fatal("List returned nil for unparseable output")
-	}
-}
-
-func TestDirectChildren(t *testing.T) {
-	nodes := []Node{
-		{Path: "/"}, {Path: "/b"}, {Path: "/b/x"}, {Path: "/b/x/y"}, {Path: "/bb"}, {Path: "/c/x"},
-	}
-	for dir, want := range map[string][]string{
-		"/b": {"/b/x"},
-		"/":  {"/b", "/bb"},
-		"/z": nil,
-	} {
-		var got []string
-		for _, n := range DirectChildren(dir, nodes) {
-			got = append(got, n.Path)
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Errorf("DirectChildren(%q) = %v, want %v", dir, got, want)
-		}
 	}
 }

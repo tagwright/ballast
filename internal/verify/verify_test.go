@@ -1165,3 +1165,22 @@ func FuzzFilterEntries(f *testing.F) {
 		}
 	})
 }
+
+func TestDirectChildren(t *testing.T) {
+	nodes := []engine.Node{
+		{Path: "/"}, {Path: "/b"}, {Path: "/b/x"}, {Path: "/b/x/y"}, {Path: "/bb"}, {Path: "/c/x"},
+	}
+	for dir, want := range map[string][]string{
+		"/b": {"/b/x"},
+		"/":  {"/b", "/bb"},
+		"/z": nil,
+	} {
+		var got []string
+		for _, n := range directChildren(dir, nodes) {
+			got = append(got, n.Path)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("directChildren(%q) = %v, want %v", dir, got, want)
+		}
+	}
+}

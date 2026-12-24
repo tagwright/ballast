@@ -152,22 +152,17 @@ func mountLabel(m runtime.Mount) string {
 	return m.Destination
 }
 
-// resolveVolumes turns a container's mounts into the host-visible paths
-// Ballast should back up, applying eligibility filtering, the
-// ballast.volumes / ballast.volumes.exclude narrowing, and the
-// config.HostRoots translation. Mounts that cannot be translated are skipped
-// with a warning rather than failing discovery outright, matching the
-// grammar's WARN-and-continue contract.
-func resolveVolumes(c runtime.Container, norm map[string]string, cfg *config.Config) (paths []string, warnings []string) {
-	if v, ok := norm["volumes"]; ok && strings.TrimSpace(v) == "none" {
-		return nil, nil
+// hostPaths lists the host-visible path of each backed-up mount. It returns nil
+// for no mounts at all (volumes=none) and an empty non-nil slice otherwise.
+func hostPaths(backed []backedMount) []string {
+	if backed == nil {
+		return nil
 	}
-	backed, warnings := resolveMounts(c, norm, cfg)
-	paths = make([]string, 0, len(backed))
+	paths := make([]string, 0, len(backed))
 	for _, b := range backed {
 		paths = append(paths, b.Host)
 	}
-	return paths, warnings
+	return paths
 }
 
 // backedMount is one mount that is backed up: its container-side destination
@@ -177,8 +172,12 @@ type backedMount struct {
 	Host string
 }
 
-// resolveMounts is resolveVolumes' body, keeping each backed-up mount's
-// container-side destination next to its translated host path.
+// resolveMounts turns a container's mounts into the backed-up mounts Ballast
+// backs up, applying eligibility filtering, the ballast.volumes /
+// ballast.volumes.exclude narrowing, and the config.HostRoots translation. Each
+// keeps its container-side destination next to its translated host path. Mounts
+// that cannot be translated are skipped with a warning rather than failing
+// discovery outright, matching the grammar's WARN-and-continue contract.
 func resolveMounts(c runtime.Container, norm map[string]string, cfg *config.Config) (backed []backedMount, warnings []string) {
 	volumesLabel, hasVolumes := norm["volumes"]
 	if hasVolumes && strings.TrimSpace(volumesLabel) == "none" {
@@ -206,6 +205,7 @@ func resolveMounts(c runtime.Container, norm map[string]string, cfg *config.Conf
 	}
 	selected = excludeByTokens(selected, splitCSV(norm["volumes.exclude"]))
 
+	backed = make([]backedMount, 0, len(selected))
 	for _, m := range selected {
 		target, ok := translateHostPath(m.Source, cfg.HostRoots)
 		if !ok {

@@ -13,7 +13,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -347,9 +346,9 @@ type resticLsLine struct {
 	Path       string `json:"path"`
 }
 
-// List returns the entries directly under dir in snapshotID using
-// `restic ls --json`, which reads tree metadata only. restic also prints dir
-// itself, so only nodes whose parent is dir are kept.
+// List returns the nodes `restic ls --json` prints for dir in snapshotID, which
+// reads tree metadata only. That includes dir itself, so the caller keeps the
+// direct children.
 func (r *Restic) List(ctx context.Context, repo Repo, snapshotID, dir string) ([]Node, error) {
 	if snapshotID == "" {
 		snapshotID = "latest"
@@ -373,21 +372,7 @@ func (r *Restic) List(ctx context.Context, repo Repo, snapshotID, dir string) ([
 		}
 		nodes = append(nodes, Node{Name: line.Name, Type: line.Type, Path: line.Path})
 	}
-	return DirectChildren(dir, nodes), nil
-}
-
-// DirectChildren keeps the nodes whose path's parent is dir, so an engine's
-// listing of dir (which may include dir itself, or deeper nodes) reduces to dir's
-// own entries.
-func DirectChildren(dir string, nodes []Node) []Node {
-	dir = path.Clean(dir)
-	var out []Node
-	for _, n := range nodes {
-		if n.Path != "" && path.Clean(n.Path) != dir && path.Dir(n.Path) == dir {
-			out = append(out, n)
-		}
-	}
-	return out
+	return nodes, nil
 }
 
 func (r *Restic) Restore(ctx context.Context, req RestoreRequest) error {

@@ -56,9 +56,10 @@ type Engine interface {
 	// Restore restores a snapshot to a target directory.
 	Restore(ctx context.Context, req RestoreRequest) error
 
-	// List returns the entries directly under dir in a snapshot, from tree
+	// List returns the nodes an engine reports for dir in a snapshot, from tree
 	// metadata alone: nothing is restored. dir is a path as the snapshot holds
-	// it (an absolute path).
+	// it (an absolute path). The result may include dir itself or deeper nodes,
+	// so a caller that wants the entries directly under dir filters them.
 	List(ctx context.Context, repo Repo, snapshotID, dir string) ([]Node, error)
 
 	// Name identifies the driver, e.g. "restic".

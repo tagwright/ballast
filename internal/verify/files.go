@@ -327,7 +327,7 @@ func (r *run) selectPartial(label, value, snapshotID string) (selection, bool) {
 	}
 
 	var names []string
-	for _, n := range engine.DirectChildren(dir, nodes) {
+	for _, n := range directChildren(dir, nodes) {
 		names = append(names, n.Name)
 	}
 	var picked string
@@ -399,6 +399,20 @@ func filterEntries(entries []manifest.Entry, selected string) []manifest.Entry {
 	for _, e := range entries {
 		if e.Path == selected || strings.HasPrefix(e.Path, prefix) {
 			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// directChildren keeps the nodes whose path's parent is dir, so an engine's
+// listing of dir (which may include dir itself, or deeper nodes) reduces to dir's
+// own entries.
+func directChildren(dir string, nodes []engine.Node) []engine.Node {
+	dir = path.Clean(dir)
+	var out []engine.Node
+	for _, n := range nodes {
+		if n.Path != "" && path.Clean(n.Path) != dir && path.Dir(n.Path) == dir {
+			out = append(out, n)
 		}
 	}
 	return out
