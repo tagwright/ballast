@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -26,6 +28,22 @@ type fakeEngine struct {
 	snapsErr   error             // when set, Snapshots returns it (a repo open/list failure)
 	files      map[string][]byte // absolute source path -> content, laid down under Target
 	restoreErr error
+
+	// List fault knobs (zero value injects nothing). listErr makes List fail;
+	// listBlock makes it wait for its context to end and return that error, the
+	// way a restic child killed by the verify timeout or a cancellation does;
+	// onList runs on entry, so a test can cancel the parent context mid-listing.
+	listErr   error
+	listBlock bool
+	onList    func()
+	// listRaw, when set, is returned verbatim by List instead of the listing
+	// derived from files, so a test can hand back nodes outside the directory.
+	listRaw []engine.Node
+
+	// Calls seen, so a test can assert what verify asked the engine for.
+	listCalls int
+	listDirs  []string
+	restores  []engine.RestoreRequest
 }
 
 func (f *fakeEngine) Name() string { return "restic" }
@@ -39,11 +57,54 @@ func (f *fakeEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot,
 	return f.snaps, nil
 }
 
+// List derives the directory listing from files: every file's ancestors are
+// directories, and the entries directly under dir are returned.
+func (f *fakeEngine) List(ctx context.Context, _ engine.Repo, _, dir string) ([]engine.Node, error) {
+	f.listCalls++
+	f.listDirs = append(f.listDirs, dir)
+	if f.onList != nil {
+		f.onList()
+	}
+	if f.listBlock {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	if f.listRaw != nil {
+		return f.listRaw, nil
+	}
+	seen := map[string]engine.Node{}
+	for abs := range f.files {
+		typ := "file"
+		for p := abs; p != "/" && p != "."; p = path.Dir(p) {
+			if path.Dir(p) == path.Clean(dir) {
+				seen[p] = engine.Node{Name: path.Base(p), Type: typ, Path: p}
+			}
+			typ = "dir"
+		}
+	}
+	var out []engine.Node
+	for _, n := range seen {
+		out = append(out, n)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}
+
+// Restore lays down files under Target. With Include set it behaves like
+// restic: a file is restored when any --include pattern matches it or one of
+// its parent directories (path.Match, so an unescaped "[" is a pattern).
 func (f *fakeEngine) Restore(_ context.Context, req engine.RestoreRequest) error {
+	f.restores = append(f.restores, req)
 	if f.restoreErr != nil {
 		return f.restoreErr
 	}
 	for abs, content := range f.files {
+		if len(req.Include) > 0 && !includedBy(req.Include, abs) {
+			continue
+		}
 		dst := filepath.Join(req.Target, abs)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
@@ -53,6 +114,18 @@ func (f *fakeEngine) Restore(_ context.Context, req engine.RestoreRequest) error
 		}
 	}
 	return nil
+}
+
+// includedBy reports whether any pattern matches abs or one of its ancestors.
+func includedBy(patterns []string, abs string) bool {
+	for p := abs; p != "/" && p != "."; p = path.Dir(p) {
+		for _, pat := range patterns {
+			if ok, err := path.Match(pat, p); err == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // execResult is a canned exec outcome the fake runtime returns for a command

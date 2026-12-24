@@ -64,11 +64,13 @@ import (
 const cleanupTimeout = 90 * time.Second
 
 // Engine is the subset of the backup engine verify drives: it restores a
-// snapshot and lists snapshots to resolve one. Kept small so a fake satisfies
+// snapshot, lists snapshots to resolve one, and lists a directory in a snapshot
+// to select a partial restore. Kept small so a fake satisfies
 // it in tests. An engine that also reports a version (via a Version method) has
 // it recorded as provenance.
 type Engine interface {
 	Restore(ctx context.Context, req engine.RestoreRequest) error
+	List(ctx context.Context, repo engine.Repo, snapshotID, dir string) ([]engine.Node, error)
 	Snapshots(ctx context.Context, repo engine.Repo) ([]engine.Snapshot, error)
 	Name() string
 }
@@ -318,6 +320,11 @@ func (r *run) baseRecord(snapshotReq string, started time.Time) *record.Verify {
 		Restored:          record.Restored{Kind: kindForMode(vspec.Mode), Items: []string{}},
 		BallastVersion:    firstNonEmpty(r.d.Version, "unknown"),
 		Engine:            record.Engine{Name: r.d.Engine.Name(), Version: engineVersion(r.d.Engine)},
+	}
+	// A partial verify says so from the start, with the label value standing in
+	// for the path until a selection is made.
+	if _, value, partial := partialLabel(vspec); partial && vspec.Mode == discovery.VerifyModeFiles {
+		v.Dataset = partialDataset(r.spec.Service, value)
 	}
 	// image (top level) and environment default to the files-mode shape; the
 	// container modes overwrite them when they stand a container up.

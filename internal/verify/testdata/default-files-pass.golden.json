@@ -1,0 +1,66 @@
+{
+  "record": "ballast.verify.v1",
+  "verify_id": "",
+  "host_id": "h_3f9c1a2b7e8d4c5f",
+  "runtime": "docker",
+  "runtime_ref": {
+    "compose_project": "app",
+    "container_id": "abc123def456",
+    "container_name": "photos"
+  },
+  "service": "photos",
+  "repo_id": "b2:acme-backups/photos",
+  "trigger": "manual",
+  "requested_by": null,
+  "snapshot_requested": "latest",
+  "snapshot_id": "6ddbafdc",
+  "snapshot_time": "2026-09-03T02:00:00Z",
+  "mode": "files",
+  "dataset": "photos (files: 1 paths)",
+  "restored": {
+    "kind": "paths",
+    "items": [
+      "<SRC>"
+    ]
+  },
+  "data_engine": null,
+  "image": null,
+  "probe": null,
+  "expect": null,
+  "assertion": "manifest",
+  "timeout_ms": 60000,
+  "environment": {
+    "kind": "scratch-dir",
+    "location": "",
+    "image": null,
+    "network": null,
+    "network_isolated": true
+  },
+  "started_at": "2026-09-03T03:00:00Z",
+  "finished_at": "2026-09-03T03:00:02Z",
+  "restore_duration_ms": 700,
+  "probe_duration_ms": 0,
+  "total_duration_ms": 2100,
+  "result": "pass",
+  "reason": null,
+  "reason_code": null,
+  "checked": {
+    "bytes": 10,
+    "files": 2
+  },
+  "manifest_compare": {
+    "entries_expected": 2,
+    "entries_matched": 2,
+    "mismatched": 0,
+    "missing": 0,
+    "extra": 0
+  },
+  "probe_output": null,
+  "scratch_destroyed": true,
+  "scratch_destroy_error": null,
+  "ballast_version": "00.01.00b1",
+  "engine": {
+    "name": "restic",
+    "version": "0.19.1"
+  }
+}

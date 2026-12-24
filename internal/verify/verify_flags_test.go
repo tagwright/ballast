@@ -4,7 +4,9 @@
 package verify
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,4 +129,36 @@ func canonicalize(t *testing.T, v *record.Verify) string {
 		t.Fatalf("marshal: %v", err)
 	}
 	return string(data)
+}
+
+// defaultRecordGolden is the canonical record of filesPassFixture, captured by
+// running this test at the commit before the include labels existed
+// (8475c09). The fixture's random source dir is replaced by <SRC>. Regenerate
+// only deliberately, with UPDATE_GOLDEN=1, and never to make a diff pass.
+const defaultRecordGolden = "testdata/default-files-pass.golden.json"
+
+// TestDefaultRecordGolden proves the no-label path is unchanged: the canonical
+// verify record of a plain files-mode run is byte-identical to the one the
+// previous release wrote.
+func TestDefaultRecordGolden(t *testing.T) {
+	spec, c, eng, rt, stateDir := filesPassFixture(t)
+	v := mustRun(t, spec, c, baseDeps(eng, rt, stateDir))
+	got := strings.ReplaceAll(canonicalize(t, v), spec.Paths[0], "<SRC>")
+
+	if os.Getenv("UPDATE_GOLDEN") == "1" {
+		if err := os.MkdirAll(filepath.Dir(defaultRecordGolden), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(defaultRecordGolden, []byte(got), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	want, err := os.ReadFile(defaultRecordGolden)
+	if err != nil {
+		t.Fatalf("read golden: %v", err)
+	}
+	if got != string(want) {
+		t.Errorf("default record drifted from the 8475c09 golden:\n--- want ---\n%s\n--- got ---\n%s", want, got)
+	}
 }

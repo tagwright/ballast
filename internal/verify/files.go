@@ -12,8 +12,11 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"strings"
 
+	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/manifest"
 	"github.com/tagwright/ballast/internal/record"
@@ -23,7 +26,8 @@ import (
 // directory and diff the restored tree against the backup-time manifest, filling
 // manifest_compare. No container is ever created. If a probe is declared it runs
 // against the scratch directory and decides the outcome; otherwise the manifest
-// diff decides it.
+// diff decides it. When verify.include or verify.include-newest is set, only the
+// selected path is restored and compared.
 func (r *run) runFiles() {
 	vspec := r.spec.Verify
 
@@ -32,19 +36,38 @@ func (r *run) runFiles() {
 		return
 	}
 
+	// A partial verify selects its path from the snapshot before anything is
+	// restored, so a selection that finds nothing leaves no scratch behind.
+	var sel *selection
+	var include []string
+	if label, value, partial := partialLabel(vspec); partial {
+		s, ok := r.selectPartial(label, value, snap.ID)
+		if !ok {
+			return
+		}
+		sel = &s
+		include = []string{escapeInclude(s.snapshotPath)}
+	}
+
 	if err := r.makeScratchDir(); err != nil {
 		r.inconclusive("scratch_unavailable", fmt.Sprintf("create scratch directory: %v", err))
 		return
 	}
 	r.v.Environment.Location = r.scratchDir
-	r.v.Restored = record.Restored{Kind: "paths", Items: nonEmptyStrings(r.spec.Paths)}
-	r.v.Dataset = fmt.Sprintf("%s (files: %d paths)", r.spec.Service, len(r.v.Restored.Items))
+	if sel != nil {
+		r.v.Restored = record.Restored{Kind: "paths", Items: []string{sel.snapshotPath}}
+		r.v.Dataset = partialDataset(r.spec.Service, sel.containerPath)
+	} else {
+		r.v.Restored = record.Restored{Kind: "paths", Items: nonEmptyStrings(r.spec.Paths)}
+		r.v.Dataset = fmt.Sprintf("%s (files: %d paths)", r.spec.Service, len(r.v.Restored.Items))
+	}
 
 	restoreStart := r.d.Now()
 	err := r.d.Engine.Restore(r.vctx, engine.RestoreRequest{
 		Repo:       r.d.Repo,
 		SnapshotID: snap.ID,
 		Target:     r.scratchDir,
+		Include:    include,
 	})
 	r.v.RestoreDurationMs = durMs(r.d.Now().Sub(restoreStart))
 	if err != nil {
@@ -53,15 +76,18 @@ func (r *run) runFiles() {
 		return
 	}
 
-	mc, haveManifest := r.compareManifest(snap.ID)
+	selected := ""
+	if sel != nil {
+		selected = sel.snapshotPath
+	}
+	entries := r.linkedEntries(snap.ID, selected, sel != nil)
+	mc, haveManifest := r.compareManifest(entries)
 	if haveManifest {
 		r.v.ManifestCompare = mc
 		r.v.Checked["files"] = mc.EntriesExpected
 		var bytes uint64
-		if entries, err := r.manifestEntries(snap.ID); err == nil {
-			for _, e := range entries {
-				bytes += e.Size
-			}
+		for _, e := range entries {
+			bytes += e.Size
 		}
 		r.v.Checked["bytes"] = bytes
 	}
@@ -74,6 +100,10 @@ func (r *run) runFiles() {
 	// Manifest-only assertion.
 	if !haveManifest {
 		r.inconclusive("other", fmt.Sprintf("no backup-time manifest recorded for snapshot %s; nothing to assert against", snap.ID))
+		return
+	}
+	if sel != nil && mc.EntriesExpected == 0 {
+		r.inconclusive("other", fmt.Sprintf("the backup-time manifest for snapshot %s has no entry under %s; nothing to assert against", snap.ID, sel.snapshotPath))
 		return
 	}
 	if mc.Missing > 0 || mc.Mismatched > 0 {
@@ -123,12 +153,12 @@ func (r *run) assertHostProbe() {
 	r.decideProbe(exit, cw.text())
 }
 
-// compareManifest loads the backup-time manifest for snapshotID and diffs the
-// restored scratch tree against it. haveManifest is false (and mc nil) when no
-// run record links a manifest to this snapshot.
-func (r *run) compareManifest(snapshotID string) (mc *record.ManifestCompare, haveManifest bool) {
-	entries, err := r.manifestEntries(snapshotID)
-	if err != nil || entries == nil {
+// compareManifest diffs the restored scratch tree against entries, the
+// backup-time manifest linked to the snapshot (already narrowed to the selection
+// for a partial verify). haveManifest is false (and mc nil) when no run record
+// links a manifest to the snapshot, which linkedEntries reports as nil entries.
+func (r *run) compareManifest(entries []manifest.Entry) (mc *record.ManifestCompare, haveManifest bool) {
+	if entries == nil {
 		return nil, false
 	}
 
@@ -175,6 +205,21 @@ func (r *run) compareManifest(snapshotID string) (mc *record.ManifestCompare, ha
 		Missing:         missing,
 		Extra:           extra,
 	}, true
+}
+
+// linkedEntries loads the manifest linked to snapshotID. With partial set, it
+// keeps only the entries under selected (an empty, non-nil slice when none are),
+// so a snapshot with a manifest never reads as one without. nil means no
+// manifest is linked or it could not be read.
+func (r *run) linkedEntries(snapshotID, selected string, partial bool) []manifest.Entry {
+	entries, err := r.manifestEntries(snapshotID)
+	if err != nil || entries == nil {
+		return nil
+	}
+	if partial {
+		return filterEntries(entries, selected)
+	}
+	return entries
 }
 
 // manifestEntries finds the backup-time manifest linked to snapshotID by
@@ -231,6 +276,130 @@ func nonEmptyStrings(s []string) []string {
 	for _, v := range s {
 		if v != "" {
 			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// selection is the one path a partial verify restores: the path inside the
+// snapshot (ballast-visible host coordinates) and the same path as the label
+// author wrote it (container coordinates).
+type selection struct {
+	snapshotPath  string
+	containerPath string
+}
+
+// partialLabel reports which include label the spec sets and its value as the
+// label author wrote it. For verify.include-newest the value is the parent and
+// pattern joined back together.
+func partialLabel(v discovery.VerifySpec) (label, value string, partial bool) {
+	switch {
+	case v.Include != "":
+		return "verify.include", v.Include, true
+	case v.IncludeNewest != "":
+		return "verify.include-newest", path.Join(v.IncludeNewest, v.IncludeNewestPattern), true
+	}
+	return "", "", false
+}
+
+func partialDataset(service, p string) string {
+	return fmt.Sprintf("%s (files: partial, %s)", service, p)
+}
+
+// selectPartial resolves the include label against snapshotID's tree. A path
+// under no backed-up mount, a failed listing, and a listing with no match each
+// leave the record non-pass and return ok false, with nothing restored.
+func (r *run) selectPartial(label, value, snapshotID string) (selection, bool) {
+	vspec := r.spec.Verify
+	if vspec.IncludeUnmapped || vspec.IncludeSnapshotPath == "" {
+		r.inconclusive("other", fmt.Sprintf("%s %q lies under no backed-up mount, so snapshot %s holds nothing to restore", label, value, snapshotID))
+		return selection{}, false
+	}
+
+	dir, name := vspec.IncludeSnapshotPath, ""
+	if vspec.Include != "" {
+		dir, name = path.Dir(vspec.IncludeSnapshotPath), path.Base(vspec.IncludeSnapshotPath)
+	}
+	nodes, err := r.d.Engine.List(r.vctx, r.d.Repo, snapshotID, dir)
+	if err != nil {
+		code := r.ctxReasonCode(err, "restore_timeout", "other")
+		r.inconclusive(code, fmt.Sprintf("list %s in snapshot %s for %s %q: %v", dir, snapshotID, label, value, err))
+		return selection{}, false
+	}
+
+	var names []string
+	for _, n := range engine.DirectChildren(dir, nodes) {
+		names = append(names, n.Name)
+	}
+	var picked string
+	var found bool
+	if vspec.Include != "" {
+		picked, found = exactName(name, names)
+	} else {
+		picked, found = newestMatch(vspec.IncludeNewestPattern, names)
+	}
+	if !found {
+		r.inconclusive("other", fmt.Sprintf("%s %q matched nothing in snapshot %s", label, value, snapshotID))
+		return selection{}, false
+	}
+	if vspec.Include != "" {
+		return selection{snapshotPath: vspec.IncludeSnapshotPath, containerPath: vspec.Include}, true
+	}
+	return selection{
+		snapshotPath:  path.Join(vspec.IncludeSnapshotPath, picked),
+		containerPath: path.Join(vspec.IncludeNewest, picked),
+	}, true
+}
+
+// exactName reports whether want is among names.
+func exactName(want string, names []string) (string, bool) {
+	for _, n := range names {
+		if n == want {
+			return n, true
+		}
+	}
+	return "", false
+}
+
+// newestMatch returns the highest name by byte order among those the path.Match
+// pattern accepts. "Newest" is a name rule, so names must sort in time order as
+// text (ISO dates, zero-padded counters).
+func newestMatch(pattern string, names []string) (string, bool) {
+	best, found := "", false
+	for _, n := range names {
+		if ok, err := path.Match(pattern, n); err != nil || !ok {
+			continue
+		}
+		if !found || n > best {
+			best, found = n, true
+		}
+	}
+	return best, found
+}
+
+// escapeInclude escapes the characters restic reads as pattern syntax in an
+// --include value, so the selected path matches itself and nothing else.
+func escapeInclude(p string) string {
+	var b strings.Builder
+	for i := 0; i < len(p); i++ {
+		switch p[i] {
+		case '*', '?', '[', '\\':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(p[i])
+	}
+	return b.String()
+}
+
+// filterEntries keeps the entries whose path is selected or lies under it,
+// matched on a "/" boundary so "/backups/2026-12-2" does not take in
+// "/backups/2026-12-24/x".
+func filterEntries(entries []manifest.Entry, selected string) []manifest.Entry {
+	prefix := strings.TrimSuffix(selected, "/") + "/"
+	out := []manifest.Entry{}
+	for _, e := range entries {
+		if e.Path == selected || strings.HasPrefix(e.Path, prefix) {
+			out = append(out, e)
 		}
 	}
 	return out

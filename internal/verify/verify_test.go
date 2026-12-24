@@ -5,11 +5,17 @@ package verify
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"os"
+	"path"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/manifest"
@@ -84,7 +90,6 @@ func mustRun(t *testing.T, spec *discovery.BackupSpec, c runtime.Container, d De
 
 func stageManifest(t *testing.T, stateDir, service, snapID string, files map[string][]byte) {
 	t.Helper()
-	manLoc := filepath.Join(stateDir, "manifests", service, "run1.json")
 	var roots []string
 	seen := map[string]bool{}
 	for abs := range files {
@@ -94,6 +99,14 @@ func stageManifest(t *testing.T, stateDir, service, snapID string, files map[str
 			roots = append(roots, dir)
 		}
 	}
+	stageManifestRoots(t, stateDir, service, snapID, roots, files)
+}
+
+// stageManifestRoots materializes files on disk, builds a manifest over roots,
+// and links it to snapID through a run record, the way a backup would.
+func stageManifestRoots(t *testing.T, stateDir, service, snapID string, roots []string, files map[string][]byte) {
+	t.Helper()
+	manLoc := filepath.Join(stateDir, "manifests", service, "run1.json")
 	// Materialize the source files so manifest.Build can hash them.
 	for abs, content := range files {
 		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
@@ -419,4 +432,674 @@ func deref(s *string) string {
 		return "<nil>"
 	}
 	return *s
+}
+
+// --- partial restore (verify.include, verify.include-newest) ----------------
+
+// pscFixture is psc-prod-pull's layout: 71 UTC-dated folders, a pull.log at the
+// root, and a half-built .partial-2026-12-25. The newest night holds three
+// files. Snapshot paths live under root, which the spec maps to the container
+// path /backups. The manifest covers the whole tree, as a backup of /backups
+// does.
+type pscFixture struct {
+	spec     *discovery.BackupSpec
+	eng      *fakeEngine
+	rt       *fakeRuntime
+	stateDir string
+	root     string // snapshot path of /backups
+	files    map[string][]byte
+}
+
+const pscNewest = "2026-12-24"
+
+func newPSC(t *testing.T, withManifest bool) *pscFixture {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "backups")
+	files := map[string][]byte{
+		filepath.Join(root, "pull.log"):                           []byte("pull log"),
+		filepath.Join(root, ".partial-2026-12-25", "psc-db.dump"): []byte("half"),
+	}
+	day := time.Date(2026, 10, 15, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 71; i++ {
+		name := day.AddDate(0, 0, i).Format("2006-01-02")
+		files[filepath.Join(root, name, "psc-db.dump")] = []byte("dump " + name)
+	}
+	if _, ok := files[filepath.Join(root, pscNewest, "psc-db.dump")]; !ok {
+		t.Fatalf("fixture lacks the newest night %s", pscNewest)
+	}
+	files[filepath.Join(root, pscNewest, "summary.txt")] = []byte("summary of the night")
+	files[filepath.Join(root, pscNewest, "quake.sqlite")] = []byte("quake rows")
+
+	stateDir := t.TempDir()
+	if withManifest {
+		stageManifestRoots(t, stateDir, "psc", "6ddbafdc", []string{root}, files)
+	}
+	f := &pscFixture{
+		eng: &fakeEngine{
+			snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}},
+			files: files,
+		},
+		rt:       &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "psc"}},
+		stateDir: stateDir,
+		root:     root,
+		files:    files,
+	}
+	f.newest("20??-??-??")
+	return f
+}
+
+// newest labels the spec like ballast.verify.include-newest=/backups/<pattern>.
+func (f *pscFixture) newest(pattern string) {
+	f.spec = baseSpec("psc", discovery.VerifySpec{
+		Mode:                 discovery.VerifyModeFiles,
+		IncludeNewest:        "/backups",
+		IncludeNewestPattern: pattern,
+		IncludeSnapshotPath:  f.root,
+	})
+	f.spec.Paths = []string{f.root}
+}
+
+// include labels the spec like ballast.verify.include=<containerPath>.
+func (f *pscFixture) include(containerPath string) {
+	f.spec = baseSpec("psc", discovery.VerifySpec{
+		Mode:                discovery.VerifyModeFiles,
+		Include:             containerPath,
+		IncludeSnapshotPath: filepath.Join(f.root, strings.TrimPrefix(containerPath, "/backups")),
+	})
+	f.spec.Paths = []string{f.root}
+}
+
+func (f *pscFixture) run(t *testing.T) *record.Verify {
+	t.Helper()
+	return mustRun(t, f.spec, f.rt.container, baseDeps(f.eng, f.rt, f.stateDir))
+}
+
+// noScratch asserts no scratch directory was ever made under stateDir.
+func noScratch(t *testing.T, stateDir string) {
+	t.Helper()
+	if _, err := os.Stat(filepath.Join(stateDir, "verify-scratch")); !os.IsNotExist(err) {
+		t.Errorf("a scratch dir was made for a verify that selected nothing (stat err=%v)", err)
+	}
+}
+
+// wantNonPass asserts a record is an inconclusive with the given code and that
+// nothing was restored.
+func wantInconclusiveNoRestore(t *testing.T, f *pscFixture, v *record.Verify, code string) {
+	t.Helper()
+	if v.Result != "inconclusive" || deref(v.ReasonCode) != code {
+		t.Fatalf("Result=%q code=%q reason=%q, want inconclusive %s", v.Result, deref(v.ReasonCode), deref(v.Reason), code)
+	}
+	if len(f.eng.restores) != 0 {
+		t.Errorf("Restore was called %d time(s), want none", len(f.eng.restores))
+	}
+	noScratch(t, f.stateDir)
+}
+
+// TestPartialNewestPass is criteria 3, 4, 5 and 8 through verify.Run: the
+// pattern picks the newest night, the engine gets one escaped include, and the
+// pass counts that night alone with nothing extra in scratch.
+func TestPartialNewestPass(t *testing.T) {
+	f := newPSC(t, true)
+	v := f.run(t)
+	emit(t, "partial-newest-pass", v)
+
+	if v.Result != "pass" {
+		t.Fatalf("Result=%q code=%q reason=%q", v.Result, deref(v.ReasonCode), deref(v.Reason))
+	}
+	sel := filepath.Join(f.root, pscNewest)
+	if len(f.eng.restores) != 1 || !reflect.DeepEqual(f.eng.restores[0].Include, []string{sel}) {
+		t.Fatalf("restore requests = %+v, want exactly one with Include [%s]", f.eng.restores, sel)
+	}
+	mc := v.ManifestCompare
+	if mc == nil || mc.Extra != 0 || mc.Missing != 0 || mc.Mismatched != 0 || mc.EntriesExpected != 3 || mc.EntriesMatched != 3 {
+		t.Errorf("manifest_compare = %+v, want 3 matched and nothing extra", mc)
+	}
+	wantBytes := uint64(len("dump "+pscNewest) + len("summary of the night") + len("quake rows"))
+	if v.Checked["files"] != 3 || v.Checked["bytes"] != wantBytes {
+		t.Errorf("checked = %v, want files 3 bytes %d", v.Checked, wantBytes)
+	}
+	if v.Restored.Kind != "paths" || !reflect.DeepEqual(v.Restored.Items, []string{sel}) {
+		t.Errorf("restored = %+v, want paths [%s]", v.Restored, sel)
+	}
+	if want := "psc (files: partial, /backups/" + pscNewest + ")"; v.Dataset != want {
+		t.Errorf("dataset = %q, want %q", v.Dataset, want)
+	}
+}
+
+// TestPartialNewestListsTheParent proves the listing is of the label's parent
+// in snapshot coordinates and that the older nights never reach scratch.
+func TestPartialNewestListsTheParent(t *testing.T) {
+	f := newPSC(t, true)
+	f.run(t)
+	if !reflect.DeepEqual(f.eng.listDirs, []string{f.root}) {
+		t.Errorf("List dirs = %v, want [%s]", f.eng.listDirs, f.root)
+	}
+}
+
+// TestPartialStarPatternPicksPullLog pins criterion 3's warning: the bare
+// /backups/* pattern selects pull.log, the highest name, not the newest night.
+func TestPartialStarPatternPicksPullLog(t *testing.T) {
+	f := newPSC(t, true)
+	f.newest("*")
+	v := f.run(t)
+	want := filepath.Join(f.root, "pull.log")
+	if !reflect.DeepEqual(v.Restored.Items, []string{want}) {
+		t.Errorf("restored items = %v, want [%s]", v.Restored.Items, want)
+	}
+	if v.Result != "pass" || v.Checked["files"] != 1 {
+		t.Errorf("Result=%q checked=%v, want pass over the one file", v.Result, v.Checked)
+	}
+}
+
+// TestPartialIgnoresNodesOutsideTheParent proves criterion 3's last sentence:
+// an engine listing that returns the directory itself and deeper nodes cannot
+// move the pick.
+func TestPartialIgnoresNodesOutsideTheParent(t *testing.T) {
+	f := newPSC(t, true)
+	f.eng.listRaw = []engine.Node{
+		{Name: "backups", Type: "dir", Path: f.root},
+		{Name: "2026-12-24", Type: "dir", Path: f.root + "/2026-12-24"},
+		{Name: "2099-01-01", Type: "dir", Path: f.root + "/2026-12-24/2099-01-01"},
+		{Name: "2098-01-01", Type: "dir", Path: "/elsewhere/2098-01-01"},
+	}
+	v := f.run(t)
+	if want := []string{f.root + "/2026-12-24"}; !reflect.DeepEqual(v.Restored.Items, want) {
+		t.Errorf("restored items = %v, want %v", v.Restored.Items, want)
+	}
+}
+
+// TestPartialIncludeExactPath covers verify.include: the child whose name
+// equals the label's last segment is the selection, files and folders alike.
+func TestPartialIncludeExactPath(t *testing.T) {
+	f := newPSC(t, true)
+	f.include("/backups/2026-12-23")
+	v := f.run(t)
+	if v.Result != "pass" {
+		t.Fatalf("Result=%q reason=%q", v.Result, deref(v.Reason))
+	}
+	sel := filepath.Join(f.root, "2026-12-23")
+	if !reflect.DeepEqual(f.eng.restores[0].Include, []string{sel}) || !reflect.DeepEqual(f.eng.listDirs, []string{f.root}) {
+		t.Errorf("include=%v list dirs=%v, want [%s] listing [%s]", f.eng.restores[0].Include, f.eng.listDirs, sel, f.root)
+	}
+	if v.Checked["files"] != 1 || v.ManifestCompare.Extra != 0 {
+		t.Errorf("checked=%v compare=%+v", v.Checked, v.ManifestCompare)
+	}
+	if want := "psc (files: partial, /backups/2026-12-23)"; v.Dataset != want {
+		t.Errorf("dataset = %q, want %q", v.Dataset, want)
+	}
+}
+
+// TestPartialIncludeNameIsNotAPrefix proves a sibling whose name only starts
+// like the selection is neither picked nor counted (criterion 5's boundary).
+func TestPartialIncludeNameIsNotAPrefix(t *testing.T) {
+	f := newPSC(t, false)
+	f.files[filepath.Join(f.root, "2026-12-2", "x")] = []byte("sibling")
+	stageManifestRoots(t, f.stateDir, "psc", "6ddbafdc", []string{f.root}, f.files)
+	f.include("/backups/2026-12-2")
+	v := f.run(t)
+	if v.Result != "pass" || v.Checked["files"] != 1 || v.ManifestCompare.EntriesExpected != 1 {
+		t.Errorf("Result=%q checked=%v compare=%+v, want pass over the one file of 2026-12-2 only", v.Result, v.Checked, v.ManifestCompare)
+	}
+}
+
+// TestPartialNoMatchIsInconclusive is criterion 6, first half: nothing matches,
+// so nothing is restored, no scratch exists, and the reason names the label, its
+// value and the snapshot id.
+func TestPartialNoMatchIsInconclusive(t *testing.T) {
+	for name, set := range map[string]func(*pscFixture){
+		"newest pattern": func(f *pscFixture) { f.newest("19??-??-??") },
+		"include name":   func(f *pscFixture) { f.include("/backups/1999-01-01") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPSC(t, true)
+			set(f)
+			v := f.run(t)
+			emit(t, "partial-nomatch-"+strings.ReplaceAll(name, " ", "-"), v)
+			wantInconclusiveNoRestore(t, f, v, "other")
+			label, value, _ := partialLabel(f.spec.Verify)
+			for _, want := range []string{label, value, "6ddbafdc"} {
+				if !strings.Contains(deref(v.Reason), want) {
+					t.Errorf("reason %q does not name %q", deref(v.Reason), want)
+				}
+			}
+			if len(v.Restored.Items) != 0 {
+				t.Errorf("restored items = %v, want []", v.Restored.Items)
+			}
+			if want := fmt.Sprintf("psc (files: partial, %s)", value); v.Dataset != want {
+				t.Errorf("dataset = %q, want %q", v.Dataset, want)
+			}
+		})
+	}
+}
+
+// TestPartialUnmappedIsInconclusive: a well-formed path under no backed-up
+// mount is inconclusive other, with no listing, no restore and no scratch.
+func TestPartialUnmappedIsInconclusive(t *testing.T) {
+	f := newPSC(t, true)
+	f.spec.Verify.IncludeSnapshotPath = ""
+	f.spec.Verify.IncludeUnmapped = true
+	v := f.run(t)
+	wantInconclusiveNoRestore(t, f, v, "other")
+	if f.eng.listCalls != 0 {
+		t.Errorf("List called %d time(s) for an unmapped path", f.eng.listCalls)
+	}
+	for _, want := range []string{"verify.include-newest", "/backups/20??-??-??", "6ddbafdc"} {
+		if !strings.Contains(deref(v.Reason), want) {
+			t.Errorf("reason %q does not name %q", deref(v.Reason), want)
+		}
+	}
+}
+
+// TestPartialManifestWithNoEntryUnderSelection is criterion 6, second half: a
+// linked manifest that holds nothing under the selection, with no probe, is
+// inconclusive, never a pass on zero files.
+func TestPartialManifestWithNoEntryUnderSelection(t *testing.T) {
+	f := newPSC(t, false)
+	older := map[string][]byte{}
+	for p, c := range f.files {
+		if !strings.Contains(p, pscNewest) {
+			older[p] = c
+		}
+	}
+	stageManifestRoots(t, f.stateDir, "psc", "6ddbafdc", []string{f.root}, older)
+	v := f.run(t)
+	if v.Result != "inconclusive" || deref(v.ReasonCode) != "other" {
+		t.Fatalf("Result=%q code=%q reason=%q, want inconclusive other", v.Result, deref(v.ReasonCode), deref(v.Reason))
+	}
+	if len(f.eng.restores) != 1 {
+		t.Errorf("restores = %d, want 1 (the selection was found)", len(f.eng.restores))
+	}
+	if mc := v.ManifestCompare; mc == nil || mc.EntriesExpected != 0 {
+		t.Errorf("manifest_compare = %+v, want zero entries expected", mc)
+	}
+}
+
+// TestPartialNoManifestIsInconclusive: no manifest linked and no probe is the
+// base's inconclusive other, unchanged by a selection.
+func TestPartialNoManifestIsInconclusive(t *testing.T) {
+	f := newPSC(t, false)
+	v := f.run(t)
+	if v.Result != "inconclusive" || deref(v.ReasonCode) != "other" || v.ManifestCompare != nil {
+		t.Errorf("Result=%q code=%q compare=%+v", v.Result, deref(v.ReasonCode), v.ManifestCompare)
+	}
+}
+
+// TestPartialSelectedFileMissingOrAltered is criterion 5's fail half: without a
+// probe, a selected file that did not restore, or restored with other bytes,
+// fails manifest_mismatch. The files outside the selection are not counted.
+func TestPartialSelectedFileMissingOrAltered(t *testing.T) {
+	sel := func(f *pscFixture, name string) string { return filepath.Join(f.root, pscNewest, name) }
+	cases := map[string]func(*pscFixture){
+		"missing": func(f *pscFixture) { delete(f.eng.files, sel(f, "quake.sqlite")) },
+		"altered": func(f *pscFixture) { f.eng.files[sel(f, "quake.sqlite")] = []byte("CORRUPT") },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newPSC(t, true)
+			f.eng.files = map[string][]byte{}
+			for p, c := range f.files {
+				f.eng.files[p] = c
+			}
+			mutate(f)
+			v := f.run(t)
+			if v.Result != "fail" || deref(v.ReasonCode) != "manifest_mismatch" {
+				t.Fatalf("Result=%q code=%q reason=%q", v.Result, deref(v.ReasonCode), deref(v.Reason))
+			}
+			if mc := v.ManifestCompare; mc.EntriesExpected != 3 || mc.Missing+mc.Mismatched != 1 {
+				t.Errorf("manifest_compare = %+v, want one bad file of the night's 3", mc)
+			}
+		})
+	}
+}
+
+// TestPartialFilterIgnoresFilesOutsideSelection: a file the manifest holds
+// outside the selection that is absent from the restore must not fail the verify.
+func TestPartialFilterIgnoresFilesOutsideSelection(t *testing.T) {
+	f := newPSC(t, true)
+	// The older nights are in the manifest and were never restored. A pass
+	// shows they were filtered out of the comparison, not counted missing.
+	v := f.run(t)
+	if v.Result != "pass" || v.ManifestCompare.Missing != 0 {
+		t.Errorf("Result=%q compare=%+v, want pass with nothing missing", v.Result, v.ManifestCompare)
+	}
+}
+
+// TestPartialProbe is criterion 7: with psc's probe, the night's dump decides.
+func TestPartialProbe(t *testing.T) {
+	probe := "find . -name psc-db.dump | grep -q ."
+	t.Run("dump present passes", func(t *testing.T) {
+		f := newPSC(t, true)
+		f.spec.Verify.Probe = probe
+		v := f.run(t)
+		if v.Result != "pass" || v.Assertion != "probe" {
+			t.Errorf("Result=%q assertion=%q reason=%q", v.Result, v.Assertion, deref(v.Reason))
+		}
+	})
+	t.Run("night without the dump fails", func(t *testing.T) {
+		f := newPSC(t, true)
+		f.spec.Verify.Probe = probe
+		delete(f.eng.files, filepath.Join(f.root, pscNewest, "psc-db.dump"))
+		v := f.run(t)
+		if v.Result != "fail" || deref(v.ReasonCode) != "probe_failed" {
+			t.Errorf("Result=%q code=%q: older nights hold the dump but only the selection is restored", v.Result, deref(v.ReasonCode))
+		}
+	})
+}
+
+// TestPartialBracketInName is criterion 4 at the wiring level: a folder whose
+// name holds pattern characters is restored literally, because the include
+// reaches the engine escaped.
+func TestPartialBracketInName(t *testing.T) {
+	f := newPSC(t, false)
+	weird := "20[24]*?\\x"
+	f.files[filepath.Join(f.root, weird, "a.txt")] = []byte("a")
+	f.files[filepath.Join(f.root, "2010-01-01", "b.txt")] = []byte("not selected")
+	stageManifestRoots(t, f.stateDir, "psc", "6ddbafdc", []string{f.root}, f.files)
+	f.newest("20\\[24]\\*\\?\\\\x")
+	v := f.run(t)
+	if v.Result != "pass" || v.Checked["files"] != 1 || v.ManifestCompare.Extra != 0 {
+		t.Fatalf("Result=%q reason=%q checked=%v compare=%+v", v.Result, deref(v.Reason), v.Checked, v.ManifestCompare)
+	}
+	want := filepath.Join(f.root, "20\\[24]\\*\\?\\\\x")
+	if len(f.eng.restores) != 1 || !reflect.DeepEqual(f.eng.restores[0].Include, []string{want}) {
+		t.Errorf("include = %v, want [%s]", f.eng.restores[0].Include, want)
+	}
+}
+
+// TestPartialRestoreFailureAsBase: a restore error after a selection maps as at
+// the base, and the selection's scratch is still torn down.
+func TestPartialRestoreFailureAsBase(t *testing.T) {
+	f := newPSC(t, true)
+	f.eng.restoreErr = fmt.Errorf("restic restore: exit 1")
+	v := f.run(t)
+	if v.Result != "inconclusive" || deref(v.ReasonCode) != "restore_failed" || !v.ScratchDestroyed {
+		t.Errorf("Result=%q code=%q scratch destroyed=%v", v.Result, deref(v.ReasonCode), v.ScratchDestroyed)
+	}
+}
+
+// TestPartialListFaultsSurface is criterion 10, the List fault knob's surfacing
+// test: a listing error, a verify timeout during the listing and a parent
+// cancellation during the listing each give the table's non-pass record, with
+// nothing restored.
+func TestPartialListFaultsSurface(t *testing.T) {
+	t.Run("error", func(t *testing.T) {
+		f := newPSC(t, true)
+		f.eng.listErr = fmt.Errorf("restic ls: exit 1: repository unreachable")
+		v := f.run(t)
+		emit(t, "partial-list-error", v)
+		wantInconclusiveNoRestore(t, f, v, "other")
+		if !strings.Contains(deref(v.Reason), "repository unreachable") {
+			t.Errorf("reason %q lost the listing error", deref(v.Reason))
+		}
+	})
+	t.Run("verify timeout", func(t *testing.T) {
+		f := newPSC(t, true)
+		f.eng.listBlock = true
+		d := baseDeps(f.eng, f.rt, f.stateDir)
+		short := 30 * time.Millisecond
+		d.TimeoutOverride = &short
+		v, err := Run(context.Background(), f.spec, f.rt.container, "latest", d)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		emit(t, "partial-list-timeout", v)
+		wantInconclusiveNoRestore(t, f, v, "restore_timeout")
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		f := newPSC(t, true)
+		f.eng.listBlock = true
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f.eng.onList = cancel
+		v, err := Run(ctx, f.spec, f.rt.container, "latest", baseDeps(f.eng, f.rt, f.stateDir))
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		emit(t, "partial-list-cancelled", v)
+		wantInconclusiveNoRestore(t, f, v, "cancelled")
+	})
+}
+
+// shapeOf reduces decoded JSON to its member names and value types, so two
+// records can be compared without their values.
+func shapeOf(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		out := map[string]any{}
+		for k, val := range x {
+			out[k] = shapeOf(val)
+		}
+		return out
+	case []any:
+		return "array"
+	case nil:
+		return "null"
+	default:
+		return fmt.Sprintf("%T", v)
+	}
+}
+
+// TestPartialRecordShape is criterion 8: a partial record has the same members
+// with the same types as a default files-mode record, so the frozen v1 schema
+// still holds it.
+func TestPartialRecordShape(t *testing.T) {
+	decode := func(v *record.Verify) any {
+		data, err := record.MarshalVerify(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m any
+		if err := json.Unmarshal(data, &m); err != nil {
+			t.Fatal(err)
+		}
+		return shapeOf(m)
+	}
+	spec, c, eng, rt, stateDir := filesPassFixture(t)
+	base := mustRun(t, spec, c, baseDeps(eng, rt, stateDir))
+
+	f := newPSC(t, true)
+	partial := f.run(t)
+	if base.Result != "pass" || partial.Result != "pass" {
+		t.Fatalf("results %q and %q, want both pass", base.Result, partial.Result)
+	}
+	if a, b := decode(base), decode(partial); !reflect.DeepEqual(a, b) {
+		t.Errorf("partial record shape differs from the default:\n default %v\n partial %v", a, b)
+	}
+	if partial.Restored.Kind != "paths" || len(partial.Restored.Items) != 1 {
+		t.Errorf("restored = %+v", partial.Restored)
+	}
+}
+
+// TestDefaultMakesNoListAndNoInclude is criterion 9's call-side half: with
+// neither label set, verify never lists and restores with a nil Include.
+func TestDefaultMakesNoListAndNoInclude(t *testing.T) {
+	spec, c, e, rt, stateDir := filesPassFixture(t)
+	eng := e.(*fakeEngine)
+	v := mustRun(t, spec, c, baseDeps(eng, rt, stateDir))
+	if v.Result != "pass" {
+		t.Fatalf("Result=%q", v.Result)
+	}
+	if eng.listCalls != 0 {
+		t.Errorf("List called %d time(s) with no include label", eng.listCalls)
+	}
+	if len(eng.restores) != 1 || eng.restores[0].Include != nil {
+		t.Errorf("restores = %+v, want one with a nil Include", eng.restores)
+	}
+}
+
+// TestPartialChainFromDiscovery runs the path both `ballast verify` and the
+// daemon take: discovery reads the labels and the mounts, verify runs on the
+// spec it returns, and the engine receives the mapped, escaped include.
+func TestPartialChainFromDiscovery(t *testing.T) {
+	cfg, err := config.Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.HostRoots = map[string]string{"/srv": "/host/srv"}
+	c := runtime.Container{
+		ID: "abc123def456", Name: "psc", Image: "psc:1",
+		Labels: map[string]string{
+			"ballast.enable":                "true",
+			"ballast.volumes":               "/backups",
+			"ballast.verify.mode":           "files",
+			"ballast.verify.probe":          "true",
+			"ballast.verify.include-newest": "/backups/20??-??-??",
+		},
+		Mounts: []runtime.Mount{{Type: runtime.MountBind, Source: "/srv/backups", Destination: "/backups"}},
+	}
+	spec, _, err := discovery.Discover(c, cfg)
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	eng := &fakeEngine{
+		snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}},
+		files: map[string][]byte{
+			"/host/srv/backups/2026-12-23/psc-db.dump": []byte("old"),
+			"/host/srv/backups/2026-12-24/psc-db.dump": []byte("new"),
+			"/host/srv/backups/pull.log":               []byte("log"),
+		},
+	}
+	rt := &fakeRuntime{container: c}
+	v := mustRun(t, spec, c, baseDeps(eng, rt, t.TempDir()))
+	if v.Result != "pass" {
+		t.Fatalf("Result=%q code=%q reason=%q", v.Result, deref(v.ReasonCode), deref(v.Reason))
+	}
+	if len(eng.restores) != 1 || !reflect.DeepEqual(eng.restores[0].Include, []string{"/host/srv/backups/2026-12-24"}) {
+		t.Errorf("restore requests = %+v, want one include /host/srv/backups/2026-12-24", eng.restores)
+	}
+	if !reflect.DeepEqual(eng.listDirs, []string{"/host/srv/backups"}) {
+		t.Errorf("List dirs = %v", eng.listDirs)
+	}
+	if want := "psc (files: partial, /backups/2026-12-24)"; v.Dataset != want {
+		t.Errorf("dataset = %q, want %q", v.Dataset, want)
+	}
+}
+
+// --- level 1: invariants over the input space --------------------------------
+
+func TestNewestMatchPinned(t *testing.T) {
+	names := []string{"pull.log", ".partial-2026-12-25", "2026-12-24", "2026-12-23", "2026-12-9", "20261224"}
+	for pattern, want := range map[string]string{
+		"20??-??-??": "2026-12-24",
+		"*":          "pull.log",
+		"2026-12-2?": "2026-12-24",
+		"19*":        "",
+	} {
+		got, ok := newestMatch(pattern, names)
+		if got != want || ok != (want != "") {
+			t.Errorf("newestMatch(%q) = %q,%v, want %q", pattern, got, ok, want)
+		}
+	}
+}
+
+func FuzzNewestMatch(f *testing.F) {
+	f.Add("20??-??-??", "pull.log\x002026-12-24\x002026-12-23\x00.partial-2026-12-25")
+	f.Add("*", "a\x00b\x00")
+	f.Add("[", "x")
+	f.Fuzz(func(t *testing.T, pattern, joined string) {
+		if _, err := path.Match(pattern, ""); err != nil {
+			return
+		}
+		names := strings.Split(joined, "\x00")
+		got, ok := newestMatch(pattern, names)
+		var matching []string
+		for _, n := range names {
+			if m, _ := path.Match(pattern, n); m {
+				matching = append(matching, n)
+			}
+		}
+		if ok != (len(matching) > 0) {
+			t.Fatalf("found=%v but %d names match %q", ok, len(matching), pattern)
+		}
+		if !ok {
+			return
+		}
+		if m, _ := path.Match(pattern, got); !m {
+			t.Fatalf("picked %q, which does not match %q", got, pattern)
+		}
+		for _, n := range matching {
+			if n > got {
+				t.Fatalf("picked %q but %q matches and sorts higher", got, n)
+			}
+		}
+	})
+}
+
+// TestEscapeIncludePinned pins the escape on the characters restic reads as
+// pattern syntax.
+func TestEscapeIncludePinned(t *testing.T) {
+	for in, want := range map[string]string{
+		"/backups/2026-12-24": "/backups/2026-12-24",
+		"/b/[x]*?":            `/b/\[x]\*\?`,
+		`/b/a\b`:              `/b/a\\b`,
+	} {
+		if got := escapeInclude(in); got != want {
+			t.Errorf("escapeInclude(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func FuzzEscapeInclude(f *testing.F) {
+	f.Add("/backups/2026-12-24", "/backups/2026-12-2")
+	f.Add("/b/[x]*?\\", "/b/x")
+	f.Add("", "")
+	f.Fuzz(func(t *testing.T, p, other string) {
+		pat := escapeInclude(p)
+		if m, err := path.Match(pat, p); err != nil || !m {
+			t.Fatalf("escaped %q (%q) does not match itself: %v %v", p, pat, m, err)
+		}
+		if m, _ := path.Match(pat, other); m != (p == other) {
+			t.Fatalf("escaped %q matches %q = %v, want %v", p, other, m, p == other)
+		}
+	})
+}
+
+func TestFilterEntriesBoundary(t *testing.T) {
+	var entries []manifest.Entry
+	for _, p := range []string{"/backups/2026-12-2", "/backups/2026-12-2/a", "/backups/2026-12-24/a", "/backups/2026-12-24", "/backups/2026-12-24x/a", "/backups"} {
+		entries = append(entries, manifest.Entry{Path: p})
+	}
+	var got []string
+	for _, e := range filterEntries(entries, "/backups/2026-12-2") {
+		got = append(got, e.Path)
+	}
+	want := []string{"/backups/2026-12-2", "/backups/2026-12-2/a"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("filterEntries = %v, want %v", got, want)
+	}
+	if got := filterEntries(entries, "/nothing"); got == nil || len(got) != 0 {
+		t.Errorf("no entry under the selection must give an empty non-nil slice, got %#v", got)
+	}
+}
+
+func FuzzFilterEntries(f *testing.F) {
+	f.Add("/backups/2026-12-2", "/backups/2026-12-2\x00/backups/2026-12-24/a\x00/backups/2026-12-2/a")
+	f.Add("/a", "/a\x00/ab\x00/a/b\x00/")
+	f.Fuzz(func(t *testing.T, selected, joined string) {
+		if !path.IsAbs(selected) || path.Clean(selected) != selected || selected == "/" {
+			return
+		}
+		var entries []manifest.Entry
+		for _, p := range strings.Split(joined, "\x00") {
+			if !path.IsAbs(p) || path.Clean(p) != p {
+				return
+			}
+			entries = append(entries, manifest.Entry{Path: p})
+		}
+		kept := map[string]int{}
+		for _, e := range filterEntries(entries, selected) {
+			kept[e.Path]++
+		}
+		selSegs := strings.Split(selected[1:], "/")
+		for _, e := range entries {
+			segs := strings.Split(strings.TrimPrefix(e.Path, "/"), "/")
+			inside := len(segs) >= len(selSegs) && reflect.DeepEqual(segs[:len(selSegs)], selSegs)
+			if inside && kept[e.Path] == 0 {
+				t.Fatalf("%q is inside %q and was dropped", e.Path, selected)
+			}
+			if !inside && kept[e.Path] != 0 {
+				t.Fatalf("%q is outside %q and was kept", e.Path, selected)
+			}
+		}
+	})
 }
