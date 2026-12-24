@@ -7,7 +7,8 @@
 // (the //go:build integration tag). They require a real Docker socket, a real
 // restic binary on PATH, and outbound network to pull postgres and nginx
 // images, so they are run only by test/integration and skip cleanly when the
-// socket or restic is absent.
+// socket or restic is absent. The TestRealRestic* tests need restic alone, no
+// socket or network.
 //
 // Every throwaway object these tests create is prefixed "ballast-verify-itest"
 // and torn down by the verify code under test; nothing here ever touches a
@@ -22,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +31,7 @@ import (
 	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
+	"github.com/tagwright/ballast/internal/manifest"
 	"github.com/tagwright/ballast/internal/orchestrator"
 	"github.com/tagwright/ballast/internal/record"
 	"github.com/tagwright/ballast/internal/secret"
@@ -37,14 +40,24 @@ import (
 
 const itestSocket = "/var/run/docker.sock"
 
-func requireLive(t *testing.T) {
+func requireSocket(t *testing.T) {
 	t.Helper()
 	if _, err := os.Stat(itestSocket); err != nil {
 		t.Skipf("no Docker socket at %s: %v", itestSocket, err)
 	}
+}
+
+func requireRestic(t *testing.T) {
+	t.Helper()
 	if _, err := exec.LookPath("restic"); err != nil {
 		t.Skip("restic not on PATH")
 	}
+}
+
+func requireLive(t *testing.T) {
+	t.Helper()
+	requireSocket(t)
+	requireRestic(t)
 }
 
 // seedRepo initializes a throwaway restic repository in a temp dir and returns
@@ -388,5 +401,139 @@ func assertNoItestLeftovers(t *testing.T, rt runtime.Runtime) {
 				}
 			}
 		}
+	}
+}
+
+// --- partial restore against real restic (restic only, no Docker socket) ------
+
+// resticPSC backs up a psc-shaped tree with real restic and links a manifest of
+// it to the snapshot, as a backup of /backups does. The tree: three dated
+// nights (the newest with two files), a pull.log, and a folder whose name holds
+// every character restic reads as pattern syntax.
+type resticPSC struct {
+	eng      *engine.Restic
+	repo     engine.Repo
+	root     string
+	stateDir string
+	snapID   string
+}
+
+const resticOddName = "2026-12-26 [a]*?"
+
+func newResticPSC(t *testing.T) *resticPSC {
+	t.Helper()
+	requireRestic(t)
+	eng, repo := seedRepo(t)
+	root := filepath.Join(t.TempDir(), "backups")
+	for rel, content := range map[string]string{
+		"2026-12-22/psc-db.dump":       "dump 22",
+		"2026-12-23/psc-db.dump":       "dump 23",
+		"2026-12-24/psc-db.dump":       "dump 24",
+		"2026-12-24/summary.txt":       "summary 24",
+		"pull.log":                     "pulled",
+		resticOddName + "/psc-db.dump": "odd dump",
+		resticOddName + "/notes.txt":   "odd notes",
+		"2026-12-2/other.txt":          "a prefix sibling",
+	} {
+		abs := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := eng.Backup(context.Background(), engine.BackupRequest{Repo: repo, Host: "psc", Tags: []string{"ballast"}, Paths: []string{root}})
+	if err != nil {
+		t.Fatalf("backup: %v", err)
+	}
+	stateDir := t.TempDir()
+	h, err := manifest.Build([]string{root}, filepath.Join(stateDir, "manifests", "psc", "run1.json"))
+	if err != nil {
+		t.Fatalf("manifest.Build: %v", err)
+	}
+	snap := res.SnapshotID
+	if _, err := record.Write(stateDir, &record.Run{
+		Record: record.RecordType, RunID: "run1", Service: "psc", SnapshotID: &snap,
+		Manifest: &record.Manifest{Entries: h.Entries, Bytes: h.Bytes, Digest: h.Digest, Location: h.Location},
+	}); err != nil {
+		t.Fatalf("record.Write: %v", err)
+	}
+	return &resticPSC{eng: eng, repo: repo, root: root, stateDir: stateDir, snapID: snap}
+}
+
+func (p *resticPSC) verify(t *testing.T, v discovery.VerifySpec) *record.Verify {
+	t.Helper()
+	v.Mode, v.Configured, v.Timeout = discovery.VerifyModeFiles, true, 2*time.Minute
+	spec := &discovery.BackupSpec{
+		Service: "psc", ContainerID: "n/a", ContainerName: "psc", Destination: "local", RepoPath: "psc",
+		Paths: []string{p.root}, Verify: v,
+	}
+	rt := &fakeRuntime{container: runtime.Container{ID: "n/a", Name: "psc"}}
+	d := itestDeps(p.eng, rt, p.repo)
+	d.StateDir = p.stateDir
+	out, err := Run(context.Background(), spec, rt.container, "latest", d)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	return out
+}
+
+// TestRealResticPartialNewest restores only the newest night with real restic:
+// the pass counts that night's two files, restored.items is the one snapshot
+// path, and extra is 0, so nothing else reached scratch.
+func TestRealResticPartialNewest(t *testing.T) {
+	p := newResticPSC(t)
+	v := p.verify(t, discovery.VerifySpec{
+		IncludeNewest: "/backups", IncludeNewestPattern: "20??-??-??", IncludeSnapshotPath: p.root,
+	})
+	if v.Result != "pass" {
+		t.Fatalf("Result=%q code=%q reason=%q", v.Result, deref(v.ReasonCode), deref(v.Reason))
+	}
+	want := filepath.Join(p.root, "2026-12-24")
+	if !reflect.DeepEqual(v.Restored.Items, []string{want}) {
+		t.Errorf("restored.items = %v, want [%s]", v.Restored.Items, want)
+	}
+	mc := v.ManifestCompare
+	if mc == nil || mc.Extra != 0 || mc.EntriesExpected != 2 || mc.EntriesMatched != 2 || v.Checked["files"] != 2 {
+		t.Errorf("manifest_compare=%+v checked=%v, want 2 matched and extra 0", mc, v.Checked)
+	}
+	if v.Dataset != "psc (files: partial, /backups/2026-12-24)" {
+		t.Errorf("dataset = %q", v.Dataset)
+	}
+}
+
+// TestRealResticPartialBracketFolder is criterion 4 with real restic: a folder
+// whose name holds *, ?, [ and a space restores literally through the escaped
+// include, and only it is restored.
+func TestRealResticPartialBracketFolder(t *testing.T) {
+	p := newResticPSC(t)
+	v := p.verify(t, discovery.VerifySpec{
+		Include: "/backups/" + resticOddName, IncludeSnapshotPath: filepath.Join(p.root, resticOddName),
+	})
+	if v.Result != "pass" {
+		t.Fatalf("Result=%q code=%q reason=%q", v.Result, deref(v.ReasonCode), deref(v.Reason))
+	}
+	mc := v.ManifestCompare
+	if mc == nil || mc.Extra != 0 || mc.EntriesExpected != 2 || mc.EntriesMatched != 2 {
+		t.Errorf("manifest_compare=%+v, want the odd folder's 2 files and extra 0", mc)
+	}
+	if want := []string{filepath.Join(p.root, resticOddName)}; !reflect.DeepEqual(v.Restored.Items, want) {
+		t.Errorf("restored.items = %v, want %v", v.Restored.Items, want)
+	}
+}
+
+// TestRealResticPartialNoMatch: a pattern that matches nothing in the real
+// snapshot is inconclusive other, with no scratch dir made.
+func TestRealResticPartialNoMatch(t *testing.T) {
+	p := newResticPSC(t)
+	v := p.verify(t, discovery.VerifySpec{
+		IncludeNewest: "/backups", IncludeNewestPattern: "19??-??-??", IncludeSnapshotPath: p.root,
+	})
+	if v.Result != "inconclusive" || deref(v.ReasonCode) != "other" || len(v.Restored.Items) != 0 {
+		t.Errorf("Result=%q code=%q items=%v reason=%q", v.Result, deref(v.ReasonCode), v.Restored.Items, deref(v.Reason))
+	}
+	if _, err := os.Stat(filepath.Join(p.stateDir, "verify-scratch")); !os.IsNotExist(err) {
+		t.Errorf("a scratch dir was made for a verify that selected nothing (stat err=%v)", err)
 	}
 }
