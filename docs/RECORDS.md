@@ -189,6 +189,31 @@ Field by field (see the schema for exact types and the null rules):
   scratch copy of production data is a finding in its own right, so cleanup is
   part of the evidence.
 
+**Partial verify marker.** A files-mode verify of a service with
+`verify.include` or `verify.include-newest` restores one path of the snapshot,
+and the record stays inside the v1 shape: nothing is added and every member
+keeps its type. The marker is in three existing fields. `dataset` reads
+`<service> (files: partial, <container path>)`, where the path is the selection
+as the container sees it (for `verify.include-newest`, the folder the pattern
+picked). `restored` is `{kind: paths, items: [<path>]}`, one item, the selection
+as the snapshot holds it, which is the host path Ballast backed up from after
+`host_roots` translation, not the container path. `checked` and
+`manifest_compare` cover the selected set only: the backup-time manifest is
+narrowed to the selection on a `/` boundary (`/backups/2026-12-2` takes in
+nothing under `/backups/2026-12-24`), so `checked.files` and `checked.bytes`
+are that set's count and size, and `extra` counts files restored beyond it. A
+service with neither label gets the record it always did, a `dataset` of
+`<service> (files: N paths)` and `items` naming every backed-up path.
+
+A partial verify is `inconclusive` with `reason_code` `other`, and nothing
+restored, when the selection finds nothing to check: the `verify.include-newest`
+pattern matches no entry, a `verify.include` path is not in the snapshot, the
+path lies under no backed-up mount, or the snapshot's listing fails. A listing
+that times out is `restore_timeout` and one cut off by cancellation is
+`cancelled`. With no probe, a snapshot with no linked manifest, or a manifest
+with no entry under the selection, is also `inconclusive` `other`: there is
+nothing to assert against, and a pass on an empty set would prove nothing.
+
 Only the probe (or, in probe-less files mode, the manifest diff) turns a verify
 into `pass` or `fail`. Everything that stops the assertion from running at all,
 a missing snapshot, an unpullable image, a failed or timed-out restore, is
