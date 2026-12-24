@@ -331,7 +331,7 @@ func (r *run) baseRecord(snapshotReq string, started time.Time) *record.Verify {
 	v.Image = nil
 	v.Environment = record.Environment{
 		Kind:            "scratch-dir",
-		Location:        "",
+		Location:        r.plannedScratchDir(v.VerifyID),
 		Image:           nil,
 		Network:         nil,
 		NetworkIsolated: true,
@@ -392,12 +392,19 @@ func (r *run) scratchRoot() string {
 	return os.TempDir()
 }
 
+// plannedScratchDir is the path makeScratchDir creates for a verify id. The
+// record names it from the start, so a verify that ends before anything is made
+// still carries the non-empty environment.location the schema requires.
+func (r *run) plannedScratchDir(verifyID string) string {
+	return filepath.Join(r.scratchRoot(), scratchDirPrefix+verifyID)
+}
+
 func (r *run) makeScratchDir() error {
 	root := r.scratchRoot()
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
 	}
-	dir := filepath.Join(root, scratchDirPrefix+r.v.VerifyID)
+	dir := r.plannedScratchDir(r.v.VerifyID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}

@@ -522,6 +522,67 @@ func noScratch(t *testing.T, stateDir string) {
 	}
 }
 
+// wantRequiredMembers asserts the string members verify.v1.json requires to be
+// non-empty are non-empty, environment.location included, which a verify that
+// ends before it makes anything must still name.
+func wantRequiredMembers(t *testing.T, v *record.Verify) {
+	t.Helper()
+	for name, val := range map[string]string{
+		"verify_id":            v.VerifyID,
+		"service":              v.Service,
+		"dataset":              v.Dataset,
+		"environment.kind":     v.Environment.Kind,
+		"environment.location": v.Environment.Location,
+		"ballast_version":      v.BallastVersion,
+	} {
+		if val == "" {
+			t.Errorf("required member %s is empty on a %s/%s record", name, v.Result, deref(v.ReasonCode))
+		}
+	}
+}
+
+// TestEarlyExitRecordsNameTheirEnvironment: every record that ends before a
+// scratch dir or throwaway exists still carries the non-empty
+// environment.location the frozen schema requires, in each mode.
+func TestEarlyExitRecordsNameTheirEnvironment(t *testing.T) {
+	run := func(spec *discovery.BackupSpec, eng *fakeEngine, rt *fakeRuntime, stateDir string) *record.Verify {
+		return mustRun(t, spec, rt.container, baseDeps(eng, rt, stateDir))
+	}
+	t.Run("base files snapshot missing", func(t *testing.T) {
+		stateDir := t.TempDir()
+		rt := &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "photos"}}
+		spec := baseSpec("photos", discovery.VerifySpec{Mode: discovery.VerifyModeFiles})
+		spec.Paths = []string{"/data"}
+		v := run(spec, &fakeEngine{}, rt, stateDir)
+		emit(t, "base-files-snapshot-missing", v)
+		wantRequiredMembers(t, v)
+		noScratch(t, stateDir)
+	})
+	t.Run("partial snapshot missing", func(t *testing.T) {
+		f := newPSC(t, true)
+		f.eng.snaps = nil
+		v := f.run(t)
+		emit(t, "partial-snapshot-missing", v)
+		wantRequiredMembers(t, v)
+		noScratch(t, f.stateDir)
+	})
+	t.Run("container no volumes", func(t *testing.T) {
+		stateDir := t.TempDir()
+		rt := &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "db"}}
+		spec := baseSpec("db", discovery.VerifySpec{Mode: discovery.VerifyModeContainer})
+		v := run(spec, &fakeEngine{}, rt, stateDir)
+		emit(t, "container-no-volumes", v)
+		wantRequiredMembers(t, v)
+	})
+	t.Run("unknown mode", func(t *testing.T) {
+		stateDir := t.TempDir()
+		rt := &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "db"}}
+		spec := baseSpec("db", discovery.VerifySpec{Mode: discovery.VerifyMode("nope")})
+		v := run(spec, &fakeEngine{}, rt, stateDir)
+		wantRequiredMembers(t, v)
+	})
+}
+
 // wantNonPass asserts a record is an inconclusive with the given code and that
 // nothing was restored.
 func wantInconclusiveNoRestore(t *testing.T, f *pscFixture, v *record.Verify, code string) {
@@ -533,6 +594,7 @@ func wantInconclusiveNoRestore(t *testing.T, f *pscFixture, v *record.Verify, co
 		t.Errorf("Restore was called %d time(s), want none", len(f.eng.restores))
 	}
 	noScratch(t, f.stateDir)
+	wantRequiredMembers(t, v)
 }
 
 // TestPartialNewestPass is criteria 3, 4, 5 and 8 through verify.Run: the

@@ -53,7 +53,6 @@ func (r *run) runFiles() {
 		r.inconclusive("scratch_unavailable", fmt.Sprintf("create scratch directory: %v", err))
 		return
 	}
-	r.v.Environment.Location = r.scratchDir
 	if sel != nil {
 		r.v.Restored = record.Restored{Kind: "paths", Items: []string{sel.snapshotPath}}
 		r.v.Dataset = partialDataset(r.spec.Service, sel.containerPath)
