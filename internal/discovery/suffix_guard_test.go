@@ -85,6 +85,9 @@ var suffixProbes = map[string]probe{
 	"verify.data-engine": {base: map[string]string{"verify": "true"}, value: "postgres"},
 	"verify.schedule":    {base: map[string]string{"verify": "true"}, value: "@daily"},
 	"verify.env.FOO":     {base: map[string]string{"verify": "true"}, value: "bar"},
+
+	"verify.include":        {base: map[string]string{"verify": "true"}, value: "/data/sub"},
+	"verify.include-newest": {base: map[string]string{"verify": "true"}, value: "/data/20??-??-??"},
 }
 
 func guardConfig(t *testing.T) *config.Config {
@@ -248,6 +251,54 @@ func TestLabelSuffixGuardNegative_ConsultDropped(t *testing.T) {
 	got := suffixProblems(acceptedSuffixes(), docSuffixes(t), suffixProbes, d, guardConfig(t))
 	if !contains(got, "accepted but never consulted: retention.last") {
 		t.Fatalf("guard did not flag a dropped consult; problems: %v", got)
+	}
+}
+
+// TestLabelSuffixGuardNegative_IncludeSuffixes: for each partial-restore
+// suffix, a discoverer that stops reading it is flagged, and a docs table
+// without its row is flagged.
+func TestLabelSuffixGuardNegative_IncludeSuffixes(t *testing.T) {
+	cfg := guardConfig(t)
+	for _, suffix := range []string{"verify.include", "verify.include-newest"} {
+		d := func(c runtime.Container, cfg *config.Config) (*BackupSpec, []string, error) {
+			delete(c.Labels, "ballast."+suffix)
+			return Discover(c, cfg)
+		}
+		got := suffixProblems(acceptedSuffixes(), docSuffixes(t), suffixProbes, d, cfg)
+		if !contains(got, "accepted but never consulted: "+suffix) {
+			t.Errorf("%s: guard did not flag a dropped consult; problems: %v", suffix, got)
+		}
+
+		var docs []string
+		for _, s := range docSuffixes(t) {
+			if s != suffix {
+				docs = append(docs, s)
+			}
+		}
+		got = suffixProblems(acceptedSuffixes(), docs, suffixProbes, Discover, cfg)
+		if !contains(got, "accepted but not in docs/LABELS.md: "+suffix) {
+			t.Errorf("%s: guard did not flag a missing docs row; problems: %v", suffix, got)
+		}
+
+		probes := map[string]probe{}
+		for k, v := range suffixProbes {
+			if k != suffix {
+				probes[k] = v
+			}
+		}
+		got = suffixProblems(acceptedSuffixes(), docSuffixes(t), probes, Discover, cfg)
+		if !contains(got, "no probe for accepted suffix: "+suffix) {
+			t.Errorf("%s: guard did not flag a missing probe; problems: %v", suffix, got)
+		}
+
+		// Documented but dropped from the whitelist.
+		knownSuffixes[suffix] = false
+		delete(knownSuffixes, suffix)
+		got = suffixProblems(acceptedSuffixes(), docSuffixes(t), suffixProbes, Discover, cfg)
+		knownSuffixes[suffix] = true
+		if !contains(got, "in docs/LABELS.md but not accepted: "+suffix) {
+			t.Errorf("%s: guard did not flag a dropped whitelist entry; problems: %v", suffix, got)
+		}
 	}
 }
 

@@ -128,6 +128,9 @@ var knownSuffixes = map[string]bool{
 	"verify.user":        true,
 	"verify.data-engine": true,
 	"verify.schedule":    true,
+
+	"verify.include":        true,
+	"verify.include-newest": true,
 }
 
 // recognizedFamily reports whether suffix belongs to one of the three grammar

@@ -159,6 +159,27 @@ func mountLabel(m runtime.Mount) string {
 // with a warning rather than failing discovery outright, matching the
 // grammar's WARN-and-continue contract.
 func resolveVolumes(c runtime.Container, norm map[string]string, cfg *config.Config) (paths []string, warnings []string) {
+	if v, ok := norm["volumes"]; ok && strings.TrimSpace(v) == "none" {
+		return nil, nil
+	}
+	backed, warnings := resolveMounts(c, norm, cfg)
+	paths = make([]string, 0, len(backed))
+	for _, b := range backed {
+		paths = append(paths, b.Host)
+	}
+	return paths, warnings
+}
+
+// backedMount is one mount that is backed up: its container-side destination
+// and the ballast-visible host path it translates to.
+type backedMount struct {
+	Dest string
+	Host string
+}
+
+// resolveMounts is resolveVolumes' body, keeping each backed-up mount's
+// container-side destination next to its translated host path.
+func resolveMounts(c runtime.Container, norm map[string]string, cfg *config.Config) (backed []backedMount, warnings []string) {
 	volumesLabel, hasVolumes := norm["volumes"]
 	if hasVolumes && strings.TrimSpace(volumesLabel) == "none" {
 		return nil, nil
@@ -185,7 +206,6 @@ func resolveVolumes(c runtime.Container, norm map[string]string, cfg *config.Con
 	}
 	selected = excludeByTokens(selected, splitCSV(norm["volumes.exclude"]))
 
-	paths = make([]string, 0, len(selected))
 	for _, m := range selected {
 		target, ok := translateHostPath(m.Source, cfg.HostRoots)
 		if !ok {
@@ -194,7 +214,30 @@ func resolveVolumes(c runtime.Container, norm map[string]string, cfg *config.Con
 				mountLabel(m), m.Source))
 			continue
 		}
-		paths = append(paths, target)
+		backed = append(backed, backedMount{Dest: m.Destination, Host: target})
 	}
-	return paths, warnings
+	return backed, warnings
+}
+
+// mapContainerPath maps an absolute container-side path to the ballast-visible
+// path it is backed up under: the backed-up mount whose destination equals p
+// or is its longest prefix on a "/" boundary, with the remainder appended to
+// that mount's translated host path. It reports false when no backed-up mount
+// holds p. "/backupsX/y" is not under a "/backups" mount.
+func mapContainerPath(p string, backed []backedMount) (string, bool) {
+	best, bestLen := -1, -1
+	for i, b := range backed {
+		d := strings.TrimSuffix(b.Dest, "/")
+		if p != d && !strings.HasPrefix(p, d+"/") {
+			continue
+		}
+		if len(d) > bestLen {
+			best, bestLen = i, len(d)
+		}
+	}
+	if best < 0 {
+		return "", false
+	}
+	rem := strings.TrimPrefix(p, strings.TrimSuffix(backed[best].Dest, "/"))
+	return filepath.Join(backed[best].Host, rem), true
 }
