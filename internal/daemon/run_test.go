@@ -41,6 +41,9 @@ func (benignEngine) Check(context.Context, engine.Repo, bool) error             
 func (benignEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot, error) {
 	return nil, nil
 }
+func (benignEngine) List(context.Context, engine.Repo, string, string) ([]engine.Node, error) {
+	return nil, nil
+}
 func (benignEngine) Restore(context.Context, engine.RestoreRequest) error { return nil }
 func (benignEngine) Name() string                                        { return "benign" }
 

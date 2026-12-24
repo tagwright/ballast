@@ -56,6 +56,11 @@ type Engine interface {
 	// Restore restores a snapshot to a target directory.
 	Restore(ctx context.Context, req RestoreRequest) error
 
+	// List returns the entries directly under dir in a snapshot, from tree
+	// metadata alone: nothing is restored. dir is a path as the snapshot holds
+	// it (an absolute path).
+	List(ctx context.Context, repo Repo, snapshotID, dir string) ([]Node, error)
+
 	// Name identifies the driver, e.g. "restic".
 	Name() string
 }
@@ -157,6 +162,13 @@ type Snapshot struct {
 	Tags     []string
 	Paths    []string
 	Hostname string
+}
+
+// Node is one entry in a snapshot's file tree.
+type Node struct {
+	Name string // last path segment
+	Type string // restic node type: "file", "dir", "symlink", ...
+	Path string // absolute path inside the snapshot
 }
 
 // RestoreRequest restores a snapshot (or the latest, if SnapshotID is "latest")

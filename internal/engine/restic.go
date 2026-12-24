@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -335,6 +336,58 @@ func (r *Restic) Snapshots(ctx context.Context, repo Repo) ([]Snapshot, error) {
 		})
 	}
 	return snapshots, nil
+}
+
+// resticLsLine is one line of `restic ls --json` output: the snapshot header
+// first, then one object per node.
+type resticLsLine struct {
+	StructType string `json:"struct_type"`
+	Name       string `json:"name"`
+	Type       string `json:"type"`
+	Path       string `json:"path"`
+}
+
+// List returns the entries directly under dir in snapshotID using
+// `restic ls --json`, which reads tree metadata only. restic also prints dir
+// itself, so only nodes whose parent is dir are kept.
+func (r *Restic) List(ctx context.Context, repo Repo, snapshotID, dir string) ([]Node, error) {
+	if snapshotID == "" {
+		snapshotID = "latest"
+	}
+	res, err := r.run(ctx, repo, nil, "ls", "--json", snapshotID, dir)
+	if err != nil {
+		return nil, fmt.Errorf("engine: ls: %w", err)
+	}
+
+	var nodes []Node
+	dec := json.NewDecoder(bytes.NewReader(res.Stdout))
+	for {
+		var line resticLsLine
+		if err := dec.Decode(&line); err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, fmt.Errorf("engine: ls: parse output: %w", err)
+		}
+		if line.StructType != "node" {
+			continue
+		}
+		nodes = append(nodes, Node{Name: line.Name, Type: line.Type, Path: line.Path})
+	}
+	return DirectChildren(dir, nodes), nil
+}
+
+// DirectChildren keeps the nodes whose path's parent is dir, so an engine's
+// listing of dir (which may include dir itself, or deeper nodes) reduces to dir's
+// own entries.
+func DirectChildren(dir string, nodes []Node) []Node {
+	dir = path.Clean(dir)
+	var out []Node
+	for _, n := range nodes {
+		if n.Path != "" && path.Clean(n.Path) != dir && path.Dir(n.Path) == dir {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func (r *Restic) Restore(ctx context.Context, req RestoreRequest) error {

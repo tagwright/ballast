@@ -41,6 +41,9 @@ func (f fakeEngine) Check(context.Context, engine.Repo, bool) error {
 func (f fakeEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot, error) {
 	return nil, engine.ErrNotImplemented
 }
+func (f fakeEngine) List(context.Context, engine.Repo, string, string) ([]engine.Node, error) {
+	return nil, engine.ErrNotImplemented
+}
 func (f fakeEngine) Restore(context.Context, engine.RestoreRequest) error {
 	return engine.ErrNotImplemented
 }
