@@ -31,9 +31,17 @@ REPO_ROOT="$(cd "$HARNESS_DIR/../.." && pwd)"
 
 RUNNER=ballast-itest-verify-partial-runner
 
-# Same restic release and checksum the production Dockerfile pins.
-RESTIC_VERSION=0.19.1
-RESTIC_SHA256=f415415624dcc452f2a02b8c33641791a8c6d6d3b65bbb3543fcf9a25151585c
+# The restic release and checksum the production Dockerfile pins, read from it
+# here so the two cannot drift apart. An empty read stops the run.
+dockerfile_arg() {
+  sed -n "s/^ARG $1=//p" "$REPO_ROOT/Dockerfile" | head -n 1
+}
+RESTIC_VERSION="$(dockerfile_arg RESTIC_VERSION)"
+RESTIC_SHA256="$(dockerfile_arg RESTIC_SHA256)"
+if [ -z "$RESTIC_VERSION" ] || [ -z "$RESTIC_SHA256" ]; then
+  echo "FAIL: could not read RESTIC_VERSION and RESTIC_SHA256 from $REPO_ROOT/Dockerfile" >&2
+  exit 1
+fi
 
 # Every test this scenario must see pass.
 REQUIRED_TESTS="TestRealResticPartialNewest TestRealResticPartialBracketFolder TestRealResticPartialNoMatch"
