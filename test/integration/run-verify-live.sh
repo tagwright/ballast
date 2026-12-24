@@ -172,6 +172,13 @@ expect "newest dataset" "$(jfield "$OUT" 'd["dataset"]')" "$SVC_NEWEST (files: p
 expect "newest restored.kind" "$(jfield "$OUT" 'd["restored"]["kind"]')" paths
 expect "newest restored.items count" "$(jfield "$OUT" 'len(d["restored"]["items"])')" 1
 expect "newest restored.items" "$(jfield "$OUT" 'd["restored"]["items"][0]')" "$TREE/2026-12-24"
+# Only the selected night may have been restored. A full restore would leave the
+# other nights, the dot folder and pull.log behind as extras and fail here.
+NIGHT_FILES="$(find "$TREE/2026-12-24" -type f | wc -l | tr -d ' ')"
+expect "newest manifest_compare.extra" "$(jfield "$OUT" 'd["manifest_compare"]["extra"]')" 0
+expect "newest manifest_compare.entries_expected" "$(jfield "$OUT" 'd["manifest_compare"]["entries_expected"]')" "$NIGHT_FILES"
+expect "newest manifest_compare.entries_matched" "$(jfield "$OUT" 'd["manifest_compare"]["entries_matched"]')" "$NIGHT_FILES"
+expect "newest checked.files" "$(jfield "$OUT" 'd["checked"]["files"]')" "$NIGHT_FILES"
 step_done verify-newest
 
 # =============================================================================
@@ -186,6 +193,11 @@ if [ "$RC" -eq 0 ]; then
 fi
 expect "nomatch result" "$(jfield "$OUT" 'd["result"]')" inconclusive
 expect "nomatch reason_code" "$(jfield "$OUT" 'd["reason_code"]')" other
+# Nothing was restored.
+expect "nomatch restored.items" "$(jfield "$OUT" 'd["restored"]["items"]')" "[]"
+expect "nomatch checked.files" "$(jfield "$OUT" 'd["checked"].get("files", 0)')" 0
+expect "nomatch checked.bytes" "$(jfield "$OUT" 'd["checked"].get("bytes", 0)')" 0
+expect "nomatch environment.location set" "$(jfield "$OUT" 'bool(d["environment"]["location"])')" True
 step_done verify-nomatch
 
 # =============================================================================
