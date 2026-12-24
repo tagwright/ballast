@@ -326,8 +326,9 @@ func (r *run) baseRecord(snapshotReq string, started time.Time) *record.Verify {
 	if _, value, partial := partialLabel(vspec); partial && vspec.Mode == discovery.VerifyModeFiles {
 		v.Dataset = partialDataset(r.spec.Service, value)
 	}
-	// image (top level) and environment default to the files-mode shape; the
-	// container modes overwrite them when they stand a container up.
+	// image (top level) and environment name the environment this mode plans
+	// to use, so a verify that ends before it exists still says which one.
+	// The container modes overwrite them with the same values once they run.
 	v.Image = nil
 	v.Environment = record.Environment{
 		Kind:            "scratch-dir",
@@ -335,6 +336,20 @@ func (r *run) baseRecord(snapshotReq string, started time.Time) *record.Verify {
 		Image:           nil,
 		Network:         nil,
 		NetworkIsolated: true,
+	}
+	if vspec.Mode == discovery.VerifyModeContainer || vspec.Mode == discovery.VerifyModeStreamRestore {
+		name := r.throwawayNameFor(v.VerifyID)
+		v.Environment = record.Environment{
+			Kind:            "throwaway-container",
+			Location:        name,
+			NetworkIsolated: true,
+		}
+		if image := firstNonEmpty(vspec.Image, r.spec.Image); image != "" {
+			netName := name + "-net"
+			v.Image = &image
+			v.Environment.Image = &image
+			v.Environment.Network = &netName
+		}
 	}
 	return v
 }

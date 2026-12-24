@@ -21,7 +21,13 @@ import (
 // throwaway objects: <prefix>-<sanitized service>-<short verify id>. The suffix
 // keeps concurrent verifies of the same service from colliding.
 func (r *run) throwawayName() string {
-	return fmt.Sprintf("%s-%s-%s", r.d.NamePrefix, sanitizeName(r.spec.Service), shortID(r.v.VerifyID))
+	return r.throwawayNameFor(r.v.VerifyID)
+}
+
+// throwawayNameFor is the name for a given verify id, so the record can name
+// its planned throwaway before r.v is set.
+func (r *run) throwawayNameFor(verifyID string) string {
+	return fmt.Sprintf("%s-%s-%s", r.d.NamePrefix, sanitizeName(r.spec.Service), shortID(verifyID))
 }
 
 // labels returns the label set stamped on every throwaway object so the orphan

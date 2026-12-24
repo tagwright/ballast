@@ -541,6 +541,39 @@ func wantRequiredMembers(t *testing.T, v *record.Verify) {
 	}
 }
 
+// wantPlannedThrowaway asserts an early-exit container or stream-restore record
+// names the throwaway container it would have used, never a scratch dir. The
+// expected name is built here from the id, not taken from the code under test.
+func wantPlannedThrowaway(t *testing.T, v *record.Verify, image string) {
+	t.Helper()
+	name := "ballast-verify-itest-" + v.Service + "-" + strings.ToLower(v.VerifyID[len(v.VerifyID)-8:])
+	e := v.Environment
+	if e.Kind != "throwaway-container" || e.Location != name || !e.NetworkIsolated {
+		t.Errorf("environment = %+v, want throwaway-container at %q, isolated", e, name)
+	}
+	if image == "" {
+		if e.Image != nil || v.Image != nil || e.Network != nil {
+			t.Errorf("no image known, but image=%v top=%v network=%v", e.Image, v.Image, e.Network)
+		}
+		return
+	}
+	if e.Image == nil || *e.Image != image || v.Image == nil || *v.Image != image {
+		t.Errorf("image = %v / %v, want %q", e.Image, v.Image, image)
+	}
+	if e.Network == nil || *e.Network != name+"-net" {
+		t.Errorf("network = %v, want %q", e.Network, name+"-net")
+	}
+}
+
+// wantPlannedScratch asserts a files-mode early-exit record names a scratch dir.
+func wantPlannedScratch(t *testing.T, v *record.Verify, stateDir string) {
+	t.Helper()
+	want := filepath.Join(stateDir, "verify-scratch", scratchDirPrefix+v.VerifyID)
+	if v.Environment.Kind != "scratch-dir" || v.Environment.Location != want {
+		t.Errorf("environment = %+v, want scratch-dir at %q", v.Environment, want)
+	}
+}
+
 // TestEarlyExitRecordsNameTheirEnvironment: every record that ends before a
 // scratch dir or throwaway exists still carries the non-empty
 // environment.location the frozen schema requires, in each mode.
@@ -556,6 +589,7 @@ func TestEarlyExitRecordsNameTheirEnvironment(t *testing.T) {
 		v := run(spec, &fakeEngine{}, rt, stateDir)
 		emit(t, "base-files-snapshot-missing", v)
 		wantRequiredMembers(t, v)
+		wantPlannedScratch(t, v, stateDir)
 		noScratch(t, stateDir)
 	})
 	t.Run("partial snapshot missing", func(t *testing.T) {
@@ -573,6 +607,49 @@ func TestEarlyExitRecordsNameTheirEnvironment(t *testing.T) {
 		v := run(spec, &fakeEngine{}, rt, stateDir)
 		emit(t, "container-no-volumes", v)
 		wantRequiredMembers(t, v)
+		wantPlannedThrowaway(t, v, "postgres:16")
+	})
+	t.Run("container no image", func(t *testing.T) {
+		stateDir := t.TempDir()
+		rt := &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "db"}}
+		spec := baseSpec("db", discovery.VerifySpec{Mode: discovery.VerifyModeContainer})
+		spec.Image = ""
+		v := run(spec, &fakeEngine{}, rt, stateDir)
+		emit(t, "container-no-image", v)
+		wantRequiredMembers(t, v)
+		wantPlannedThrowaway(t, v, "")
+	})
+	t.Run("container runtime unavailable", func(t *testing.T) {
+		stateDir := t.TempDir()
+		rt := &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "db"}}
+		spec := baseSpec("db", discovery.VerifySpec{Mode: discovery.VerifyModeContainer})
+		deps := baseDeps(&fakeEngine{}, rt, stateDir)
+		deps.Runtime = baseOnlyRuntime{rt}
+		v := mustRun(t, spec, rt.container, deps)
+		emit(t, "container-runtime-unavailable", v)
+		wantRequiredMembers(t, v)
+		wantPlannedThrowaway(t, v, "postgres:16")
+	})
+	t.Run("stream-restore runtime unavailable", func(t *testing.T) {
+		stateDir := t.TempDir()
+		rt := &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "app-db"}}
+		deps := baseDeps(streamEngine(), rt, stateDir)
+		deps.Runtime = baseOnlyRuntime{rt}
+		v := mustRun(t, streamSpec("app-db"), rt.container, deps)
+		emit(t, "stream-runtime-unavailable", v)
+		wantRequiredMembers(t, v)
+		wantPlannedThrowaway(t, v, streamSpec("app-db").Image)
+	})
+	t.Run("stream-restore no image", func(t *testing.T) {
+		stateDir := t.TempDir()
+		rt := &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "app-db"}}
+		spec := streamSpec("app-db")
+		spec.Image = ""
+		spec.Verify.Image = ""
+		v := mustRun(t, spec, rt.container, baseDeps(streamEngine(), rt, stateDir))
+		emit(t, "stream-no-image", v)
+		wantRequiredMembers(t, v)
+		wantPlannedThrowaway(t, v, "")
 	})
 	t.Run("unknown mode", func(t *testing.T) {
 		stateDir := t.TempDir()
@@ -580,6 +657,7 @@ func TestEarlyExitRecordsNameTheirEnvironment(t *testing.T) {
 		spec := baseSpec("db", discovery.VerifySpec{Mode: discovery.VerifyMode("nope")})
 		v := run(spec, &fakeEngine{}, rt, stateDir)
 		wantRequiredMembers(t, v)
+		wantPlannedScratch(t, v, stateDir)
 	})
 }
 

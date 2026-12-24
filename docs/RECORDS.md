@@ -212,8 +212,10 @@ listing fails. A listing that times out is `restore_timeout`. One cut off by
 cancellation is `cancelled`. With no probe, two more cases are `inconclusive`
 `other`: a snapshot with no linked manifest, and a manifest with no entry under
 the selection. There is nothing to assert against, and a pass on an
-empty set would prove nothing. When a verify ends before it makes a scratch
-directory, `environment.location` still names the path it would have used.
+empty set would prove nothing. When a verify ends before it makes its
+environment, `environment` still names the one planned for the mode. Files mode
+names the scratch directory path. Container and stream-restore modes name the
+throwaway container, with its image and network when the image is known.
 
 Only the probe (or, in probe-less files mode, the manifest diff) turns a verify
 into `pass` or `fail`. Everything that stops the assertion from running at all,
