@@ -39,6 +39,7 @@ SCENARIOS=(
   run-dupe.sh
   run-ensurerepo-guard.sh
   run-verify-partial.sh
+  run-verify-live.sh
   run-volumes.sh
   run-repo-path.sh
   run-password-secret.sh

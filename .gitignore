@@ -33,6 +33,7 @@
 /test/integration/repos-splay/
 /test/integration/markers-splay/
 /test/integration/repos-volumes/
+/test/integration/work-verify-live/
 /test/integration/restore-volumes/
 /test/integration/repos-dupe/
 /test/integration/repos-alias/
