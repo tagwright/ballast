@@ -147,6 +147,7 @@ func run(ctx context.Context, d Deps) error {
 	if err != nil {
 		return fmt.Errorf("daemon: %w", err)
 	}
+	schedCfg.Logger = logger
 	sched, err := schedule.New(schedCfg)
 	if err != nil {
 		return fmt.Errorf("daemon: build scheduler: %w", err)

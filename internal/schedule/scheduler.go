@@ -19,9 +19,14 @@ const (
 	defaultWindowEnd   = "05:00"
 )
 
-// idleWait is how long Run sleeps when no job is registered. Add wakes it
-// immediately, so this only bounds the worst case for an empty Scheduler.
-const idleWait = time.Hour
+// maxWait is the longest Run sleeps before it reads the clock again. A timer
+// counts elapsed time, so without this limit a clock corrected during a long
+// sleep would go unseen until the old next firing.
+const maxWait = time.Minute
+
+// clockBackTolerance is how far the clock may move back between two passes
+// before pending firings are computed again.
+const clockBackTolerance = time.Minute
 
 // Job is one scheduled unit of work: a named backup run on a schedule
 // expression.
@@ -57,6 +62,10 @@ type Config struct {
 	// default: only an explicit false actually disables it. Raw cron and
 	// "@every <dur>" schedules are never splayed regardless of this setting.
 	Splay *bool
+
+	// Logger receives the scheduler's own warnings and errors. Defaults to
+	// slog.Default() when nil.
+	Logger *slog.Logger
 }
 
 // entry is a registered job plus its scheduling state.
@@ -81,6 +90,8 @@ type Scheduler struct {
 	mu      sync.Mutex
 	entries map[string]*entry
 	now     func() time.Time
+	// lastPass is the wall clock time of the previous collectDue pass.
+	lastPass time.Time
 
 	wake chan struct{}
 	sem  chan struct{}
@@ -114,6 +125,11 @@ func New(cfg Config) (*Scheduler, error) {
 		splay = *cfg.Splay
 	}
 
+	log := cfg.Logger
+	if log == nil {
+		log = slog.Default()
+	}
+
 	return &Scheduler{
 		window:      window,
 		concurrency: concurrency,
@@ -122,7 +138,7 @@ func New(cfg Config) (*Scheduler, error) {
 		now:         time.Now,
 		wake:        make(chan struct{}, 1),
 		sem:         make(chan struct{}, concurrency),
-		log:         slog.Default(),
+		log:         log,
 	}, nil
 }
 
@@ -175,10 +191,10 @@ func (s *Scheduler) notifyWake() {
 }
 
 // Run is the scheduler loop: it computes the soonest next firing across all
-// registered jobs, sleeps until then (or until Add/Remove or ctx wakes it
-// early), dispatches every job due at that instant, and repeats. Dispatch
-// honors Concurrency via a bounded worker pool. Run returns once ctx is
-// cancelled, after waiting for any in-flight jobs to finish.
+// registered jobs, sleeps until then (for at most maxWait at a time, or until
+// Add or ctx wakes it early), dispatches every job due at that instant, and
+// repeats. Dispatch honors Concurrency via a bounded worker pool. Run returns
+// once ctx is cancelled, after waiting for any in-flight jobs to finish.
 func (s *Scheduler) Run(ctx context.Context) {
 	defer s.wg.Wait()
 
@@ -197,13 +213,9 @@ func (s *Scheduler) Run(ctx context.Context) {
 			continue
 		}
 
-		wait := idleWait
+		wait := maxWait
 		if !soonest.IsZero() {
-			if d := soonest.Sub(s.clock()); d > 0 {
-				wait = d
-			} else {
-				wait = 0
-			}
+			wait = max(0, min(wait, soonest.Sub(s.clock())))
 		}
 
 		timer := time.NewTimer(wait)
@@ -234,37 +246,72 @@ func (s *Scheduler) clock() time.Time {
 // running is skipped (logged) rather than dispatched or queued: this is
 // the overlap rule that keeps a slow job from piling up a backlog,
 // including when the scheduler has fallen behind by more than one period.
+//
+// When the clock has moved back since the last pass, every entry still waiting
+// for a time on the old clock is given its next firing on the new one.
 func (s *Scheduler) collectDue() (soonest time.Time, ready []*entry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.now()
+	movedBack := !s.lastPass.IsZero() && now.Before(s.lastPass.Add(-clockBackTolerance))
+	if movedBack {
+		s.log.Warn("schedule: the clock moved back, computing the next runs again",
+			"from", s.lastPass, "to", now)
+	}
+	// Round drops the monotonic reading time.Now carries. Two times that both
+	// have one are compared by it, and it never moves back.
+	s.lastPass = now.Round(0)
 
 	for _, e := range s.entries {
+		ok := true
 		if e.nextFire.IsZero() {
-			e.nextFire = e.next(now)
-		}
-
-		for !e.nextFire.After(now) {
-			if e.running {
-				s.log.Warn("schedule: skipping overlapping run",
-					"job", e.job.Name, "scheduled", e.nextFire)
-				e.nextFire = e.next(e.nextFire)
-				continue
+			ok = s.advance(e, now)
+		} else if movedBack {
+			// Only ever earlier: an "@every" job counts elapsed time, so its
+			// pending firing still stands.
+			if next := e.next(now); next.After(now) && next.Before(e.nextFire) {
+				e.nextFire = next
 			}
-			e.running = true
-			ready = append(ready, e)
-			e.nextFire = e.next(e.nextFire)
-			break
 		}
 
-		if soonest.IsZero() || e.nextFire.Before(soonest) {
+		for ok && !e.nextFire.After(now) {
+			due := e.nextFire
+			ok = s.advance(e, due)
+			if !e.running {
+				e.running = true
+				ready = append(ready, e)
+				break
+			}
+			if ok {
+				s.log.Warn("schedule: skipping overlapping run",
+					"job", e.job.Name, "scheduled", due)
+			}
+		}
+
+		if ok && (soonest.IsZero() || e.nextFire.Before(soonest)) {
 			soonest = e.nextFire
 		}
 	}
 
 	sort.Slice(ready, func(i, j int) bool { return ready[i].job.Name < ready[j].job.Name })
 	return soonest, ready
+}
+
+// advance moves e to its first firing after from. A schedule that has none is
+// removed and logged, and advance returns false: asking it again would give the
+// same answer, and a loop on that answer would hold up every other job. The
+// caller holds s.mu.
+func (s *Scheduler) advance(e *entry, from time.Time) bool {
+	next := e.next(from)
+	if !next.After(from) {
+		s.log.Error("schedule: this schedule has no next run, so the job no longer runs. Change the schedule to bring it back",
+			"job", e.job.Name, "schedule", e.job.Schedule, "after", from)
+		delete(s.entries, e.job.Name)
+		return false
+	}
+	e.nextFire = next
+	return true
 }
 
 // dispatch runs e's job in a worker goroutine, bounded by the Concurrency

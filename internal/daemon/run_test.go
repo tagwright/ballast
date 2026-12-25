@@ -8,12 +8,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"log/slog"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tagwright/courier"
@@ -313,6 +318,170 @@ func TestRun_InjectedStopFailureSurfaces(t *testing.T) {
 	}
 	if rec.Error == nil || *rec.Error == "" {
 		t.Fatal("injected stop failure did not surface: run record has no error string")
+	}
+}
+
+// countingEngine counts the backups that reach it, by service, and keeps the
+// ones for hold open until their context ends.
+type countingEngine struct {
+	benignEngine
+	mu   sync.Mutex
+	runs map[string]int
+	hold string
+}
+
+func (e *countingEngine) EnsureRepo(ctx context.Context, repo engine.Repo) error {
+	service := filepath.Base(repo.URL)
+	e.mu.Lock()
+	e.runs[service]++
+	e.mu.Unlock()
+	if service == e.hold {
+		<-ctx.Done()
+	}
+	return ctx.Err()
+}
+
+func (e *countingEngine) count(service string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.runs[service]
+}
+
+// runaway is a log handler that ends the goroutine that writes a thousand
+// records to it, so a loop that never stops logging fails its test instead of
+// hanging it.
+type runaway struct{ n atomic.Int64 }
+
+func (h *runaway) Enabled(context.Context, slog.Level) bool { return true }
+func (h *runaway) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *runaway) WithGroup(string) slog.Handler            { return h }
+func (h *runaway) Handle(context.Context, slog.Record) error {
+	if h.n.Add(1) >= 1000 {
+		goruntime.Goexit()
+	}
+	return nil
+}
+
+// catchDefaultLog points the process-wide default logger at a runaway handler
+// for one test.
+func catchDefaultLog(t *testing.T) *runaway {
+	t.Helper()
+	caught := &runaway{}
+	previous, flags := slog.Default(), log.Flags()
+	slog.SetDefault(slog.New(caught))
+	t.Cleanup(func() {
+		slog.SetDefault(previous)
+		log.SetOutput(os.Stderr) // SetDefault redirected the log package and does not put it back
+		log.SetFlags(flags)
+	})
+	return caught
+}
+
+// startDaemon runs the daemon in a synctest bubble, on the bubble's clock. stop
+// cancels it and returns run's error, or an error if run never got to return.
+func startDaemon(eng engine.Engine, notifier *courier.Beacon, logs io.Writer, stateDir string, containers ...runtime.Container) (stop func() error) {
+	rt := runtimetest.New()
+	rt.Containers = containers
+	ctx, cancel := context.WithCancel(context.Background())
+	err := errors.New("run did not return: the scheduler was stuck in a loop")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		err = run(ctx, Deps{
+			Runtime:  rt,
+			Engine:   eng,
+			Notifier: notifier,
+			Logger:   slog.New(slog.NewJSONHandler(logs, nil)),
+			Clock:    time.Now,
+			Config:   baseConfig(stateDir),
+			Version:  "test",
+			HostID:   "h_0000000000000000",
+			StateDir: stateDir,
+		})
+	}()
+	return func() error {
+		cancel()
+		<-done
+		return err
+	}
+}
+
+// TestRun_ScheduleThatNeverFires drives the daemon with one service whose label
+// names April 31 and one that runs every minute, for an hour. The bad label is
+// logged as an error, the other service is backed up every minute, and the
+// daemon stops when it is told to.
+func TestRun_ScheduleThatNeverFires(t *testing.T) {
+	stateDir := t.TempDir()
+	notifier, err := courier.New(courier.Config{}, nil)
+	if err != nil {
+		t.Fatalf("courier.New: %v", err)
+	}
+	catchDefaultLog(t)
+	synctest.Test(t, func(t *testing.T) {
+		eng := &countingEngine{runs: map[string]int{}}
+		var logs syncBuffer
+		stop := startDaemon(eng, notifier, &logs, stateDir,
+			scheduledContainer("april", "0 3 31 4 *"), scheduledContainer("good", "@every 1m"))
+
+		time.Sleep(time.Hour + time.Second)
+		synctest.Wait()
+		if n := eng.count("good"); n != 60 {
+			t.Errorf("the service beside the bad schedule was backed up %d times in an hour, want 60", n)
+		}
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+		if out := logs.String(); !strings.Contains(out, `0 3 31 4 *\" matches no date`) {
+			t.Errorf("no error names the schedule that never fires, log:\n%s", out)
+		}
+	})
+}
+
+// TestRun_SchedulerUsesTheDaemonLogger holds one backup open while the next is
+// due. The scheduler's overlap warning has to reach the daemon's own logger, in
+// the format the operator configured, and not the process-wide default.
+func TestRun_SchedulerUsesTheDaemonLogger(t *testing.T) {
+	stateDir := t.TempDir()
+	notifier, err := courier.New(courier.Config{}, nil)
+	if err != nil {
+		t.Fatalf("courier.New: %v", err)
+	}
+	fallback := catchDefaultLog(t)
+	synctest.Test(t, func(t *testing.T) {
+		eng := &countingEngine{runs: map[string]int{}, hold: "slow"}
+		var logs syncBuffer
+		stop := startDaemon(eng, notifier, &logs, stateDir, scheduledContainer("slow", "@every 1m"))
+
+		time.Sleep(2*time.Minute + time.Second)
+		synctest.Wait()
+		if n := eng.count("slow"); n != 1 {
+			t.Errorf("%d backups started, want the one that is still running", n)
+		}
+		if out := logs.String(); !strings.Contains(out, "skipping overlapping run") {
+			t.Errorf("the overlap warning is not in the daemon's log:\n%s", out)
+		}
+		if n := fallback.n.Load(); n != 0 {
+			t.Errorf("%d records went to the default logger, want 0", n)
+		}
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// scheduledContainer is an opted-in container that has a schedule of its own.
+func scheduledContainer(name, expr string) runtime.Container {
+	return runtime.Container{
+		ID:    "c-" + name,
+		Name:  name,
+		State: "running",
+		Image: "busybox",
+		Labels: map[string]string{
+			"ballast.enable":   "true",
+			"ballast.name":     name,
+			"ballast.volumes":  "none",
+			"ballast.schedule": expr,
+		},
 	}
 }
 
