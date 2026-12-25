@@ -254,6 +254,7 @@ type scriptedRuntime struct {
 	list    func(n int, all []runtime.Container) ([]runtime.Container, error) // the nth List, from 1
 	inspect func(id string) error
 	hang    string // the call that does not return until its context ends: "watch", "list" for the second one, or "inspect"
+	noStart error  // what Start answers, and then the container stays down
 
 	mu            sync.Mutex
 	containers    []runtime.Container
@@ -398,6 +399,9 @@ func (r *scriptedRuntime) Stop(_ context.Context, id string, _ int) error {
 }
 
 func (r *scriptedRuntime) Start(ctx context.Context, id string) error {
+	if r.noStart != nil {
+		return r.noStart
+	}
 	c, err := r.Inspect(ctx, id)
 	if err != nil {
 		return err
@@ -1175,6 +1179,52 @@ func TestRun_RunningContainerHasTheName(t *testing.T) {
 					t.Errorf("the last backup of db read %v, want %v", got, tc.reads)
 				}
 				checkAlerts(t, sent, tc.want...)
+			})
+		})
+	}
+}
+
+// TestRun_HolderThatStaysDownLosesTheName backs up a service whose container
+// ballast stops for the backup. The container is down when the run ends, and no
+// event comes after that. The second one that runs and wants the name gets it.
+func TestRun_HolderThatStaysDownLosesTheName(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start error         // what the engine answers when ballast starts the container again
+		dies  time.Duration // when it is stopped by hand, 0 for never
+	}{
+		{"it does not start again", errors.New("port is already allocated"), 0},
+		{"it is stopped by hand while the run looks for old snapshots", nil, 11*time.Minute + 30*time.Second},
+		{"it is stopped by hand after the run", nil, 14 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := func() *scriptedRuntime {
+				holder := containerNamed("holder", "db")
+				holder.Labels["ballast.stop"] = "true"
+				rt := newScriptedRuntime(holder, containerNamed("second", "db"))
+				rt.noStart = tc.start
+				return rt
+			}
+			watched(t, fake, "@every 10m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+				eng.mu.Lock()
+				eng.during = func(string) { time.Sleep(time.Minute) }
+				eng.planning = func() { time.Sleep(time.Minute) }
+				eng.mu.Unlock()
+				if tc.dies > 0 {
+					after(tc.dies)
+					rt.die("c-holder")
+				}
+				after(25*time.Minute - tc.dies)
+				if got := eng.read("db"); !slices.Equal(got, []string{"/var/lib/docker/volumes/second-data/_data"}) {
+					t.Errorf("after the next run was due the last backup of db had read %v, want the second container's volume", got)
+				}
+				refused := alert{courier.LevelError, []string{"Container second is not backed up"}}
+				took := alert{courier.LevelError, []string{"duplicate service name", "second, is backed up now", "holder, is no longer"}}
+				if tc.dies > 12*time.Minute { // its die says the name is free
+					checkAlerts(t, sent, refused)
+				} else {
+					checkAlerts(t, sent, refused, took)
+				}
 			})
 		})
 	}

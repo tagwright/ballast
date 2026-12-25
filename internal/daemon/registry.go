@@ -38,6 +38,10 @@ type registry struct {
 	// stopped it (ballast.stop).
 	held map[string]int
 
+	// released gets a value when the last such backup of a container ends. A die
+	// that came before was not acted on, so the containers have to be listed.
+	released chan struct{}
+
 	// down holds the containers that were not running when last looked at.
 	down map[string]bool
 }
@@ -48,6 +52,7 @@ func newRegistry() *registry {
 		byContainer: make(map[string]string),
 		said:        make(map[string]map[string]bool),
 		held:        make(map[string]int),
+		released:    make(chan struct{}, 1),
 		down:        make(map[string]bool),
 	}
 }
@@ -112,6 +117,10 @@ func (r *registry) hold(containerID string) (release func()) {
 		defer r.mu.Unlock()
 		if r.held[containerID]--; r.held[containerID] == 0 {
 			delete(r.held, containerID)
+			select {
+			case r.released <- struct{}{}:
+			default: // the watch has yet to take the one before, which is enough
+			}
 		}
 	}
 }
@@ -149,9 +158,11 @@ func (r *registry) specs() []*discovery.BackupSpec {
 // register adds or replaces spec's scheduled job. If a different container
 // already owns spec.Service, the new spec is rejected as a duplicate: the
 // existing registration is left in place, an alert says so, and offerName looks
-// at the new one again when the name is free. The exception is a running container whose name a stopped one holds, as
-// when a leftover is listed first, or a host is still starting its containers
-// when the daemon lists them. The running one takes the name.
+// at the new one again when the name is free. The exception is a running
+// container whose name a stopped one holds, as when a leftover is listed first, a
+// host is still starting its containers when the daemon lists them, or a
+// container did not come up again after its backup. The running one takes the
+// name.
 //
 // A schedule label that does not work never costs the service its backup: it
 // runs on the global schedule instead, and an alert says so.

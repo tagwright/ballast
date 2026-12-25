@@ -189,7 +189,9 @@ func discoverOne(c runtime.Container, cfg *config.Config, reg *registry, sched *
 // container and adds its job, a die or destroy event removes it.
 //
 // After every subscribe it reconciles reg with a list of the containers, which
-// covers what happened while no stream was there to tell. A stream that ends is
+// covers what happened while no stream was there to tell. It does so too when a
+// backup that may have stopped its container ends, because the watch lets a die
+// of that container pass while the backup runs. A stream that ends is
 // subscribed to again, and a list that fails is asked for again, with a growing
 // pause, for as long as it takes. Either one is a loss: a Warning once it has
 // lasted watchWarnLimit, an Error at watchLostLimit, and a log line before that.
@@ -299,6 +301,11 @@ func watchLoop(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg 
 				continue
 			}
 			ended(err)
+
+		case <-reg.released:
+			if events != nil { // else the next subscribe lists the containers
+				refresh.Reset(0)
+			}
 
 		case <-refresh.C:
 			if err := reconcile(ctx, rt, cfg, reg, sched, deps, log, notifier); err != nil {

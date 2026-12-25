@@ -365,6 +365,7 @@ func (e *countingEngine) count(service string) int {
 type backupEngine struct {
 	benignEngine
 	during    func(service string) // runs while a backup does
+	planning  func()               // runs while the old snapshots are looked for
 	snapshots func() ([]engine.Snapshot, error)
 	restore   func(context.Context) error
 
@@ -395,6 +396,12 @@ func (e *backupEngine) Backup(_ context.Context, req engine.BackupRequest) (engi
 }
 
 func (e *backupEngine) PlanForget(context.Context, engine.Repo, engine.RetentionPolicy) (engine.ForgetPlan, error) {
+	e.mu.Lock()
+	planning := e.planning
+	e.mu.Unlock()
+	if planning != nil {
+		planning()
+	}
 	return engine.ForgetPlan{Keep: []engine.Snapshot{{ID: "0123abcd", Time: time.Now()}}}, nil
 }
 
