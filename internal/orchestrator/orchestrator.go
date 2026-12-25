@@ -51,6 +51,10 @@ const (
 	startTimeout = 60 * time.Second
 )
 
+// startRetryInterval is the pause between two tries to start a container whose
+// stop did not finish, see startContainer.
+const startRetryInterval = 2 * time.Second
+
 // deleteTimeout bounds the removal of a snapshot made from a failed dump. It
 // runs detached from the run's context, which may already have ended.
 const deleteTimeout = 5 * time.Minute
@@ -186,7 +190,7 @@ func RunBackup(ctx context.Context, spec *discovery.BackupSpec, d Deps) error {
 	}
 
 	finished := time.Now()
-	reportOutcome(ctx, d, spec, runErr, finished.Sub(start), log)
+	reportOutcome(ctx, d, spec, out, runErr, finished.Sub(start), log)
 
 	emitRunRecord(spec, d, log, out, runErr, start, finished)
 
@@ -342,8 +346,10 @@ func failedExit(code int, err error) int {
 // / health push) always runs regardless, since it is not an alert channel.
 // On success, spec.NotifyOnSuccess raises the notification from LevelInfo to
 // LevelWarning so it surfaces on warn-and-above channels; failures always
-// notify at LevelError either way.
-func reportOutcome(ctx context.Context, d Deps, spec *discovery.BackupSpec, runErr error, elapsed time.Duration, log *slog.Logger) {
+// notify at LevelError either way. A run that found its ballast.stop container
+// down says so, and is a LevelWarning when it succeeded: a ballast killed in the
+// middle of a backup leaves a service down, and a plain "Backup OK" hides that.
+func reportOutcome(ctx context.Context, d Deps, spec *discovery.BackupSpec, out *runOutcome, runErr error, elapsed time.Duration, log *slog.Logger) {
 	if d.Notifier == nil {
 		return
 	}
@@ -374,6 +380,13 @@ func reportOutcome(ctx context.Context, d Deps, spec *discovery.BackupSpec, runE
 		n.Body = fmt.Sprintf("Backup for %s failed after %s: %v", spec.Service, elapsed.Round(time.Second), runErr)
 		n.Level = courier.LevelError
 		message = runErr.Error()
+	}
+	if out.downState != "" {
+		if ok {
+			n.Title = fmt.Sprintf("Backup OK, container not running: %s", spec.Service)
+			n.Level = courier.LevelWarning
+		}
+		n.Body += fmt.Sprintf(" The container is not running (%s), and ballast did not start it. An interrupted backup can leave a container stopped. Start it if it should be running.", out.downState)
 	}
 
 	if !spec.NotifySuppress {

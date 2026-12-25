@@ -247,8 +247,13 @@ func TestRun_InjectedWatchFailureSurfaces(t *testing.T) {
 // ballast.stop=true service's container (Faults.Stop) surfaces in that run's
 // record as a non-zero exit with an error, never a silent success. Driven
 // through the full run(Deps) seam so the scheduler actually fires the backup
-// and the record is written the production way.
+// and the record is written the production way. The bubble drives the clock
+// through the minute ballast spends on starting a container whose stop failed.
 func TestRun_InjectedStopFailureSurfaces(t *testing.T) {
+	synctest.Test(t, injectedStopFailure)
+}
+
+func injectedStopFailure(t *testing.T) {
 	stateDir := t.TempDir()
 
 	rt := runtimetest.New()
@@ -280,7 +285,7 @@ func TestRun_InjectedStopFailureSurfaces(t *testing.T) {
 		Runtime:  rt,
 		Engine:   benignEngine{},
 		Notifier: notifier,
-		Clock:    rt.Clock.Now,
+		Clock:    time.Now,
 		Config:   cfg,
 		Version:  "test",
 		HostID:   "h_0000000000000000",
@@ -293,11 +298,11 @@ func TestRun_InjectedStopFailureSurfaces(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- run(ctx, deps) }()
 
-	recPath := waitForRunRecord(t, filepath.Join(stateDir, "runs", "pg"), 10*time.Second)
+	recPath := waitForRunRecord(t, filepath.Join(stateDir, "runs", "pg"), 2*time.Minute)
 	cancel()
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(2 * time.Minute): // the next run may have begun
 		t.Fatal("run did not return after ctx cancel")
 	}
 
@@ -318,6 +323,9 @@ func TestRun_InjectedStopFailureSurfaces(t *testing.T) {
 	}
 	if rec.Error == nil || *rec.Error == "" {
 		t.Fatal("injected stop failure did not surface: run record has no error string")
+	}
+	if !strings.Contains(*rec.Error, injected.Error()) || !strings.Contains(*rec.Error, "it may be down") {
+		t.Fatalf("record error = %q, want the stop failure and that the container may be down", *rec.Error)
 	}
 }
 

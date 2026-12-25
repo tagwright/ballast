@@ -58,9 +58,9 @@ precedence between the two.
 | `exec.pre.timeout` | Go duration | `5m` | How long ballast waits for `exec.pre`. Past that the run fails. The command itself may keep running in the container. |
 | `exec.pre.user` | string | container's default user | User `exec.pre` runs as. |
 | `exec.post` | string | unset (hook not run) | Command run inside the service's container after the backup finishes, fails or is cancelled. Requires `enable_exec: true`. |
-| `exec.post.timeout` | Go duration | `5m` | How long ballast waits for `exec.post`. Past that it logs a warning, and the run does not fail for it. The command itself may keep running in the container. |
+| `exec.post.timeout` | Go duration | `5m` | How long ballast waits for `exec.post`. Past that it logs a warning, and the run does not fail for it. The command itself may keep running in the container. `0` means `5m` here, not "no limit". |
 | `exec.post.user` | string | container's default user | User `exec.post` runs as. |
-| `stop` | bool | `false` | Stops the container for the duration of the filesystem backup, restarting it afterward. A container that is not running is left as it is. Requires `enable_stop: true` (or `BALLAST_ENABLE_STOP=true`). Incompatible with any `stream.<id>.*` label on the same service (a stopped container can't run a stream command). |
+| `stop` | bool | `false` | Stops the container for the duration of the filesystem backup, restarting it afterward. A container that is not running is backed up as it is and not started, and the run says so with a warning in the log and a Warning notification. Requires `enable_stop: true` (or `BALLAST_ENABLE_STOP=true`). Incompatible with any `stream.<id>.*` label on the same service (a stopped container can't run a stream command). |
 | `schedule` | cron expression or alias (e.g. `@daily`) | global `schedule` from `ballast.yml` (itself defaulting to `@daily`) | This service's own backup schedule. |
 | `tags` | CSV | none | Extra tags appended to Ballast's own automatic tags on every snapshot for this service. |
 | `notify.suppress` | bool | `false` | Mutes this service's alert-channel notifications (both success and failure). The Gatus-style telemetry/health push still runs, since it isn't an alert. |

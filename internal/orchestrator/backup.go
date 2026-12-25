@@ -52,24 +52,24 @@ func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine
 			}
 			if notRunningStates[c.State] {
 				// Neither stopped nor started: a service its operator took
-				// down stays down.
-				log.Info("orchestrator: container is not running, so ballast.stop leaves it as it is",
+				// down stays down. A warning, because an earlier run that was
+				// killed can be what left it down.
+				out.downState = c.State
+				log.Warn("orchestrator: container is not running, and ballast did not start it",
 					"service", spec.Service, "state", c.State)
 			} else {
 				// Registered before the stop: a stop that fails can still have
 				// brought the container down, and a panic below must not leave
 				// it down either.
 				defer func() {
-					startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startTimeout)
-					defer cancel()
-					if err := d.Runtime.Start(startCtx, spec.ContainerID); err != nil {
+					if err := startContainer(ctx, d.Runtime, c, out.stopped); err != nil {
 						// A failed restart is a loud failure, not a silent success:
 						// the container ballast stopped for a consistent backup is
 						// still down, so fold it into the run outcome (exit != 0,
 						// error recorded) instead of only logging it. Combined with
 						// any backup error above so both surface.
 						log.Error("orchestrator: start container after backup", "service", spec.Service, "error", err)
-						stepErr = combine(stepErr, fmt.Errorf("restart container after backup: %w", err))
+						stepErr = combine(stepErr, fmt.Errorf("restart container after backup, it may be down: %w", err))
 					}
 				}()
 
@@ -138,6 +138,43 @@ func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine
 		return fmt.Errorf("forget: %w", ferr)
 	}
 	return nil
+}
+
+// startContainer starts the container ballast stopped for its backup. before is
+// what Inspect said ahead of the stop, and stopped is whether the stop came to
+// its end.
+//
+// After a clean stop one start settles it. After a stop that failed or ran past
+// its limit it does not: the engine can still be stopping the container, and it
+// answers a start in that time with "already started" and then takes the
+// container down. So startContainer goes on asking until the container has
+// started since, which its start time shows, or startTimeout ends.
+func startContainer(ctx context.Context, rt runtime.Runtime, before runtime.Container, stopped bool) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startTimeout)
+	defer cancel()
+	if stopped {
+		return rt.Start(ctx, before.ID)
+	}
+
+	last := errors.New("the engine did not answer")
+	for ctx.Err() == nil {
+		startErr := rt.Start(ctx, before.ID)
+		now, inspectErr := rt.Inspect(ctx, before.ID)
+		if inspectErr == nil && now.State == "running" && !now.StartedAt.Equal(before.StartedAt) {
+			return nil
+		}
+		if ctx.Err() == nil { // else the time ran out inside a call, and the answer before it says more
+			last = combine(startErr, inspectErr)
+			if last == nil {
+				last = fmt.Errorf("last seen %s", now.State)
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(startRetryInterval):
+		}
+	}
+	return fmt.Errorf("its stop did not finish, and no new start was seen within %v: %w", startTimeout, last)
 }
 
 // recordManifest builds and writes the backup-time manifest for spec, but

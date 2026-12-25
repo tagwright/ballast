@@ -24,6 +24,11 @@ type runOutcome struct {
 	// the filesystem pass.
 	stopped bool
 
+	// downState is the state of a ballast.stop container that was not running
+	// when its backup began, so ballast neither stopped nor started it. Empty
+	// otherwise.
+	downState string
+
 	// fsResult is the filesystem pass result, non-nil only when a filesystem
 	// backup ran and succeeded.
 	fsResult *engine.BackupResult

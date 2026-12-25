@@ -4,12 +4,14 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -18,10 +20,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/tagwright/core/runtime"
 	"github.com/tagwright/core/runtime/runtimetest"
+	"github.com/tagwright/courier"
 
 	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/discovery"
@@ -45,9 +49,20 @@ type fakeDocker struct {
 	// command with no entry ends at once with exit 0.
 	execs map[string]execBehavior
 
-	mu    sync.Mutex
-	calls []string
-	cmds  []string // command of exec e<n>
+	mu     sync.Mutex
+	calls  []string
+	cmds   []string // command of exec e<n>
+	starts int      // times the container was started
+}
+
+// setState moves the container to state, and counts it when that starts it.
+func (f *fakeDocker) setState(state string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if state == "running" && f.state != "" && f.state != "running" {
+		f.starts++
+	}
+	f.state = state
 }
 
 type execBehavior struct {
@@ -94,11 +109,13 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail()
 			return
 		}
-		state := f.state
+		f.mu.Lock()
+		state, startedAt := f.state, time.Date(2026, 1, 1+f.starts, 0, 0, 0, 0, time.UTC)
+		f.mu.Unlock()
 		if state == "" {
 			state = "running"
 		}
-		fmt.Fprintf(w, `{"Id":"c1","Name":"/c1","State":{"Status":%q}}`, state)
+		fmt.Fprintf(w, `{"Id":"c1","Name":"/c1","State":{"Status":%q,"StartedAt":%q}}`, state, startedAt.Format(time.RFC3339Nano))
 	case strings.HasSuffix(p, "/containers/c1/exec"):
 		var body struct{ Cmd []string }
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -143,6 +160,7 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if f.onStop != nil {
 			f.onStop()
 		}
+		f.setState("exited")
 		if f.stopErr {
 			fail()
 			return
@@ -151,6 +169,7 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	case strings.HasSuffix(p, "/containers/c1/start"):
 		f.add("start")
+		f.setState("running")
 		w.WriteHeader(http.StatusNoContent)
 	default:
 		w.WriteHeader(http.StatusNotFound)
@@ -537,6 +556,42 @@ func TestCancelStillRunsThePostHook(t *testing.T) {
 	}
 }
 
+// exec.post.timeout=0 is a limit of five minutes, not none: the run has nothing
+// else to end the wait for a hook that hangs.
+func TestPostHookWithTimeoutZeroIsGivenUpOn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt := runtimetest.New()
+		hook := make(chan struct{})
+		rt.ExecResults = []runtimetest.ExecResult{{Match: "maintenance off", Block: hook}}
+		d := interruptDeps(t, rt, okEngine{})
+		d.Config.EnableExec, d.Config.DefaultDestination = true, "local"
+		spec, _, err := discovery.Discover(runtime.Container{ID: "c1", Name: "hooks", State: "running", Labels: map[string]string{
+			"ballast.enable": "true", "ballast.volumes": "none", "ballast.password-secret": "pw",
+			"ballast.exec.post": "maintenance off", "ballast.exec.post.timeout": "0",
+		}}, d.Config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec.Paths = []string{t.TempDir()}
+
+		var took time.Duration
+		start := time.Now()
+		go func() {
+			if err := RunBackup(context.Background(), spec, d); err != nil {
+				t.Errorf("RunBackup: %v", err)
+			}
+			took = time.Since(start)
+		}()
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		if took < 5*time.Minute || took > 6*time.Minute {
+			t.Errorf("the run took %v (0 is still waiting after an hour), want the hook given up on after 5m", took)
+		}
+		close(hook) // the hook's reader ends with it
+		synctest.Wait()
+	})
+}
+
 // Whatever goes wrong once a stop has been asked for, the container is asked
 // to start again.
 func TestStoppedContainerIsAlwaysStarted(t *testing.T) {
@@ -575,6 +630,120 @@ func TestStoppedContainerIsAlwaysStarted(t *testing.T) {
 			if got, want := fd.seen(), []string{"stop", "start"}; !reflect.DeepEqual(got, want) {
 				t.Errorf("runtime saw %q, want %q", got, want)
 			}
+		})
+	}
+}
+
+// slowStop is a runtime whose container goes down a while after it was asked to
+// stop. Until then a start is answered the way Docker answers it: as done, with
+// no effect.
+type slowStop struct {
+	*runtimetest.Runtime
+	downAfter time.Duration // from the stop, 0 for never
+	gaveUp    time.Duration // when Stop returns an error of its own, 0 to wait for the container
+	startErr  error
+
+	stopAt, startedAt time.Time
+	up                bool // started again since it went down
+	starts, inspects  int
+}
+
+func (r *slowStop) isDown() bool {
+	return !r.stopAt.IsZero() && r.downAfter > 0 && !r.up && time.Since(r.stopAt) >= r.downAfter
+}
+
+func (r *slowStop) Inspect(context.Context, string) (runtime.Container, error) {
+	r.inspects++
+	c := runtime.Container{ID: "c1", State: "running", StartedAt: r.startedAt}
+	if r.isDown() {
+		c.State = "exited"
+	}
+	return c, nil
+}
+
+func (r *slowStop) Stop(ctx context.Context, _ string, _ int) error {
+	r.stopAt = time.Now()
+	var gaveUp, down <-chan time.Time
+	if r.gaveUp > 0 {
+		gaveUp = time.After(r.gaveUp)
+	}
+	if r.downAfter > 0 {
+		down = time.After(r.downAfter)
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-gaveUp:
+		return errors.New("container did not receive an exit event")
+	case <-down:
+		return nil
+	}
+}
+
+func (r *slowStop) Start(context.Context, string) error {
+	r.starts++
+	if r.isDown() {
+		if r.startErr != nil {
+			return r.startErr
+		}
+		r.up, r.startedAt = true, time.Now()
+	}
+	return nil
+}
+
+// A stop that does not finish in time goes on in the engine, and the container
+// goes down after ballast has already asked it to start. ballast keeps asking
+// until the container has really started again. When it never sees that, the
+// run's error and its record say that the container may be down.
+func TestStopThatFinishesLateIsFollowedByAStart(t *testing.T) {
+	for name, tc := range map[string]struct {
+		rt   slowStop
+		up   bool   // the container runs at the end, and ballast knows it
+		says string // in the run's error
+	}{
+		"in time":                        {rt: slowStop{downAfter: 10 * time.Second}, up: true},
+		"after the limit on the stop":    {rt: slowStop{downAfter: 63 * time.Second}, up: true, says: "deadline exceeded"},
+		"at the end of the second limit": {rt: slowStop{downAfter: 117 * time.Second}, up: true, says: "deadline exceeded"},
+		"after the engine gave up on it": {rt: slowStop{downAfter: 40 * time.Second, gaveUp: 35 * time.Second}, up: true, says: "exit event"},
+		"never":                          {rt: slowStop{}, says: "last seen running"},
+		"late, and the start fails":      {rt: slowStop{downAfter: 63 * time.Second, startErr: errors.New("port is taken")}, says: "port is taken"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rt := &tc.rt
+				rt.Runtime, rt.startedAt = runtimetest.New(), time.Now().Add(-time.Hour)
+				d := interruptDeps(t, rt, okEngine{})
+				spec := interruptSpec("app")
+				spec.Paths, spec.Stop = []string{t.TempDir()}, true
+
+				began := time.Now()
+				err := RunBackup(context.Background(), spec, d)
+				if took := time.Since(began); took > stopTimeout+startTimeout {
+					t.Errorf("the run took %v, want at most %v", took, stopTimeout+startTimeout)
+				}
+
+				time.Sleep(10 * time.Minute) // whatever the engine still had under way is over
+				if up := !rt.isDown() && rt.up; up != tc.up {
+					t.Errorf("started again = %v after %d starts, want %v", up, rt.starts, tc.up)
+				}
+				const mayBeDown = "restart container after backup, it may be down"
+				rec := readRunRecord(t, d.StateDir, "app")
+				if tc.says == "" {
+					if err != nil {
+						t.Errorf("RunBackup: %v", err)
+					}
+					if rt.starts != 1 || rt.inspects != 1 || rec.Exit != 0 {
+						t.Errorf("a clean stop took %d starts and %d inspects with exit %d, want 1, 1 and 0", rt.starts, rt.inspects, rec.Exit)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.says) || strings.Contains(err.Error(), mayBeDown) == tc.up {
+					t.Errorf("run error = %v, want one with %q, and with %q: %v", err, tc.says, mayBeDown, !tc.up)
+				}
+				if rec.Exit == 0 || rec.Error == nil || *rec.Error != err.Error() {
+					t.Errorf("record exit = %d error = %v, want the run's own error", rec.Exit, rec.Error)
+				}
+			})
 		})
 	}
 }
@@ -626,7 +795,10 @@ func TestCancelSeesTheStopThrough(t *testing.T) {
 	}
 }
 
-// ballast.stop acts on a container that is running, and on no other.
+// ballast.stop acts on a container that is running, and on no other. One that
+// was already down is backed up as it is. The run succeeds and says so in a
+// warning, in the log and to the notifier, since "Backup OK" alone would hide a
+// service that an interrupted run left down.
 func TestStopLeavesAStoppedContainerAlone(t *testing.T) {
 	stopStart := []string{"stop", "start"}
 	for state, want := range map[string][]string{
@@ -640,6 +812,10 @@ func TestStopLeavesAStoppedContainerAlone(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			fd := &fakeDocker{state: state}
 			d := interruptDeps(t, fd.serve(t), okEngine{})
+			var logs bytes.Buffer
+			d.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+			notifier, sent := captureNotifier(t)
+			d.Notifier = notifier
 			spec := interruptSpec("app")
 			spec.Paths, spec.Stop = []string{t.TempDir()}, true
 
@@ -649,8 +825,33 @@ func TestStopLeavesAStoppedContainerAlone(t *testing.T) {
 			if got := fd.seen(); !reflect.DeepEqual(got, want) {
 				t.Errorf("runtime saw %q, want %q", got, want)
 			}
-			if rec := readRunRecord(t, d.StateDir, "app"); rec.Stopped != (want != nil) {
+			rec := readRunRecord(t, d.StateDir, "app")
+			if rec.Stopped != (want != nil) {
 				t.Errorf("stopped_for_backup = %v for a container that was %s", rec.Stopped, state)
+			}
+			if rec.Exit != 0 || rec.Error != nil || rec.SnapshotID == nil {
+				t.Errorf("record exit = %d error = %v snapshot = %v, want a good run", rec.Exit, rec.Error, rec.SnapshotID)
+			}
+
+			level, says := courier.LevelInfo, "Backup OK: app"
+			if want == nil {
+				level, says = courier.LevelWarning, "The container is not running ("+state+"), and ballast did not start it."
+			}
+			if len(sent.sent) != 1 || sent.sent[0].Level != level || !strings.Contains(sent.sent[0].Title+"\n"+sent.sent[0].Body, says) {
+				t.Errorf("notifications = %+v, want one at level %v with %q", sent.sent, level, says)
+			}
+			warned := strings.Contains(logs.String(), "level=WARN") && strings.Contains(logs.String(), "ballast did not start it")
+			if warned != (want == nil) {
+				t.Errorf("warned in the log = %v for a container that was %s:\n%s", warned, state, logs.String())
+			}
+
+			spec.NotifySuppress = true
+			fd.setState(state)
+			if err := RunBackup(context.Background(), spec, d); err != nil {
+				t.Fatalf("RunBackup: %v", err)
+			}
+			if len(sent.sent) != 1 {
+				t.Errorf("notify.suppress is set, and the run still sent %+v", sent.sent[1:])
 			}
 		})
 	}
