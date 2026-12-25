@@ -57,6 +57,9 @@ services:
   ballast:
     image: ghcr.io/tagwright/ballast:latest
     restart: unless-stopped
+    # Time for a running restic to remove its lock when the container stops.
+    # Docker's default of 10s can cut it short.
+    stop_grace_period: 2m
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /var/lib/docker/volumes:/var/lib/docker/volumes:ro
@@ -103,6 +106,9 @@ services:
   ballast:
     image: ghcr.io/tagwright/ballast:latest
     restart: unless-stopped
+    # Time for a running restic to remove its lock when the container stops.
+    # Docker's default of 10s can cut it short.
+    stop_grace_period: 2m
     volumes:
       - /run/podman/podman.sock:/run/podman/podman.sock:ro
       - ./ballast.yml:/etc/ballast/ballast.yml:ro

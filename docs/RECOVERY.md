@@ -137,6 +137,49 @@ Only reach for the raw-restic recipe below when the `ballast` binary itself
 is unavailable, or the config it needs isn't recoverable, either of which
 `ballast key` (see above) plus this section's derivation walks you through.
 
+## Locked repositories
+
+restic takes a lock on the repository while a command runs. When a command is
+stopped (a daemon stop, a container recreate, a timeout), Ballast sends restic
+SIGTERM first, and restic removes its own lock and exits. If restic is killed
+outright instead (the kernel's out-of-memory killer, a stop that outlasts the
+grace period, a power loss), its lock stays in the repository. A lock left by a
+backup or restore does not block backups, but it makes `forget`, `prune` and
+`check` fail with exit code 11. A lock left by a prune or check blocks
+everything on that repository until it is cleared.
+
+Ballast clears such a lock by itself, and only when it has to. When one of its
+restic commands exits 11, Ballast runs a plain `restic unlock` once, then runs
+the same command once more and waits up to two minutes for the lock. If the
+repository is still locked, the run fails with restic's own error. A command
+that finds no lock runs once, as before.
+
+A plain `restic unlock` removes only locks restic itself calls stale: a lock
+more than 30 minutes old, or a lock made on the same host name by a process that
+is gone. A live restic refreshes its lock every 5 minutes, so a second Ballast,
+Billet or a restic you started by hand keeps its lock, and Ballast waits for it
+instead. Ballast never runs `restic unlock --remove-all`, and you should not
+either while anything else uses the repository.
+
+Two things to know:
+
+- A container's host name changes when the container is recreated, so a lock
+  left by a killed container is not "made on this host" from the new
+  container's point of view. It clears once it is 30 minutes old. A run in that
+  window can still fail with exit 11, and the next one succeeds.
+- Do not give two containers that share a repository the same fixed
+  `hostname:`. Each would judge the other's lock to belong to a process on its
+  own host, look for that process in its own process list, find nothing, and
+  remove a lock that is live. Leave `hostname:` unset, which is what the
+  compose files in the README do.
+
+If you do need to clear a lock by hand, once you are sure nothing else is
+running against the repository, use the plain form:
+
+```
+restic -r <repo> unlock
+```
+
 ## Recovery without Ballast
 
 If the Ballast binary itself is unavailable, the derivation is simple enough
