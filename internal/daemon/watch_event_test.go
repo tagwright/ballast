@@ -253,7 +253,7 @@ type scriptedRuntime struct {
 	watch   func(n int) error                                                 // the nth Watch, from 1: an error ends that stream at once
 	list    func(n int, all []runtime.Container) ([]runtime.Container, error) // the nth List, from 1
 	inspect func(id string) error
-	hang    bool // Watch does not return until its context ends
+	hang    string // the call that does not return until its context ends: "watch", "list" for the second one, or "inspect"
 
 	mu            sync.Mutex
 	containers    []runtime.Container
@@ -268,11 +268,15 @@ func newScriptedRuntime(containers ...runtime.Container) *scriptedRuntime {
 	return &scriptedRuntime{Runtime: runtimetest.New(), containers: containers}
 }
 
-func (r *scriptedRuntime) List(context.Context) ([]runtime.Container, error) {
+func (r *scriptedRuntime) List(ctx context.Context) ([]runtime.Container, error) {
 	r.mu.Lock()
 	r.lists++
 	n, all := r.lists, slices.Clone(r.containers)
 	r.mu.Unlock()
+	if r.hang == "list" && n == 2 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	if r.list != nil {
 		return r.list(n, all)
 	}
@@ -280,6 +284,10 @@ func (r *scriptedRuntime) List(context.Context) ([]runtime.Container, error) {
 }
 
 func (r *scriptedRuntime) Inspect(ctx context.Context, id string) (runtime.Container, error) {
+	if r.hang == "inspect" {
+		<-ctx.Done()
+		return runtime.Container{}, ctx.Err()
+	}
 	if r.inspect != nil {
 		if err := r.inspect(id); err != nil {
 			return runtime.Container{}, err
@@ -296,7 +304,7 @@ func (r *scriptedRuntime) Inspect(ctx context.Context, id string) (runtime.Conta
 }
 
 func (r *scriptedRuntime) Watch(ctx context.Context) (<-chan runtime.Event, <-chan error) {
-	if r.hang {
+	if r.hang == "watch" {
 		<-ctx.Done()
 		events, errs := make(chan runtime.Event), make(chan error)
 		close(errs)
@@ -358,12 +366,15 @@ func (r *scriptedRuntime) start(c runtime.Container) {
 }
 
 // die stops a container and leaves it in the list.
-func (r *scriptedRuntime) die(id string) {
+func (r *scriptedRuntime) die(id string) { r.dieInto(id, "exited") }
+
+// dieInto is die for a container that the engine then has in state.
+func (r *scriptedRuntime) dieInto(id, state string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for i := range r.containers {
 		if r.containers[i].ID == id {
-			r.containers[i].State = "exited"
+			r.containers[i].State = state
 		}
 	}
 	r.emitLocked(runtime.EventDie, id)
@@ -439,6 +450,8 @@ var (
 	errAway    = errors.New("engine is away")
 	streamLost = alert{courier.LevelWarning, []string{"container events lost", "engine is away"}}
 	streamDown = alert{courier.LevelError, []string{"container events still down", "5 minutes", "engine is away"}}
+	checksFail = alert{courier.LevelWarning, []string{"container checks fail", "a minute", "engine is away"}}
+	checksDown = alert{courier.LevelError, []string{"container checks still fail", "5 minutes", "engine is away"}}
 )
 
 // after waits d and then for the daemon to have dealt with what is due.
@@ -480,7 +493,7 @@ func TestRun_WatchComesBack(t *testing.T) {
 		if eng.count("later") != 1 {
 			t.Errorf("a container that started on the new stream was backed up %d times, want 1", eng.count("later"))
 		}
-		checkAlerts(t, sent, streamLost)
+		checkAlerts(t, sent)
 	})
 }
 
@@ -544,7 +557,11 @@ func TestRun_WatchRetriesAndAlerts(t *testing.T) {
 		}
 		watched(t, fake, "@every 1h", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
 			start := time.Now()
-			after(5*time.Minute - time.Second)
+			after(time.Minute - time.Second)
+			checkAlerts(t, sent)
+			after(2 * time.Second)
+			checkAlerts(t, sent, streamLost)
+			after(4*time.Minute - 2*time.Second)
 			checkAlerts(t, sent, streamLost)
 			after(2 * time.Second)
 			checkAlerts(t, sent, streamLost, streamDown)
@@ -577,7 +594,7 @@ func TestRun_WatchRetriesAndAlerts(t *testing.T) {
 			checkAlerts(t, sent, streamLost)
 			rt.breakStream(errAway)
 			after(time.Hour)
-			checkAlerts(t, sent, streamLost, streamLost)
+			checkAlerts(t, sent, streamLost)
 			got := rt.watchTimes(start)
 			got = got[min(8, len(got)):]
 			if want := []float64{183, 3601}; !reflect.DeepEqual(got, want) {
@@ -587,6 +604,49 @@ func TestRun_WatchRetriesAndAlerts(t *testing.T) {
 		if n := strings.Count(logs, "event stream is back"); n != 2 {
 			t.Errorf("the log says %d times that the stream is back, want 2", n)
 		}
+	})
+
+	t.Run("cut again and again, and back at once", func(t *testing.T) {
+		fake := func() *scriptedRuntime { return newScriptedRuntime(volumeContainer("app", optedIn)) }
+		logs := watched(t, fake, "@every 1h", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+			for i := range 100 {
+				after([]time.Duration{62 * time.Second, 5 * time.Minute, 10 * time.Minute}[i%3])
+				rt.breakStream(errAway)
+			}
+			after(30 * time.Second)
+			checkAlerts(t, sent)
+		})
+		if n := strings.Count(logs, "daemon: watch error"); n != 100 {
+			t.Errorf("%d of 100 dropped streams are in the log", n)
+		}
+	})
+
+	t.Run("back just before a minute, then just after", func(t *testing.T) {
+		var away atomic.Bool
+		fake := func() *scriptedRuntime {
+			rt := newScriptedRuntime()
+			rt.watch = func(int) error {
+				if away.Load() {
+					return errAway
+				}
+				return nil
+			}
+			return rt
+		}
+		watched(t, fake, "@daily", func(t *testing.T, rt *scriptedRuntime, _ *backupEngine, sent *maintCapture) {
+			for _, tc := range []struct {
+				back time.Duration // the daemon tries at seconds 31 and 63
+				want []alert
+			}{{20 * time.Second, nil}, {40 * time.Second, []alert{streamLost}}} {
+				after(time.Hour)
+				away.Store(true)
+				rt.breakStream(errAway)
+				after(tc.back)
+				away.Store(false)
+				after(time.Hour)
+				checkAlerts(t, sent, tc.want...)
+			}
+		})
 	})
 
 	t.Run("a stream that never holds", func(t *testing.T) {
@@ -603,7 +663,7 @@ func TestRun_WatchRetriesAndAlerts(t *testing.T) {
 	t.Run("an engine that takes the request and never answers", func(t *testing.T) {
 		fake := func() *scriptedRuntime {
 			rt := newScriptedRuntime()
-			rt.hang = true
+			rt.hang = "watch"
 			return rt
 		}
 		watched(t, fake, "@daily", func(t *testing.T, _ *scriptedRuntime, _ *backupEngine, sent *maintCapture) {
@@ -612,6 +672,116 @@ func TestRun_WatchRetriesAndAlerts(t *testing.T) {
 				alert{courier.LevelError, []string{"container events still down"}})
 		})
 	})
+}
+
+// TestRun_ContainerChecksFail has the engine fail to list or look up containers
+// while its event stream is up. That is told as a lost stream is.
+func TestRun_ContainerChecksFail(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		list     func(all []runtime.Container) ([]runtime.Container, error)
+		inspect  error
+		breaks   bool // the stream breaks too, and is back at once
+		newLater bool // the new container is not backed up until the engine is back
+	}{
+		{name: "lists and lookups", inspect: errAway, newLater: true,
+			list: func([]runtime.Container) ([]runtime.Container, error) { return nil, errAway }},
+		{name: "the lookup of a container that is not listed", inspect: errAway,
+			list: func(all []runtime.Container) ([]runtime.Container, error) { return all[1:], nil }},
+		{name: "lists, after a stream that broke", breaks: true,
+			list: func([]runtime.Container) ([]runtime.Container, error) { return nil, errAway }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var bad atomic.Bool
+			fake := func() *scriptedRuntime {
+				rt := newScriptedRuntime(volumeContainer("app", optedIn))
+				rt.list = func(_ int, all []runtime.Container) ([]runtime.Container, error) {
+					if bad.Load() {
+						return tc.list(all)
+					}
+					return all, nil
+				}
+				rt.inspect = func(string) error {
+					if bad.Load() {
+						return tc.inspect
+					}
+					return nil
+				}
+				return rt
+			}
+			watched(t, fake, "@every 1h", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+				fail := func() {
+					bad.Store(true)
+					if tc.breaks {
+						rt.breakStream(errAway)
+						after(2 * time.Second)
+					}
+					rt.start(volumeContainer("new", optedIn))
+				}
+				// The next try after 20 seconds of it is in time.
+				after(time.Minute)
+				fail()
+				after(20 * time.Second)
+				bad.Store(false)
+				after(10 * time.Minute)
+				checkAlerts(t, sent)
+				rt.remove("c-new")
+
+				after(10 * time.Minute)
+				start := time.Now()
+				fail()
+				after(59*time.Second - time.Since(start))
+				checkAlerts(t, sent)
+				after(2 * time.Second)
+				checkAlerts(t, sent, checksFail)
+				after(5*time.Minute - time.Second - time.Since(start))
+				checkAlerts(t, sent, checksFail)
+				after(2 * time.Second)
+				checkAlerts(t, sent, checksFail, checksDown)
+				after(24 * time.Hour)
+				checkAlerts(t, sent, checksFail, checksDown)
+				if n := eng.count("app"); n < 24 {
+					t.Errorf("app was backed up %d times in a day of it, want one an hour", n)
+				}
+				if got := eng.count("new") == 0; got != tc.newLater {
+					t.Errorf("new has no backup: %v, want %v", got, tc.newLater)
+				}
+
+				bad.Store(false)
+				after(2 * time.Hour)
+				if eng.count("new") == 0 {
+					t.Error("new is not backed up although the engine is back")
+				}
+				bad.Store(true)
+				rt.remove("c-new")
+				fail()
+				after(2 * time.Minute)
+				checkAlerts(t, sent, checksFail, checksDown, checksFail)
+			})
+		})
+	}
+}
+
+// TestRun_EngineThatHangs has the engine not answer one call. That does not hold
+// the watch for good.
+func TestRun_EngineThatHangs(t *testing.T) {
+	for _, call := range []string{"list", "inspect"} {
+		t.Run(call, func(t *testing.T) {
+			fake := func() *scriptedRuntime {
+				rt := newScriptedRuntime()
+				rt.hang = call
+				return rt
+			}
+			watched(t, fake, "@every 10m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, _ *maintCapture) {
+				after(time.Second)
+				rt.start(volumeContainer("new", optedIn))
+				after(30 * time.Minute)
+				if eng.count("new") == 0 {
+					t.Error("new was never backed up after a call the engine did not answer")
+				}
+			})
+		})
+	}
 }
 
 // TestRun_FailedInspectIsMadeUpFor has the engine fail the one lookup that
@@ -724,9 +894,9 @@ func TestRun_OwnStopKeepsTheService(t *testing.T) {
 		want   []alert
 	}{
 		{"the stream holds", 0, []alert{unknown}},
-		{"the stream breaks while the container is down", 12 * time.Minute, []alert{unknown, streamLost}},
-		{"the stream breaks just before the container is started", 15*time.Minute - 500*time.Millisecond, []alert{unknown, streamLost}},
-		{"the stream breaks just before the container is stopped", 10*time.Minute - 500*time.Millisecond, []alert{unknown, streamLost}},
+		{"the stream breaks while the container is down", 12 * time.Minute, []alert{unknown}},
+		{"the stream breaks just before the container is started", 15*time.Minute - 500*time.Millisecond, []alert{unknown}},
+		{"the stream breaks just before the container is stopped", 10*time.Minute - 500*time.Millisecond, []alert{unknown}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := func() *scriptedRuntime { return newScriptedRuntime(volumeContainer("app", stopping)) }
@@ -823,11 +993,18 @@ func TestRun_RunningContainerHasTheName(t *testing.T) {
 		return c
 	}
 	duplicate := alert{courier.LevelError, []string{"duplicate service name", `"db"`}}
+	refused := func(name string) alert {
+		return alert{courier.LevelError, []string{"duplicate service name", "Container " + name + " is not backed up", `"db"`}}
+	}
+	bothRun := func() []runtime.Container {
+		return []runtime.Container{containerNamed("stale", "db"), containerNamed("live", "db")}
+	}
 	takeover := alert{courier.LevelError, []string{"duplicate service name", `"db"`, "live, is backed up now", "stale, is no longer"}}
 	for _, tc := range []struct {
 		name       string
 		containers func() []runtime.Container
 		then       func(rt *scriptedRuntime)
+		away       int32 // how many lookups fail before the engine answers one
 		reads      []string
 		want       []alert
 	}{
@@ -878,9 +1055,116 @@ func TestRun_RunningContainerHasTheName(t *testing.T) {
 			},
 			reads: []string{live}, want: []alert{duplicate},
 		},
+		{
+			name: "a second one starts beside one that was down when the daemon started",
+			containers: func() []runtime.Container {
+				return []runtime.Container{exited(containerNamed("live", "db"))}
+			},
+			then: func(rt *scriptedRuntime) {
+				rt.start(containerNamed("live", "db"))
+				after(time.Second)
+				rt.start(containerNamed("stale", "db"))
+			},
+			reads: []string{live}, want: []alert{refused("stale")},
+		},
+		{
+			name:       "both run, and the one with the name stops",
+			containers: bothRun,
+			then:       func(rt *scriptedRuntime) { rt.die("c-stale") },
+			reads:      []string{live}, want: []alert{refused("live")},
+		},
+		{
+			name:       "both run, and the one with the name is removed",
+			containers: bothRun,
+			then:       func(rt *scriptedRuntime) { rt.remove("c-stale") },
+			reads:      []string{live}, want: []alert{refused("live")},
+		},
+		{
+			name:       "a second one starts, and then the first is removed",
+			containers: func() []runtime.Container { return bothRun()[:1] },
+			then: func(rt *scriptedRuntime) {
+				rt.start(containerNamed("live", "db"))
+				after(90 * time.Second)
+				rt.remove("c-stale")
+			},
+			reads: []string{live}, want: []alert{refused("live")},
+		},
+		{
+			name:       "the one with the name stops and comes back",
+			containers: bothRun,
+			then: func(rt *scriptedRuntime) {
+				rt.die("c-stale")
+				after(time.Second)
+				rt.start(containerNamed("stale", "db"))
+			},
+			reads: []string{live}, want: []alert{refused("live"), refused("stale")},
+		},
+		{
+			name:       "the one with the name stops, comes back, and the other one stops",
+			containers: bothRun,
+			then: func(rt *scriptedRuntime) {
+				rt.die("c-live")
+				after(time.Second)
+				rt.start(containerNamed("live", "db"))
+				after(time.Second)
+				rt.die("c-stale")
+				after(time.Second)
+				rt.start(containerNamed("stale", "db"))
+				after(time.Second)
+				rt.die("c-live")
+				after(time.Second)
+				rt.start(containerNamed("live", "db"))
+				after(time.Second)
+				rt.die("c-stale")
+			},
+			reads: []string{live}, want: []alert{refused("live"), refused("live"), refused("stale"), refused("live")},
+		},
+		{
+			name:       "the one with the name ends in a restart",
+			containers: bothRun,
+			then:       func(rt *scriptedRuntime) { rt.dieInto("c-stale", "restarting") },
+			reads:      []string{live}, want: []alert{refused("live")},
+		},
+		{
+			name:       "the engine fails the lookup when the name comes free",
+			containers: bothRun,
+			then:       func(rt *scriptedRuntime) { rt.remove("c-stale") },
+			away:       1,
+			reads:      []string{live}, want: []alert{refused("live")},
+		},
+		{
+			name: "the live one stops beside one that is down",
+			containers: func() []runtime.Container {
+				return []runtime.Container{containerNamed("live", "db"), exited(containerNamed("stale", "db"))}
+			},
+			then: func(rt *scriptedRuntime) { rt.die("c-live") },
+			want: []alert{refused("stale")},
+		},
+		{
+			name: "the live one restarts beside one that is down",
+			containers: func() []runtime.Container {
+				return []runtime.Container{containerNamed("live", "db"), exited(containerNamed("stale", "db"))}
+			},
+			then: func(rt *scriptedRuntime) {
+				rt.die("c-live")
+				after(90 * time.Second)
+				rt.start(containerNamed("live", "db"))
+			},
+			reads: []string{live}, want: []alert{refused("stale")},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := func() *scriptedRuntime { return newScriptedRuntime(tc.containers()...) }
+			fake := func() *scriptedRuntime {
+				rt := newScriptedRuntime(tc.containers()...)
+				var asked atomic.Int32
+				rt.inspect = func(string) error {
+					if asked.Add(1) <= tc.away {
+						return errAway
+					}
+					return nil
+				}
+				return rt
+			}
 			watched(t, fake, "@every 1m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
 				after(time.Second)
 				if tc.then != nil {
@@ -891,6 +1175,71 @@ func TestRun_RunningContainerHasTheName(t *testing.T) {
 					t.Errorf("the last backup of db read %v, want %v", got, tc.reads)
 				}
 				checkAlerts(t, sent, tc.want...)
+			})
+		})
+	}
+}
+
+// TestRun_OwnStopKeepsTheName backs up a service whose container ballast stops
+// for the backup, while a second container wants its name. The name stays where
+// it is through every backup.
+func TestRun_OwnStopKeepsTheName(t *testing.T) {
+	const slow = 5 * time.Minute
+	holder := func() runtime.Container {
+		c := containerNamed("holder", "db")
+		c.Labels["ballast.stop"] = "true"
+		return c
+	}
+	for _, tc := range []struct {
+		name   string
+		takes  time.Duration // how long a backup has the container stopped
+		second bool          // the second container runs from the start
+		drive  func(rt *scriptedRuntime)
+	}{
+		{name: "the second one waits", takes: slow, second: true},
+		{name: "the second one starts while the stream has just broken", takes: slow, drive: func(rt *scriptedRuntime) {
+			after(11 * time.Minute)
+			rt.breakStream(errAway)
+			after(time.Minute)
+			rt.start(containerNamed("second", "db"))
+		}},
+		{name: "the watch hears of the stop when the container runs again", second: true, drive: func(rt *scriptedRuntime) {
+			after(10*time.Minute - 5*time.Second)
+			rt.start(volumeContainer("other", optedIn))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := func() *scriptedRuntime {
+				rt := newScriptedRuntime(holder())
+				if tc.second {
+					rt.containers = append(rt.containers, containerNamed("second", "db"))
+				}
+				rt.inspect = func(id string) error { // the lookup of "other" keeps the watch busy
+					if id == "c-other" {
+						time.Sleep(20 * time.Second)
+					}
+					return nil
+				}
+				return rt
+			}
+			watched(t, fake, "@every 10m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+				start := time.Now()
+				eng.mu.Lock()
+				eng.during = func(string) { time.Sleep(tc.takes) }
+				eng.mu.Unlock()
+				if tc.drive != nil {
+					tc.drive(rt)
+				}
+				for _, at := range []time.Duration{12, 16, 22, 26, 32} {
+					after(at*time.Minute - time.Since(start))
+					if got := eng.read("db"); !slices.Equal(got, []string{"/var/lib/docker/volumes/holder-data/_data"}) {
+						t.Errorf("at minute %d the last backup of db had read %v, want the first container's volume", at, got)
+					}
+				}
+				if n := eng.count("db"); n != 3 {
+					t.Errorf("db was backed up %d times in 32 minutes, want 3", n)
+				}
+				checkAlerts(t, sent, alert{courier.LevelError, []string{"Container second is not backed up"}})
 			})
 		})
 	}

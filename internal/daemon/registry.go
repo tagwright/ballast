@@ -30,7 +30,8 @@ type registry struct {
 	byContainer map[string]string
 
 	// said holds, for each container, the alerts that are out since it last
-	// started, so that listing it again does not repeat them.
+	// started, so that listing it again does not repeat them. A container that
+	// was refused is in it with the name another one had.
 	said map[string]map[string]bool
 
 	// held counts, for each container, the running backups that may have
@@ -81,6 +82,25 @@ func (r *registry) firstTime(containerID, what string) bool {
 	return true
 }
 
+// duplicateOf is what firstTime is asked about a container that is refused
+// because another one has the name service.
+func duplicateOf(service string) string { return "duplicate of " + service }
+
+// refused returns the containers that have not stopped since they were refused
+// because another one had the name service.
+func (r *registry) refused(service string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var ids []string
+	for id, said := range r.said {
+		if _, owns := r.byContainer[id]; !owns && said[duplicateOf(service)] {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
 // hold marks containerID as stopped by a running backup until release is
 // called.
 func (r *registry) hold(containerID string) (release func()) {
@@ -128,8 +148,8 @@ func (r *registry) specs() []*discovery.BackupSpec {
 
 // register adds or replaces spec's scheduled job. If a different container
 // already owns spec.Service, the new spec is rejected as a duplicate: the
-// existing registration is left in place, and the caller is expected to
-// alert. The exception is a running container whose name a stopped one holds, as
+// existing registration is left in place, an alert says so, and offerName looks
+// at the new one again when the name is free. The exception is a running container whose name a stopped one holds, as
 // when a leftover is listed first, or a host is still starting its containers
 // when the daemon lists them. The running one takes the name.
 //
@@ -149,14 +169,14 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 	}
 	if existing, ok := r.byService[spec.Service]; ok && existing.ContainerID != spec.ContainerID {
 		r.mu.Unlock()
-		if !r.firstTime(spec.ContainerID, "duplicate") {
+		if !r.firstTime(spec.ContainerID, duplicateOf(spec.Service)) {
 			return
 		}
 		log.Error("daemon: duplicate service name, skipping",
 			"service", spec.Service, "container", spec.ContainerID, "existing_container", existing.ContainerID)
 		notify(log, notifier, courier.LevelError, "Ballast: duplicate service name",
-			fmt.Sprintf("service %q on container %s conflicts with existing container %s; the new registration was skipped",
-				spec.Service, spec.ContainerID, existing.ContainerID))
+			fmt.Sprintf("Container %s is not backed up, because container %s already has the service name %q. Set ballast.name on one of them.",
+				spec.ContainerName, existing.ContainerName, spec.Service))
 		return
 	}
 	r.byService[spec.Service] = spec

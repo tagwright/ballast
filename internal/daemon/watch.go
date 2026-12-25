@@ -27,9 +27,12 @@ const (
 	watchRetryMax = time.Minute
 )
 
-// watchLostLimit is how long the event stream can be gone before that is an
-// Error.
-const watchLostLimit = 5 * time.Minute
+// watchWarnLimit and watchLostLimit are how long ballast can be without a sure
+// view of the containers before that is a Warning, and an Error.
+const (
+	watchWarnLimit = time.Minute
+	watchLostLimit = 5 * time.Minute
+)
 
 // listTimeout bounds one listing of the containers. An engine that has stopped
 // answering must not hold up the watch.
@@ -187,10 +190,11 @@ func discoverOne(c runtime.Container, cfg *config.Config, reg *registry, sched *
 //
 // After every subscribe it reconciles reg with a list of the containers, which
 // covers what happened while no stream was there to tell. A stream that ends is
-// subscribed to again, with a growing pause, for as long as it takes. The loss
-// is a Warning, and an Error once it has lasted watchLostLimit. A new stream
-// counts as back when it has held for watchRetryMax, so one that keeps breaking
-// is one loss and not a series of them.
+// subscribed to again, and a list that fails is asked for again, with a growing
+// pause, for as long as it takes. Either one is a loss: a Warning once it has
+// lasted watchWarnLimit, an Error at watchLostLimit, and a log line before that.
+// It is over when a stream and a good list have held for watchRetryMax, so a
+// stream that keeps breaking is one loss and not a series of them.
 func watchLoop(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg *registry, sched *schedule.Scheduler, deps orchestrator.Deps, log *slog.Logger, notifier sender) {
 	var (
 		events <-chan runtime.Event
@@ -200,46 +204,59 @@ func watchLoop(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg 
 		subscribe = time.NewTimer(0) // time to subscribe
 		refresh   = stoppedTimer()   // time to reconcile
 		settled   = stoppedTimer()   // the new stream has held
-		limit     = stoppedTimer()   // the loss has lasted watchLostLimit
+		limit     = stoppedTimer()   // the loss has reached its next limit
 
 		retry, relist = watchRetryMin, watchRetryMin // the next pauses
 
-		up      bool // subscribed, and reconciled since
-		lost    bool // the stream ended, and none has held since
-		overdue bool // the loss has lasted watchLostLimit, and no Error is out
-		cause   error
+		up    bool          // subscribed, and the last reconcile went well
+		since time.Time     // when the loss began, zero without one
+		told  courier.Level // the alert that is out for it, LevelInfo for none
+		fault watchFault    // what failed last
+		cause error
 	)
 	defer func() { cancel() }()
 
-	tellOverdue := func() {
-		overdue = false
-		log.Error("daemon: the event stream is still down", "after", watchLostLimit, "error", cause)
-		notify(log, notifier, courier.LevelError, "Ballast: container events still down",
-			fmt.Sprintf("ballast has had no container events for %d minutes. A container that starts now is not backed up until they are back. Check the container engine and the socket ballast uses. Last error: %v",
-				watchLostLimit/time.Minute, cause))
+	// tell sends the alert the loss is due, unless it is out.
+	tell := func() {
+		var level courier.Level
+		var title, span string
+		switch lasted := time.Since(since); {
+		case lasted >= watchLostLimit:
+			level, title, span = courier.LevelError, fault.still, fmt.Sprintf("%d minutes", watchLostLimit/time.Minute)
+		case lasted >= watchWarnLimit:
+			level, title, span = courier.LevelWarning, fault.lost, "a minute"
+		}
+		if level <= told {
+			return
+		}
+		told = level
+		log.Error("daemon: "+fault.what+" is not back", "after", span, "error", cause)
+		notify(log, notifier, level, "Ballast: "+title,
+			fmt.Sprintf("%s for %s. Scheduled backups go on. A container that starts now may not be backed up until this is fixed. Check the container engine and the socket ballast uses. Last error: %v",
+				fault.body, span, cause))
+	}
+	failed := func(f watchFault, err error) {
+		up, fault, cause = false, f, err
+		settled.Stop()
+		if since.IsZero() {
+			since = time.Now()
+			limit.Reset(watchWarnLimit)
+			return
+		}
+		tell()
 	}
 	ended := func(err error) {
 		cancel()
 		events, errs = nil, nil
-		up = false
 		refresh.Stop()
-		settled.Stop()
 		if ctx.Err() != nil {
 			return
 		}
-		if cause = err; cause == nil {
-			cause = errors.New("the stream ended")
+		if err == nil {
+			err = errors.New("the stream ended")
 		}
-		log.Error("daemon: watch error", "error", cause, "retry_in", retry)
-		switch {
-		case !lost:
-			lost = true
-			limit.Reset(watchLostLimit)
-			notify(log, notifier, courier.LevelWarning, "Ballast: container events lost",
-				fmt.Sprintf("ballast has lost the stream of container events and is connecting again. Scheduled backups go on. A container that starts now is picked up once the stream is back. Error: %v", cause))
-		case overdue:
-			tellOverdue()
-		}
+		log.Error("daemon: watch error", "error", err, "retry_in", retry)
+		failed(streamFault, err)
 		subscribe.Reset(retry)
 		retry = min(2*retry, watchRetryMax)
 	}
@@ -285,9 +302,11 @@ func watchLoop(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg 
 
 		case <-refresh.C:
 			if err := reconcile(ctx, rt, cfg, reg, sched, deps, log, notifier); err != nil {
-				if ctx.Err() == nil {
-					log.Error("daemon: could not check the containers, trying again", "error", err, "retry_in", relist)
+				if ctx.Err() != nil {
+					return
 				}
+				log.Error("daemon: could not check the containers, trying again", "error", err, "retry_in", relist)
+				failed(listFault, err)
 				refresh.Reset(relist)
 				relist = min(2*relist, watchRetryMax)
 				continue
@@ -300,20 +319,33 @@ func watchLoop(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg 
 
 		case <-settled.C:
 			retry = watchRetryMin
-			if lost {
-				lost, overdue = false, false
+			if !since.IsZero() {
+				since, told = time.Time{}, courier.LevelInfo
 				limit.Stop()
-				log.Info("daemon: the event stream is back")
+				log.Info("daemon: " + fault.what + " is back")
 			}
 
 		case <-limit.C:
-			overdue = true
+			if left := watchLostLimit - time.Since(since); left > 0 {
+				limit.Reset(left)
+			}
 			if !up {
-				tellOverdue()
+				tell()
 			}
 		}
 	}
 }
+
+// watchFault is a way for the watch to lose sight of the containers, in the
+// words its log lines and alerts use.
+type watchFault struct{ what, lost, still, body string }
+
+var (
+	streamFault = watchFault{"the event stream", "container events lost", "container events still down",
+		"ballast has had no steady stream of container events"}
+	listFault = watchFault{"the container list", "container checks fail", "container checks still fail",
+		"ballast has failed to list or look up containers"}
+)
 
 // stoppedTimer returns a timer that fires only once it is reset.
 func stoppedTimer() *time.Timer {
@@ -350,11 +382,50 @@ func handleEvent(ctx context.Context, ev runtime.Event, rt runtime.Runtime, cfg 
 		}
 		if service := reg.unregisterContainer(sched, ev.ID); service != "" {
 			log.Info("daemon: service unregistered", "service", service, "container", ev.ID, "event", string(ev.Type))
+			return offerName(ctx, ev.ID, service, rt, cfg, reg, sched, deps, log, notifier)
 		}
 
 	default:
 		// EventStop and anything else the runtime might one day report are
 		// not acted on: a stop that ends the container is followed by a die.
+	}
+	return true
+}
+
+// offerName registers a running container for service, whose holder has just
+// been dropped, from the ones that were refused because it had the name. No event
+// would come for them, since nothing about them has changed. It returns false
+// when the containers have to be listed instead.
+//
+// The holder itself goes first. Its event can be read so late that it runs
+// again, as when a backup has stopped it and started it since, and then it keeps
+// its name.
+func offerName(ctx context.Context, holder, service string, rt runtime.Runtime, cfg *config.Config, reg *registry, sched *schedule.Scheduler, deps orchestrator.Deps, log *slog.Logger, notifier sender) bool {
+	refused := reg.refused(service)
+	if len(refused) == 0 {
+		return true
+	}
+	for _, id := range append([]string{holder}, refused...) {
+		ictx, cancel := context.WithTimeout(ctx, listTimeout)
+		c, err := rt.Inspect(ictx, id)
+		cancel()
+		if runtime.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			log.Error("daemon: look up a container for a service name that is free", "service", service, "container", id, "error", err)
+			return false
+		}
+		// One that is restarting raises a start event if it comes up, and
+		// nothing if it is stopped before that.
+		if c.State != "running" && c.State != "paused" {
+			continue
+		}
+		discoverOne(c, cfg, reg, sched, deps, log, notifier)
+		if reg.owns(id) {
+			log.Info("daemon: service registered, its name was free", "service", service, "container", id)
+			return true
+		}
 	}
 	return true
 }
