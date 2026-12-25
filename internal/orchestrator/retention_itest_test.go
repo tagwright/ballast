@@ -379,6 +379,23 @@ func TestRealResticSymlinkedMountIsRestored(t *testing.T) {
 	}
 }
 
+// Docker's folder is a link on the host. One entry of host_roots covers the whole
+// host, where that link leads nowhere, and another the volumes, which are there.
+func TestRealResticVolumeBelowALinkedFolder(t *testing.T) {
+	r := newRealRepo(t)
+	r.file("volumes/x/_data/db", "data")
+	r.file("host/var/lib/f", "x")
+	if err := os.Symlink("/data/docker", r.path("host/var/lib/docker")); err != nil {
+		t.Fatal(err)
+	}
+	r.roots = map[string]string{"/": r.path("host"), "/var/lib/docker/volumes": r.path("volumes")}
+	r.mounts = []runtime.Mount{{Type: runtime.MountVolume, Name: "x", Source: "/var/lib/docker/volumes/x/_data", Destination: "/data"}}
+	files := r.restored(*r.passes("a", true, nil).SnapshotID)
+	if want := map[string]string{r.path("volumes/x/_data/db"): "data"}; !reflect.DeepEqual(files, want) {
+		t.Errorf("restored %v, want %v", files, want)
+	}
+}
+
 // A link ballast cannot follow fails the run. Everything else is saved, and
 // nothing of ballast's own is, though the link names a folder it has.
 func TestRealResticUnreadableLinkSavesTheRest(t *testing.T) {

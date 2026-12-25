@@ -64,6 +64,12 @@ func (h *linkedHost) run(eng engine.Engine, source string) (*discovery.BackupSpe
 	_, d := labeledRun(h.t, eng, nil)
 	d.StateDir = h.path("own/state")
 	d.Config.HostRoots = map[string]string{"/srv": h.path("srv"), "/mnt/disk": h.path("disk")}
+	return h.discover(d, source)
+}
+
+// discover reads the spec of that service with d's host_roots.
+func (h *linkedHost) discover(d Deps, source string) (*discovery.BackupSpec, Deps) {
+	h.t.Helper()
 	labels := map[string]string{"ballast.enable": "true", "ballast.password-secret": "pw", "ballast.verify": "true"}
 	spec, _, err := discovery.Discover(runtime.Container{ID: "c1", Name: "app", State: "running", Labels: labels, Mounts: []runtime.Mount{
 		{Type: runtime.MountBind, Source: source, Destination: "/data"},
@@ -80,6 +86,7 @@ func TestSymlinkedMount(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		source string
+		roots  map[string]string // more host_roots entries, by their folder on ballast's side
 		set    func(h *linkedHost)
 		want   string   // what is backed up, on ballast's side
 		failed []string // what the run's error says, nothing for a run that passes
@@ -112,6 +119,50 @@ func TestSymlinkedMount(t *testing.T) {
 		{name: "an absolute link above the mount", source: "/srv/all/photos", want: "disk/photos",
 			set: func(h *linkedHost) { h.link("srv/all", "/mnt/disk") }},
 
+		// The engine has followed the links above an entry's folder when it
+		// mounted that folder into ballast.
+		{name: "a link above an entry, seen through a wider one", source: "/var/lib/docker/volumes/x/_data", want: "vols/x/_data",
+			roots: map[string]string{"/": "host", "/var/lib/docker/volumes": "vols"},
+			set: func(h *linkedHost) {
+				h.file("vols/x/_data/f", "x")
+				h.file("host/var/lib/f", "x")
+				h.link("host/var/lib/docker", "/data/docker")
+			}},
+		{name: "an entry that is a link itself", source: "/data/app", want: "data/app",
+			roots: map[string]string{"/": "host", "/data": "data"},
+			set: func(h *linkedHost) {
+				h.file("data/app/f", "x")
+				h.file("host/f", "x")
+				h.link("host/data", "/big/data")
+			}},
+		{name: "a link below an entry, to a path below another", source: "/var/lib/docker/volumes/x", want: "disk/photos",
+			roots: map[string]string{"/": "host", "/var/lib/docker/volumes": "vols"},
+			set: func(h *linkedHost) {
+				h.file("vols/f", "x")
+				h.file("host/var/lib/f", "x")
+				h.file("host/mnt/f", "x")
+				h.link("host/var/lib/docker", "/data/docker")
+				h.link("vols/x", "/mnt/disk/photos")
+			}},
+		{name: "a link that climbs out of an entry below a link", source: "/var/lib/docker/volumes/x", want: "host/data/docker/other",
+			roots: map[string]string{"/": "host", "/var/lib/docker/volumes": "vols"},
+			set: func(h *linkedHost) {
+				h.file("vols/f", "x")
+				h.file("host/var/lib/f", "x")
+				h.file("host/data/docker/volumes/f", "x")
+				h.file("host/data/docker/other/f", "x")
+				h.link("host/var/lib/docker", "/data/docker")
+				h.link("vols/x", "../other")
+			}},
+		// Two entries, one mount: nothing has followed the link.
+		{name: "an entry inside a wider entry's folder, below a link", source: "/var/lib/app", want: "host/data/lib/app",
+			roots: map[string]string{"/": "host", "/var/lib": "host/var/lib"},
+			set: func(h *linkedHost) {
+				h.file("host/data/lib/app/f", "x")
+				h.file("host/var/f", "x")
+				h.link("host/var/lib", "/data/lib")
+			}},
+
 		{name: "forty-one links", source: "/srv/l41", want: "srv/l41", failed: []string{"/srv/l41", "40 symlinks"},
 			set: func(h *linkedHost) { h.chain(41) }},
 		{name: "a loop", source: "/srv/app", want: "srv/app", failed: []string{"/srv/app", "40 symlinks"},
@@ -139,6 +190,12 @@ func TestSymlinkedMount(t *testing.T) {
 			}
 			eng := usedRepo()
 			spec, d := h.run(eng, tc.source)
+			for host, p := range tc.roots {
+				if d.Config.HostRoots[host] = h.path(p); p == "" {
+					delete(d.Config.HostRoots, host)
+				}
+			}
+			spec, d = h.discover(d, tc.source)
 			err := RunBackup(context.Background(), spec, d)
 			if (err != nil) != (len(tc.failed) > 0) {
 				t.Fatalf("RunBackup = %v, want an error: %v", err, len(tc.failed) > 0)

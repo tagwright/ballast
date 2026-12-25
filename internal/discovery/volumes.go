@@ -123,12 +123,21 @@ func excludeByTokens(mounts []runtime.Mount, tokens []string) []runtime.Mount {
 // actually read, via the longest matching prefix in hostRoots. It reports
 // false if source resolves under none of them.
 func translateHostPath(source string, hostRoots map[string]string) (string, bool) {
-	if source == "" {
+	prefix, target, ok := hostRoot(source, hostRoots)
+	if !ok {
 		return "", false
 	}
-	clean := filepath.Clean(source)
+	rel := strings.TrimPrefix(filepath.Clean(source), prefix)
+	return filepath.Join(target, rel), true
+}
 
-	bestPrefix, bestTarget := "", ""
+// hostRoot is the entry of hostRoots that covers source, the one with the
+// longest prefix when there are several.
+func hostRoot(source string, hostRoots map[string]string) (bestPrefix, bestTarget string, ok bool) {
+	if source == "" {
+		return "", "", false
+	}
+	clean := filepath.Clean(source)
 	for prefix, target := range hostRoots {
 		cp := filepath.Clean(prefix)
 		// The root prefix already ends in the separator.
@@ -139,12 +148,7 @@ func translateHostPath(source string, hostRoots map[string]string) (string, bool
 			bestPrefix, bestTarget = cp, target
 		}
 	}
-	if bestPrefix == "" {
-		return "", false
-	}
-
-	rel := strings.TrimPrefix(clean, bestPrefix)
-	return filepath.Join(bestTarget, rel), true
+	return bestPrefix, bestTarget, bestPrefix != ""
 }
 
 // mountLabel names a mount for a warning message: its volume name if it has
@@ -220,6 +224,10 @@ func ResolveLinks(spec *BackupSpec, hostRoots map[string]string) (*BackupSpec, e
 
 // followLinks returns the ballast-visible path of the data at source, a path of
 // the host that ballast sees as seen.
+//
+// It looks for links below the host_roots entry that covers source. The engine
+// followed the ones above it when it mounted the entry's folder into ballast,
+// and through a wider entry they can lead to a place ballast does not see.
 func followLinks(source, seen string, hostRoots map[string]string) (string, error) {
 	var (
 		host  = "/" // how far the path is resolved
@@ -227,6 +235,15 @@ func followLinks(source, seen string, hostRoots map[string]string) (string, erro
 		link  string // the first one met
 		links int
 	)
+	// An entry can also name a folder inside the mount of a wider one, and then
+	// the links above it are still there, in the path ballast sees it under.
+	root := "/"
+	if prefix, target, ok := hostRoot(source, hostRoots); ok {
+		if real, err := filepath.EvalSymlinks(target); err == nil && real == filepath.Clean(target) {
+			root, host = prefix, prefix
+			rest = strings.Split(strings.TrimPrefix(filepath.Clean(source), prefix), "/")
+		}
+	}
 	for len(rest) > 0 {
 		name := rest[0]
 		rest = rest[1:]
@@ -234,6 +251,13 @@ func followLinks(source, seen string, hostRoots map[string]string) (string, erro
 		case "", ".":
 			continue
 		case "..":
+			if host == root && root != "/" {
+				// Out of the entry, to the folder above it on the host. The links
+				// not looked at so far decide which one that is.
+				rest = slices.Concat(strings.Split(root, "/"), []string{".."}, rest)
+				host, root = "/", "/"
+				continue
+			}
 			host = filepath.Dir(host)
 			continue
 		}
