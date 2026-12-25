@@ -84,7 +84,7 @@ precedence between the two.
 | `retention.within` | string (restic duration, e.g. `30d`) | unset | Keep every snapshot within this duration of now, in addition to the bucketed rules above. |
 | `retention.keep-tags` | CSV | none | Snapshots carrying any of these tags are never forgotten. On its own it adds to the global policy, see [Notes](#notes). |
 | `stream.<id>.command` | string, indexed by `<id>` | required if any `stream.<id>.*` label is set | Shell command run inside the service's container; its stdout is piped straight into the engine as one stdin snapshot entry. Requires `enable_exec: true` (or `BALLAST_ENABLE_EXEC=true`). |
-| `stream.<id>.filename` | string | `<id>` | Name the stream's snapshot entry is stored under. Each stream of a service needs its own, because restic takes two dumps with one name for one series. Two streams with the same one raise an Error alert, and no old snapshots are deleted until one is renamed. Retention then thins out the dumps already saved under the shared name as one series, so copy any you need first. |
+| `stream.<id>.filename` | string | `<id>` | Name the stream's snapshot entry is stored under. Each stream of a service needs its own, because restic takes two dumps with one name for one series. Two streams with the same one raise an Error alert, and no old snapshots are deleted until one is renamed. Copy the dumps you still need to another place before you rename one. From the next run on, retention thins out those already saved under the shared name as one series. |
 | `stream.<id>.user` | string | container's default user | User the stream command runs as. |
 | `stream.<id>.timeout` | Go duration (e.g. `5m`) | `15m` | How long ballast waits for the stream to finish. Past that the run fails, and ballast deletes any snapshot made from the cut-off dump. The command itself may keep running in the container. |
 | `exec.pre` | string | unset (hook not run) | Command run inside the service's container before the backup starts. Requires `enable_exec: true`. |
@@ -127,20 +127,31 @@ precedence between the two.
 - **`retention.keep-tags` alone is the exception.** It says what to keep and
   not how long to keep the rest, so the global policy applies as well. Without
   it, restic would delete every snapshot that lacks the tag, the newest
-  included.
+  included. When the global policy keeps nothing either, as `daily=0` does, the
+  built-in default applies: `daily=7,weekly=4,monthly=6`.
 - **Use one destination path per host.** Two hosts that back up a service of the
   same name to the same destination share one repository, and restic takes their
   snapshots for one series. Give each host its own path in the destination's
   `url`, such as `/repos/host-a` and `/repos/host-b`.
 - **What Ballast does when two hosts share a repository.** Both go on backing up,
   and neither deletes old snapshots:
-  - A run fails when another host has saved a snapshot since this host's previous
-    run. The new snapshot is kept.
-  - A run passes with a Warning when another host's snapshot lies between this
-    host's own. Once that host no longer uses the repository, remove its tag with
-    `restic tag --remove host_id=<id>`, and retention goes on.
+  - A run fails when another host has saved a snapshot since this host's last run
+    but one, or since its last when there was only one. The new snapshot is kept.
+  - A run passes with a Warning when another host's snapshot is older than that,
+    but lies between this host's own. Once that host no longer uses the
+    repository, remove its tag with `restic tag --remove host_id=<id>`, and
+    retention goes on.
   - A host that was rebuilt has a new identity. Its first run warns, and its
-    second is normal.
+    second is normal. When it was rebuilt soon after the old host's last backup,
+    the second run warns too.
+  - The rules need a few runs to tell two hosts from a rebuilt one. A second host
+    that runs twice in a row before the first one runs again can delete snapshots
+    of the first.
+  - Two hosts that have the same `state_dir`, because it was copied or is shared,
+    have one identity, and Ballast does not see them as two.
+  - A Ballast container without a volume for `state_dir` has a new identity each
+    time it is created. A one-off `ballast backup` in such a container always
+    looks like a rebuilt host, so it never deletes old snapshots.
   - Snapshots from before Ballast tagged them with a host are not checked, and
     neither is a host that still runs such a version.
 - **A mount whose source is a symlink is backed up as the data behind it.** The
