@@ -40,6 +40,7 @@ SCENARIOS=(
   run-ensurerepo-guard.sh
   run-verify-partial.sh
   run-restic-locks.sh
+  run-restic-retention.sh
   run-verify-live.sh
   run-volumes.sh
   run-repo-path.sh
