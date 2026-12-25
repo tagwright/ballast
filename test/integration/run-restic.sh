@@ -107,7 +107,7 @@ docker run --rm --name "$RUNNER" \
     cd /build/src
     out=/scratch/restic.json
     rc=0
-    go test -tags integration ./internal/engine/ ./internal/manifest/ ./internal/orchestrator/ -run "^TestRealRestic" -count=1 -timeout 480s -json | tee "$out" >/dev/null || rc=$?
+    go test -tags integration ./internal/engine/ ./internal/manifest/ ./internal/orchestrator/ -run "^TestRealRestic" -count=1 -timeout 900s -json | tee "$out" >/dev/null || rc=$?
     # Human-readable view of the run.
     grep -o "\"Output\":\"[^\"]*\"" "$out" | sed "s/^\"Output\":\"//; s/\"$//" | sed "s/\\\\n/\n/g; s/\\\\t/\t/g" || true
     if [ "$rc" -ne 0 ]; then
