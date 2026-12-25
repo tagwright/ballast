@@ -5,8 +5,11 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +17,7 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"unicode"
 )
 
 // scriptRestic writes a shell script standing in for the restic binary. The
@@ -379,19 +383,39 @@ exit 12`)
 }
 
 // restic repeats the repository URL in some of its errors. What gets into the
-// error has no user and password in it.
+// error has no user and password in it, and a URL that is not valid is left out.
+// The texts about one that is not valid are restic 0.20.0's own.
 func TestErrorHidesURLCredentials(t *testing.T) {
 	for _, tc := range []struct{ stderr, want string }{
 		{"unable to open repository at rest:https://backup:hunter2@rest.example.invalid:8000/app/: 403 Forbidden",
 			"unable to open repository at rest:https://***@rest.example.invalid:8000/app/: 403 Forbidden"},
-		{"parse https://backup:hun/ter2@rest.example.invalid/: invalid port",
-			"parse https://***@rest.example.invalid/: invalid port"},
-		{"parse https://backup:hunt@er2@rest.example.invalid/: bad",
-			"parse https://***@rest.example.invalid/: bad"},
+		{"unable to open repository at sftp://backup:it'shunter2@host.example.invalid//srv/repo: no route to host",
+			"unable to open repository at sftp://***@host.example.invalid//srv/repo: no route to host"},
+		{"Get https://backup:hun/ter2@rest.example.invalid/: refused",
+			"Get https://***@rest.example.invalid/: refused"},
+		{"Get https://backup:hunt@er2@rest.example.invalid/: bad",
+			"Get https://***@rest.example.invalid/: bad"},
 		{"Get https://rest.example.invalid/app: no such host, mail ops@example.invalid",
 			"Get https://rest.example.invalid/app: no such host, mail ops@example.invalid"},
+		{`manifest: parse "/var/lib/ballast/manifests/app/r.json": unexpected end of JSON input`,
+			`manifest: parse "/var/lib/ballast/manifests/app/r.json": unexpected end of JSON input`},
 		// The limit on the text must not cut a URL before its credentials are out.
 		{strings.Repeat("x", maxStderrInError-20) + " https://backup:hunter2@rest.example.invalid/", "https://***"},
+
+		{`Fatal: parsing repository location failed: parse "https://backup:hun/ter2@rest.example.invalid:8000/": invalid port ":hun" after host`,
+			"exit 1: the repository URL is not valid"},
+		{`Fatal: parsing repository location failed: parse "https://backup:hun": invalid port ":hun" after host`, // hun#ter2
+			"the repository URL is not valid"},
+		{`Fatal: parsing repository location failed: parse "https://backup:it's%zzhunter2@rest.example.invalid:8000/": invalid URL escape "%zz"`,
+			"the repository URL is not valid"},
+		{`{"message_type":"exit_error","code":1,"message":"Fatal: parsing repository location failed: parse \"https://backup:hun ter2@rest.example.invalid:8000/\": net/url: invalid userinfo"}`,
+			"the repository URL is not valid"},
+		{`{"message_type":"exit_error","code":1,"message":"Fatal: parsing repository location failed: parse \"https://backup:hun\\\"ter2@rest.example.invalid:8000/\": net/url: invalid userinfo"}`,
+			"the repository URL is not valid"},
+		{`{"message_type":"exit_error","code":1,"message":"Fatal: parsing repository location failed: parse \"https://KEYID:hun/ter2+er@s3.example.invalid/bucket/app\": invalid port \":hun\" after host"}`,
+			"the repository URL is not valid"},
+		{`Fatal: Fatal: create repository at rest:https://backup:it's%zzhunter2@rest.example.invalid:8000/ failed: Fatal: parsing repository location failed: parse "https://backup:it's%zzhunter2@rest.example.invalid:8000/": invalid URL escape "%zz"`,
+			"the repository URL is not valid"},
 	} {
 		bin, _ := scriptRestic(t, `cat "$(dirname "$0")/stderr.txt" >&2; exit 1`)
 		if err := os.WriteFile(filepath.Join(filepath.Dir(bin), "stderr.txt"), []byte(tc.stderr), 0o600); err != nil {
@@ -404,5 +428,47 @@ func TestErrorHidesURLCredentials(t *testing.T) {
 		if err != nil && strings.Contains(err.Error(), "hun") {
 			t.Errorf("the password is in the error: %v", err)
 		}
+	}
+}
+
+// Every ASCII character inside a password, in every form restic repeats a URL
+// in: no piece of the password comes through. The parse errors are Go's own.
+func TestHideURLCredentialsAnyPassword(t *testing.T) {
+	valid, invalid := 0, 0
+	for c := rune(1); c < 127; c++ {
+		for _, rawURL := range []string{
+			"https://backup:hun" + string(c) + "ter2@rest.example.invalid:8000/app",
+			"//backup:hun" + string(c) + "ter2@rest.example.invalid/app",
+			"backup:hun" + string(c) + "ter2@rest.example.invalid/app",
+		} {
+			var texts []string
+			if _, err := url.Parse(rawURL); err != nil {
+				invalid++
+				said := "Fatal: parsing repository location failed: " + err.Error()
+				inJSON, jerr := json.Marshal(map[string]string{"message": said})
+				if jerr != nil {
+					t.Fatal(jerr)
+				}
+				texts = []string{err.Error(), said, string(inJSON)}
+				if unicode.IsPrint(c) {
+					texts = append(texts, "Fatal: create repository at rest:"+rawURL+" failed: "+said)
+				}
+			} else if strings.HasPrefix(rawURL, "https:") {
+				valid++
+				texts = []string{"unable to open repository at rest:" + rawURL + ": 403 Forbidden", fmt.Sprintf("Get %q: 403 Forbidden", rawURL)}
+			}
+			for _, text := range texts {
+				got := HideURLCredentials(text)
+				if strings.Contains(got, "hun") || strings.Contains(got, "ter2") {
+					t.Errorf("%q\nbecomes %q", text, got)
+				}
+				if !strings.Contains(got, "the repository URL is not valid") && !strings.Contains(got, "://***@rest.example.invalid:8000/app") {
+					t.Errorf("%q\nbecomes %q, which says neither where nor what is wrong", text, got)
+				}
+			}
+		}
+	}
+	if valid == 0 || invalid == 0 {
+		t.Fatalf("%d valid and %d invalid URLs, want some of each", valid, invalid)
 	}
 }

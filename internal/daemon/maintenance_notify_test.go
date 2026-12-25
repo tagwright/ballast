@@ -360,10 +360,10 @@ func TestRun_ScheduledVerifyAlerts(t *testing.T) {
 		{
 			name: "an engine error with credentials in it",
 			eng: &backupEngine{snapshots: func() ([]engine.Snapshot, error) {
-				return nil, errors.New(`Fatal: parse "https://backup:hun/ter2@rest.example.invalid:8000/": invalid port`)
+				return nil, errors.New(`Fatal: parsing repository location failed: parse "https://backup:hun/ter2@rest.example.invalid:8000/": invalid port ":hun" after host`)
 			}},
-			want:  []alert{{courier.LevelError, []string{"inconclusive", "other", "list snapshots", "rest.example.invalid", "invalid port"}}},
-			never: "ter2",
+			want:  []alert{{courier.LevelError, []string{"Scheduled verify of app", "inconclusive", "other", "list snapshots", "URL is not valid", "Percent-encode"}}},
+			never: "hun",
 		},
 		{
 			name: "a reason longer than a channel takes",

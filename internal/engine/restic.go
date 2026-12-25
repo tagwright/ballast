@@ -667,16 +667,26 @@ func mergeEnv(base []string, overrides map[string]string, strip []string) []stri
 	return merged
 }
 
-// urlCredentials matches the user and password in front of a URL's host. It runs
-// to the last "@" of the word, because the password that makes a URL invalid,
-// and so gets it quoted in an error, is often one with an unescaped "/" or "@".
-var urlCredentials = regexp.MustCompile(`://[^\s"'<>]*@`)
+// urlCredentials matches the user and password in front of a URL's host, up to
+// the last "@" of the word.
+var urlCredentials = regexp.MustCompile(`://[^\s"<>]*@`)
 
-// HideURLCredentials replaces the user and password of every URL in text. A
-// repository URL can carry them (rest:https://user:password@host/), and restic
-// repeats the URL in some of its errors, which go on to logs, records and
-// notifications.
+// urlParseError matches what restic says about a URL that does not parse, from
+// its "Fatal:", if there is one, to the end of the line. Where the password
+// ends in such a URL is anybody's guess, and Go quotes a piece of it a second
+// time as the reason (invalid port ":hun" after host), so all of it goes. The
+// quotes are escaped where restic reports in JSON. A quoted absolute path is no
+// URL and stays.
+var urlParseError = regexp.MustCompile(`(?:Fatal: .*)?\bparse \\*"(?:[^/]|//).*`)
+
+const urlNotValid = "the repository URL is not valid. It is not shown, because it can hold a password. Percent-encode the special characters in its user and password."
+
+// HideURLCredentials replaces the user and password of every URL in text, and
+// leaves out a URL that is not valid. A repository URL can carry them
+// (rest:https://user:password@host/), and restic repeats the URL in some of its
+// errors, which go on to logs, records and notifications.
 func HideURLCredentials(text string) string {
+	text = urlParseError.ReplaceAllLiteralString(text, urlNotValid)
 	return urlCredentials.ReplaceAllString(text, "://***@")
 }
 
