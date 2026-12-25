@@ -59,7 +59,7 @@ func (f *fakeEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot,
 
 // List derives the directory listing from files: every file's ancestors are
 // directories, and the entries directly under dir are returned.
-func (f *fakeEngine) List(ctx context.Context, _ engine.Repo, _, dir string) ([]engine.Node, error) {
+func (f *fakeEngine) List(ctx context.Context, _ engine.Repo, _, dir string, each func(engine.Node)) error {
 	f.listCalls++
 	f.listDirs = append(f.listDirs, dir)
 	if f.onList != nil {
@@ -67,13 +67,16 @@ func (f *fakeEngine) List(ctx context.Context, _ engine.Repo, _, dir string) ([]
 	}
 	if f.listBlock {
 		<-ctx.Done()
-		return nil, ctx.Err()
+		return ctx.Err()
 	}
 	if f.listErr != nil {
-		return nil, f.listErr
+		return f.listErr
 	}
 	if f.listRaw != nil {
-		return f.listRaw, nil
+		for _, n := range f.listRaw {
+			each(n)
+		}
+		return nil
 	}
 	seen := map[string]engine.Node{}
 	for abs := range f.files {
@@ -90,7 +93,10 @@ func (f *fakeEngine) List(ctx context.Context, _ engine.Repo, _, dir string) ([]
 		out = append(out, n)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out, nil
+	for _, n := range out {
+		each(n)
+	}
+	return nil
 }
 
 // Restore lays down files under Target. With Include set it behaves like

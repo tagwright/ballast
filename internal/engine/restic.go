@@ -6,6 +6,7 @@ package engine
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -413,33 +414,64 @@ type resticLsLine struct {
 	Path       string `json:"path"`
 }
 
-// List returns the nodes `restic ls --json` prints for dir in snapshotID, which
+// List passes on the nodes `restic ls --json` prints for dir in snapshotID, which
 // reads tree metadata only. That includes dir itself, so the caller keeps the
 // direct children.
-func (r *Restic) List(ctx context.Context, repo Repo, snapshotID, dir string) ([]Node, error) {
+func (r *Restic) List(ctx context.Context, repo Repo, snapshotID, dir string, each func(Node)) error {
 	if snapshotID == "" {
 		snapshotID = "latest"
 	}
-	res, err := r.run(ctx, repo, nil, "ls", "--json", snapshotID, dir)
-	if err != nil {
-		return nil, fmt.Errorf("engine: ls: %w", err)
+	args := []string{"ls", "--json", snapshotID}
+	if dir != "" {
+		args = append(args, dir)
 	}
 
-	var nodes []Node
-	dec := json.NewDecoder(bytes.NewReader(res.Stdout))
-	for {
+	var parseErr error
+	out := &lineWriter{each: func(text []byte) {
 		var line resticLsLine
-		if err := dec.Decode(&line); err == io.EOF {
-			break
-		} else if err != nil {
-			return nil, fmt.Errorf("engine: ls: parse output: %w", err)
+		if err := json.Unmarshal(text, &line); err != nil {
+			parseErr = cmp.Or(parseErr, err)
+		} else if line.StructType == "node" {
+			each(Node{Name: line.Name, Type: line.Type, Path: line.Path})
 		}
-		if line.StructType != "node" {
-			continue
-		}
-		nodes = append(nodes, Node{Name: line.Name, Type: line.Type, Path: line.Path})
+	}}
+	if _, err := r.runTo(ctx, repo, nil, out, args...); err != nil {
+		return fmt.Errorf("engine: ls: %w", err)
 	}
-	return nodes, nil
+	out.end()
+	if parseErr != nil {
+		return fmt.Errorf("engine: ls: parse output: %w", parseErr)
+	}
+	return nil
+}
+
+// lineWriter calls each with every line written to it that is not blank, so
+// output of any length can be read as it comes.
+type lineWriter struct {
+	each func([]byte)
+	rest []byte // the start of a line that has not ended yet
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	for {
+		i := bytes.IndexByte(p, '\n')
+		if i < 0 {
+			w.rest = append(w.rest, p...)
+			return n, nil
+		}
+		w.rest = append(w.rest, p[:i]...)
+		w.end()
+		p = p[i+1:]
+	}
+}
+
+// end closes the line that is open.
+func (w *lineWriter) end() {
+	if line := bytes.TrimSpace(w.rest); len(line) > 0 {
+		w.each(line)
+	}
+	w.rest = w.rest[:0]
 }
 
 func (r *Restic) Restore(ctx context.Context, req RestoreRequest) error {
@@ -544,18 +576,31 @@ func withRetryLock(args []string) []string {
 // ballast never passes --remove-all. A command with stdin is never run twice,
 // because its input is already partly read.
 func (r *Restic) run(ctx context.Context, repo Repo, stdin io.Reader, args ...string) (runResult, error) {
-	res, err := r.runOnce(ctx, repo, stdin, args)
+	var stdout bytes.Buffer
+	res, err := r.runTo(ctx, repo, stdin, &stdout, args...)
+	res.Stdout = stdout.Bytes()
+	return res, err
+}
+
+// runTo is run for a command whose output goes to stdout as it comes, and not
+// into the result. restic takes its lock before it prints anything, so a second
+// attempt does not repeat what stdout has.
+func (r *Restic) runTo(ctx context.Context, repo Repo, stdin io.Reader, stdout io.Writer, args ...string) (runResult, error) {
+	res, err := r.runOnce(ctx, repo, stdin, stdout, args)
 	if stdin != nil || ctx.Err() != nil || !errors.Is(err, ErrLocked) {
 		return res, err
 	}
 
-	if _, uerr := r.runOnce(ctx, repo, nil, []string{"unlock"}); uerr != nil {
+	if _, uerr := r.runOnce(ctx, repo, nil, io.Discard, []string{"unlock"}); uerr != nil {
 		r.Logger.Warn("restic unlock after a locked repository failed, retrying the command anyway", "error", uerr)
 	}
 	if ctx.Err() != nil {
 		return res, err
 	}
-	return r.runOnce(ctx, repo, nil, withRetryLock(args))
+	if out, ok := stdout.(*bytes.Buffer); ok {
+		out.Reset()
+	}
+	return r.runOnce(ctx, repo, nil, stdout, withRetryLock(args))
 }
 
 // runOnce starts one restic child and waits for it. A cancelled context sends
@@ -567,7 +612,7 @@ func (r *Restic) run(ctx context.Context, repo Repo, stdin io.Reader, args ...st
 // for its copy to come back from Read, WaitDelay or not. So runOnce returns
 // once the child has exited, and stdin can still be in Read then. The caller
 // ends that Read.
-func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, args []string) (runResult, error) {
+func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, stdout io.Writer, args []string) (runResult, error) {
 	env, cleanup, err := r.childEnv(repo)
 	if err != nil {
 		return runResult{}, err
@@ -579,8 +624,8 @@ func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, args [
 	cmd.WaitDelay = termGrace
 	cmd.Env = env
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	var stderr bytes.Buffer
+	cmd.Stdout = stdout
 	cmd.Stderr = &stderr
 
 	var stdinPipe io.WriteCloser
@@ -610,7 +655,7 @@ func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, args [
 		}
 	}
 
-	res := runResult{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
+	res := runResult{Stderr: stderr.Bytes()}
 	if runErr == nil {
 		return res, nil
 	}

@@ -319,7 +319,8 @@ func (r *run) selectPartial(label, value, snapshotID string) (selection, bool) {
 	if vspec.Include != "" {
 		dir, name = path.Dir(vspec.IncludeSnapshotPath), path.Base(vspec.IncludeSnapshotPath)
 	}
-	nodes, err := r.d.Engine.List(r.vctx, r.d.Repo, snapshotID, dir)
+	var nodes []engine.Node
+	err := r.d.Engine.List(r.vctx, r.d.Repo, snapshotID, dir, func(n engine.Node) { nodes = append(nodes, n) })
 	if err != nil {
 		code := r.ctxReasonCode(err, "restore_timeout", "other")
 		r.inconclusive(code, fmt.Sprintf("list %s in snapshot %s for %s %q: %v", dir, snapshotID, label, value, err))

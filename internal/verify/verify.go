@@ -70,7 +70,7 @@ const cleanupTimeout = 90 * time.Second
 // it recorded as provenance.
 type Engine interface {
 	Restore(ctx context.Context, req engine.RestoreRequest) error
-	List(ctx context.Context, repo engine.Repo, snapshotID, dir string) ([]engine.Node, error)
+	List(ctx context.Context, repo engine.Repo, snapshotID, dir string, each func(engine.Node)) error
 	Snapshots(ctx context.Context, repo engine.Repo) ([]engine.Snapshot, error)
 	Name() string
 }

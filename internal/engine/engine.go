@@ -72,11 +72,14 @@ type Engine interface {
 	// Restore restores a snapshot to a target directory.
 	Restore(ctx context.Context, req RestoreRequest) error
 
-	// List returns the nodes an engine reports for dir in a snapshot, from tree
-	// metadata alone: nothing is restored. dir is a path as the snapshot holds
-	// it (an absolute path). The result may include dir itself or deeper nodes,
-	// so a caller that wants the entries directly under dir filters them.
-	List(ctx context.Context, repo Repo, snapshotID, dir string) ([]Node, error)
+	// List calls each with the nodes an engine reports for dir in a snapshot,
+	// from tree metadata alone: nothing is restored. dir is a path as the
+	// snapshot holds it (an absolute path), and "" is the whole snapshot with
+	// everything in it. The nodes may include dir itself or deeper ones, so a
+	// caller that wants the entries directly under dir filters them. They come
+	// one at a time and are not kept, so a snapshot can hold any number. When
+	// List fails, the nodes so far are not the whole listing.
+	List(ctx context.Context, repo Repo, snapshotID, dir string, each func(Node)) error
 
 	// Name identifies the driver, e.g. "restic".
 	Name() string
@@ -192,7 +195,7 @@ type Snapshot struct {
 type Node struct {
 	Name string // last path segment
 	Type string // restic node type: "file", "dir", "symlink", ...
-	Path string // absolute path inside the snapshot
+	Path string // absolute path inside the snapshot, with U+FFFD for each byte that is not valid UTF-8
 }
 
 // RestoreRequest restores a snapshot (or the latest, if SnapshotID is "latest")

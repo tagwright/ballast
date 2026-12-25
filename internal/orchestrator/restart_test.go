@@ -33,8 +33,8 @@ func (okEngine) DeleteSnapshots(context.Context, engine.Repo, ...string) error  
 func (okEngine) Prune(context.Context, engine.Repo) error                          { return nil }
 func (okEngine) Check(context.Context, engine.Repo, bool) error                    { return nil }
 func (okEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot, error) { return nil, nil }
-func (okEngine) List(context.Context, engine.Repo, string, string) ([]engine.Node, error) {
-	return nil, nil
+func (okEngine) List(context.Context, engine.Repo, string, string, func(engine.Node)) error {
+	return nil
 }
 func (okEngine) Restore(context.Context, engine.RestoreRequest) error { return nil }
 func (okEngine) Name() string                                         { return "restic" }

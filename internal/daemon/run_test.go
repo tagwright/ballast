@@ -51,8 +51,8 @@ func (benignEngine) Check(context.Context, engine.Repo, bool) error             
 func (benignEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot, error) {
 	return nil, nil
 }
-func (benignEngine) List(context.Context, engine.Repo, string, string) ([]engine.Node, error) {
-	return nil, nil
+func (benignEngine) List(context.Context, engine.Repo, string, string, func(engine.Node)) error {
+	return nil
 }
 func (benignEngine) Restore(context.Context, engine.RestoreRequest) error { return nil }
 func (benignEngine) Name() string                                         { return "benign" }
@@ -446,9 +446,9 @@ type listingEngine struct {
 	listed []string
 }
 
-func (e *listingEngine) List(_ context.Context, _ engine.Repo, _, dir string) ([]engine.Node, error) {
+func (e *listingEngine) List(_ context.Context, _ engine.Repo, _, dir string, _ func(engine.Node)) error {
 	e.listed = append(e.listed, dir)
-	return nil, nil
+	return nil
 }
 
 // The snapshot of a service whose mount is a symlink holds the folder behind
