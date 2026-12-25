@@ -377,3 +377,32 @@ exit 12`)
 		t.Fatalf("calls = %q", got)
 	}
 }
+
+// restic repeats the repository URL in some of its errors. What gets into the
+// error has no user and password in it.
+func TestErrorHidesURLCredentials(t *testing.T) {
+	for _, tc := range []struct{ stderr, want string }{
+		{"unable to open repository at rest:https://backup:hunter2@rest.example.invalid:8000/app/: 403 Forbidden",
+			"unable to open repository at rest:https://***@rest.example.invalid:8000/app/: 403 Forbidden"},
+		{"parse https://backup:hun/ter2@rest.example.invalid/: invalid port",
+			"parse https://***@rest.example.invalid/: invalid port"},
+		{"parse https://backup:hunt@er2@rest.example.invalid/: bad",
+			"parse https://***@rest.example.invalid/: bad"},
+		{"Get https://rest.example.invalid/app: no such host, mail ops@example.invalid",
+			"Get https://rest.example.invalid/app: no such host, mail ops@example.invalid"},
+		// The limit on the text must not cut a URL before its credentials are out.
+		{strings.Repeat("x", maxStderrInError-20) + " https://backup:hunter2@rest.example.invalid/", "https://***"},
+	} {
+		bin, _ := scriptRestic(t, `cat "$(dirname "$0")/stderr.txt" >&2; exit 1`)
+		if err := os.WriteFile(filepath.Join(filepath.Dir(bin), "stderr.txt"), []byte(tc.stderr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := NewRestic(bin).Snapshots(context.Background(), testRepo())
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("error = %v, want it to hold %q", err, tc.want)
+		}
+		if err != nil && strings.Contains(err.Error(), "hun") {
+			t.Errorf("the password is in the error: %v", err)
+		}
+	}
+}

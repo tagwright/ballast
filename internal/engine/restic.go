@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -569,7 +570,7 @@ func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, args [
 	return res, &resticError{
 		command:  strings.Join(args, " "),
 		exitCode: exitCode,
-		stderr:   truncateOutput(res.Stderr, maxStderrInError),
+		stderr:   truncateOutput(HideURLCredentials(string(res.Stderr)), maxStderrInError),
 		cause:    runErr,
 		ctxErr:   ctx.Err(),
 	}
@@ -666,11 +667,24 @@ func mergeEnv(base []string, overrides map[string]string, strip []string) []stri
 	return merged
 }
 
-// truncateOutput trims surrounding whitespace from b and caps it at max
+// urlCredentials matches the user and password in front of a URL's host. It runs
+// to the last "@" of the word, because the password that makes a URL invalid,
+// and so gets it quoted in an error, is often one with an unescaped "/" or "@".
+var urlCredentials = regexp.MustCompile(`://[^\s"'<>]*@`)
+
+// HideURLCredentials replaces the user and password of every URL in text. A
+// repository URL can carry them (rest:https://user:password@host/), and restic
+// repeats the URL in some of its errors, which go on to logs, records and
+// notifications.
+func HideURLCredentials(text string) string {
+	return urlCredentials.ReplaceAllString(text, "://***@")
+}
+
+// truncateOutput trims surrounding whitespace from s and caps it at max
 // bytes, keeping the head and dropping the rest, so a large stderr blob
 // can't blow up an error message.
-func truncateOutput(b []byte, max int) string {
-	s := strings.TrimSpace(string(b))
+func truncateOutput(s string, max int) string {
+	s = strings.TrimSpace(s)
 	if len(s) > max {
 		s = s[:max] + "... (truncated)"
 	}
