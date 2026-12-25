@@ -159,6 +159,15 @@ func recognizedFamily(suffix string) bool {
 	return false
 }
 
+// QuoteList renders label suffixes for a message, each one quoted.
+func QuoteList(suffixes []string) string {
+	quoted := make([]string, len(suffixes))
+	for i, s := range suffixes {
+		quoted[i] = strconv.Quote(s)
+	}
+	return strings.Join(quoted, ", ")
+}
+
 // unknownSuffixes returns, sorted, every normalized label suffix that is
 // neither a recognized exact suffix nor a member of a recognized family. norm
 // holds only suffixes under the ballast./tagwright.backup. namespace (a wholly

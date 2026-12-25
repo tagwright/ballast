@@ -28,7 +28,11 @@ import (
 //
 // A nil spec with a nil error means the container is not opted in
 // (ballast.enable absent or "false"): this is the normal, silent case, not a
-// failure. A non-nil error means the service was skipped for a validation
+// failure. The exception is a container with no ballast.enable value that has
+// ballast labels Discover does not know. That is how a mistyped enable label
+// looks, so it is an error, with a nil spec. Known labels without
+// ballast.enable stay silent, since a template can set them for containers that
+// never opt in. A non-nil error means the service was skipped for a validation
 // reason (a prefix conflict, a malformed label value, an incompatible
 // combination such as stop+streams, or a primitive used without its global
 // gate) and should be surfaced to the caller so it can alert. Warnings are
@@ -61,6 +65,9 @@ func Discover(c runtime.Container, cfg *config.Config) (*BackupSpec, []string, e
 		return nil, nil, err
 	}
 	if !enabled {
+		if unknown := unknownSuffixes(norm); norm["enable"] == "" && len(unknown) > 0 {
+			return nil, nil, fmt.Errorf("discovery: ballast.enable is not set, and ballast does not know these labels: %s. Set ballast.enable to \"true\" to back the container up, or to \"false\" to stop this alert", QuoteList(unknown))
+		}
 		return nil, nil, nil
 	}
 
