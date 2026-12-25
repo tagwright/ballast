@@ -58,17 +58,18 @@ type runOutcome struct {
 	manifest *manifest.Handle
 }
 
-// made reports whether this run made the snapshot id.
-func (o *runOutcome) made(id string) bool {
-	if o.fsResult != nil && isSnapshot(id, o.fsResult.SnapshotID) {
-		return true
+// made lists the snapshots of this run, by the id the engine reported.
+func (o *runOutcome) made() []string {
+	var ids []string
+	if o.fsResult != nil && o.fsResult.SnapshotID != "" {
+		ids = append(ids, o.fsResult.SnapshotID)
 	}
 	for _, s := range o.streams {
-		if s.produced && isSnapshot(id, s.result.SnapshotID) {
-			return true
+		if s.produced {
+			ids = append(ids, s.result.SnapshotID)
 		}
 	}
-	return false
+	return ids
 }
 
 // isSnapshot reports whether id is the snapshot an engine reported as reported,

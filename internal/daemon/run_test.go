@@ -42,10 +42,12 @@ func (benignEngine) EnsureRepo(context.Context, engine.Repo) error { return nil 
 func (benignEngine) Backup(context.Context, engine.BackupRequest) (engine.BackupResult, error) {
 	return engine.BackupResult{}, nil
 }
-func (benignEngine) Forget(context.Context, engine.Repo, engine.RetentionPolicy) error { return nil }
-func (benignEngine) DeleteSnapshot(context.Context, engine.Repo, string) error         { return nil }
-func (benignEngine) Prune(context.Context, engine.Repo) error                          { return nil }
-func (benignEngine) Check(context.Context, engine.Repo, bool) error                    { return nil }
+func (benignEngine) PlanForget(context.Context, engine.Repo, engine.RetentionPolicy) (engine.ForgetPlan, error) {
+	return engine.ForgetPlan{}, nil
+}
+func (benignEngine) DeleteSnapshots(context.Context, engine.Repo, ...string) error { return nil }
+func (benignEngine) Prune(context.Context, engine.Repo) error                      { return nil }
+func (benignEngine) Check(context.Context, engine.Repo, bool) error                { return nil }
 func (benignEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot, error) {
 	return nil, nil
 }
@@ -390,6 +392,10 @@ func (e *backupEngine) Backup(_ context.Context, req engine.BackupRequest) (engi
 	e.ended++
 	e.mu.Unlock()
 	return engine.BackupResult{SnapshotID: "0123abcd"}, nil
+}
+
+func (e *backupEngine) PlanForget(context.Context, engine.Repo, engine.RetentionPolicy) (engine.ForgetPlan, error) {
+	return engine.ForgetPlan{Keep: []engine.Snapshot{{ID: "0123abcd", Time: time.Now()}}}, nil
 }
 
 func (e *backupEngine) Prune(context.Context, engine.Repo) error {

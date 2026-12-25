@@ -217,8 +217,9 @@ func fakeRestic(t *testing.T, backup, forget string) (engine.Engine, func() []st
 	t.Helper()
 	dir := t.TempDir()
 	bin, log := filepath.Join(dir, "restic"), filepath.Join(dir, "calls.txt")
+	saved := `{"id":"` + testSnapshotID + `","time":"2026-01-01T00:00:00Z"}`
 	script := "#!/bin/sh\ncase \"$1\" in backup) echo backup;; *) echo \"$*\";; esac >> '" + log + "'\n" +
-		"case \"$1\" in\nbackup)\n" + backup + "\n;;\nforget)\n" + forget + "\n;;\nsnapshots) echo '[]';;\nversion) echo 'restic 0.20.0';;\nesac\n"
+		"case \"$1\" in\nbackup)\n" + backup + "\n;;\nforget)\n[ \"$2\" = --dry-run ] && exec echo '[{\"keep\":[" + saved + "]}]'\n" + forget + "\n;;\nsnapshots) echo '[" + saved + "]';;\nversion) echo 'restic 0.20.0';;\nesac\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -496,9 +497,9 @@ func (e *partReader) Backup(_ context.Context, req engine.BackupRequest) (engine
 	return engine.BackupResult{SnapshotID: testSnapshotID}, err
 }
 
-func (e *partReader) DeleteSnapshot(ctx context.Context, _ engine.Repo, id string) error {
+func (e *partReader) DeleteSnapshots(ctx context.Context, _ engine.Repo, ids ...string) error {
 	_, e.hasDeadline = ctx.Deadline()
-	e.deleted = append(e.deleted, id)
+	e.deleted = append(e.deleted, ids...)
 	return e.deleteErr
 }
 

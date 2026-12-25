@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -186,13 +187,16 @@ func TestStdinBackupNeedsTheWholeDump(t *testing.T) {
 
 // A command that finds no lock runs once with the argv it always had.
 func TestRunNoLockKeepsArgv(t *testing.T) {
-	bin, calls := scriptRestic(t, `echo '[]'`)
+	bin, calls := scriptRestic(t, `echo '[{"keep":[],"remove":null}]'`)
 	r := NewRestic(bin)
 	ctx := context.Background()
 	if _, err := r.Snapshots(ctx, testRepo()); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Forget(ctx, testRepo(), RetentionPolicy{Last: 3, KeepTags: []string{"keep"}}); err != nil {
+	if _, err := r.PlanForget(ctx, testRepo(), RetentionPolicy{Last: 3, KeepTags: []string{"keep"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.DeleteSnapshots(ctx, testRepo(), "abc", "def"); err != nil {
 		t.Fatal(err)
 	}
 	if err := r.Prune(ctx, testRepo()); err != nil {
@@ -206,13 +210,94 @@ func TestRunNoLockKeepsArgv(t *testing.T) {
 	}
 	want := []string{
 		"snapshots --json",
-		"forget --json --keep-last 3 --keep-tag keep",
+		"forget --dry-run --no-lock --json --keep-last 3 --keep-tag keep",
+		"forget abc def",
 		"prune",
 		"check --read-data",
 		"restore abc --target /t --include /a",
 	}
 	if got := calls(); !equalLines(got, want) {
 		t.Fatalf("calls = %q, want %q", got, want)
+	}
+}
+
+// A plan is only what restic said in full. Anything else is an error, and never
+// a plan that is short of some snapshots.
+func TestPlanForgetReadsOnlyAWholeAnswer(t *testing.T) {
+	const whole = `[{"tags":null,"host":"app","paths":["/d"],"keep":[{"time":"2026-01-03T00:00:03Z","paths":["/d"],"hostname":"app","tags":["ballast","fs"],"id":"8c4f","short_id":"8c"}],"remove":[{"time":"2026-01-02T00:00:02Z","id":"b178"}],"reasons":[]},` +
+		`{"host":"app","paths":["/db"],"keep":[{"time":"2026-01-01T00:00:01Z","id":"4ed8"}],"remove":null}]`
+	bin, _ := scriptRestic(t, "echo '"+whole+"'")
+	plan, err := NewRestic(bin).PlanForget(context.Background(), testRepo(), RetentionPolicy{Last: 1})
+	if err != nil {
+		t.Fatalf("PlanForget: %v", err)
+	}
+	day := func(d int) time.Time { return time.Date(2026, 1, d, 0, 0, d, 0, time.UTC) }
+	want := ForgetPlan{
+		Keep: []Snapshot{
+			{ID: "8c4f", Time: day(3), Host: "app", Hostname: "app", Tags: []string{"ballast", "fs"}, Paths: []string{"/d"}},
+			{ID: "4ed8", Time: day(1)}},
+		Remove: []Snapshot{{ID: "b178", Time: day(2)}},
+	}
+	if !reflect.DeepEqual(plan, want) {
+		t.Errorf("plan = %+v, want %+v", plan, want)
+	}
+
+	for name, body := range map[string]string{
+		"nothing, as for a repository without snapshots": "true",
+		"text":                  "echo 'would remove 3 snapshots'",
+		"cut off":               "printf '%s' '" + whole[:len(whole)-2] + "'",
+		"text after the answer": "echo '" + whole + "'; echo done",
+		"another shape":         "echo '{\"keep\":[]}'",
+		"a failure after it":    "echo '" + whole + "'; exit 1",
+	} {
+		bin, _ := scriptRestic(t, body)
+		if plan, err := NewRestic(bin).PlanForget(context.Background(), testRepo(), RetentionPolicy{Last: 1}); err == nil || plan.Keep != nil || plan.Remove != nil {
+			t.Errorf("%s: PlanForget = %+v, %v, want an error and no plan", name, plan, err)
+		}
+	}
+}
+
+// restic deletes nothing when one of the IDs is gone. Those that are left are
+// tried again without it, and an error of any other kind comes back as it is.
+func TestDeleteSnapshots(t *testing.T) {
+	for _, tc := range []struct {
+		name, forget, list string
+		ids, want          []string
+		fails              string
+	}{
+		{name: "all there", forget: "exit 0", ids: []string{"aa", "bb"}, want: []string{"forget aa bb"}},
+		{name: "one gone", forget: `case "$*" in *aa*) exit 1;; esac`, list: "bb11 cc", ids: []string{"aa", "bb", "cc"},
+			want: []string{"forget aa bb cc", "snapshots --json", "forget bb cc"}},
+		{name: "all gone", forget: "exit 1", list: "dd", ids: []string{"aa", "bb"}, want: []string{"forget aa bb", "snapshots --json"}},
+		{name: "none gone", forget: "echo broken >&2; exit 1", list: "aa bb", ids: []string{"aa", "bb"},
+			want: []string{"forget aa bb", "snapshots --json"}, fails: "restic forget (2 snapshots): exit 1: broken"},
+		{name: "one gone, then broken", forget: "echo broken >&2; exit 1", list: "bb", ids: []string{"aa", "bb"},
+			want: []string{"forget aa bb", "snapshots --json", "forget bb", "snapshots --json"}, fails: "restic forget bb: exit 1: broken"},
+		{name: "no list", forget: "echo broken >&2; exit 1", list: "-", ids: []string{"aa"},
+			want: []string{"forget aa", "snapshots --json"}, fails: "broken"},
+		{name: "locked", forget: "exit 11", list: "bb", ids: []string{"aa"},
+			want: []string{"forget aa", "unlock", "forget --retry-lock 2m aa"}, fails: "exit 11"},
+		{name: "no id", fails: "empty"},
+		{name: "an empty id", ids: []string{"aa", ""}, fails: "empty"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var list []map[string]string
+			for _, id := range strings.Fields(tc.list) {
+				list = append(list, map[string]string{"id": id})
+			}
+			out, _ := json.Marshal(list)
+			if tc.list == "-" {
+				out = []byte("not a list")
+			}
+			bin, calls := scriptRestic(t, "case \"$1\" in\nforget) "+tc.forget+";;\nsnapshots) echo '"+string(out)+"';;\nesac")
+			err := NewRestic(bin).DeleteSnapshots(context.Background(), testRepo(), tc.ids...)
+			if tc.fails == "" && err != nil || tc.fails != "" && (err == nil || !strings.Contains(err.Error(), tc.fails)) {
+				t.Errorf("DeleteSnapshots = %v, want an error with %q", err, tc.fails)
+			}
+			if got := calls(); !equalLines(got, tc.want) {
+				t.Errorf("calls = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -21,9 +21,8 @@
 // This test uses that directly (bypassing Engine.Backup, which does not
 // expose --time) to seed a repository with snapshots at controlled,
 // synthetic times, then exercises the exact production code path for the
-// retention side: engine.Restic.Forget, called through the Engine
-// interface precisely as internal/orchestrator/backup.go's
-// runBackupSteps calls it.
+// retention side: engine.Restic.PlanForget and DeleteSnapshots, one after the
+// other as internal/orchestrator/retention.go's applyRetention calls them.
 package engine
 
 import (
@@ -48,7 +47,7 @@ const itestRepoPassword = "ballast-itest-forget-time-password"
 // directly against repoDir, bypassing Engine.Backup entirely (it has no
 // --time equivalent by design). This is the one place in this test that
 // does NOT go through Ballast's own Engine interface: everything after
-// seeding (EnsureRepo, Snapshots, Forget) does.
+// seeding (EnsureRepo, Snapshots, the forget) does.
 func seedSnapshot(t *testing.T, repoDir, dataDir string, at time.Time, tag string) {
 	t.Helper()
 
@@ -92,10 +91,30 @@ func snapshotIDsByTag(t *testing.T, ctx context.Context, r *Restic, repo Repo) m
 	return out
 }
 
+// forget deletes what a policy does not keep, in the two steps a backup run
+// takes: ask for the list, then delete by id.
+func forget(t *testing.T, r *Restic, repo Repo, policy RetentionPolicy) {
+	t.Helper()
+	plan, err := r.PlanForget(context.Background(), repo, policy)
+	if err != nil {
+		t.Fatalf("PlanForget: %v", err)
+	}
+	var ids []string
+	for _, s := range plan.Remove {
+		ids = append(ids, s.ID)
+	}
+	if len(ids) == 0 {
+		return
+	}
+	if err := r.DeleteSnapshots(context.Background(), repo, ids...); err != nil {
+		t.Fatalf("DeleteSnapshots: %v", err)
+	}
+}
+
 // TestForgetKeepDailyTimeBased seeds a repository with six snapshots across
 // five distinct calendar days (two on one day, to also prove the
 // same-day-keeps-only-the-newest bucketing rule, not just a count), applies
-// RetentionPolicy{Daily: 3} through the real engine.Restic.Forget, and
+// RetentionPolicy{Daily: 3} through the real engine (forget above), and
 // asserts the exact surviving snapshot set: the three most recent distinct
 // days (today, yesterday, the day before), with only the LATER of the two
 // same-day snapshots surviving from that middle day.
@@ -165,9 +184,7 @@ func TestForgetKeepDailyTimeBased(t *testing.T) {
 	}
 	t.Logf("seeded snapshots: %s", mustJSON(before))
 
-	if err := r.Forget(ctx, repo, RetentionPolicy{Daily: 3}); err != nil {
-		t.Fatalf("Forget: %v", err)
-	}
+	forget(t, r, repo, RetentionPolicy{Daily: 3})
 
 	after := snapshotIDsByTag(t, ctx, r, repo)
 	t.Logf("surviving snapshots: %s", mustJSON(after))

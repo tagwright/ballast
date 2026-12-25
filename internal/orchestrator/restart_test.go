@@ -26,17 +26,19 @@ func (okEngine) EnsureRepo(context.Context, engine.Repo) error { return nil }
 func (okEngine) Backup(context.Context, engine.BackupRequest) (engine.BackupResult, error) {
 	return engine.BackupResult{SnapshotID: "snap-ok", BytesAdded: 1, FilesNew: 1}, nil
 }
-func (okEngine) Forget(context.Context, engine.Repo, engine.RetentionPolicy) error         { return nil }
-func (okEngine) DeleteSnapshot(context.Context, engine.Repo, string) error                 { return nil }
-func (okEngine) Prune(context.Context, engine.Repo) error                                  { return nil }
-func (okEngine) Check(context.Context, engine.Repo, bool) error                            { return nil }
-func (okEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot, error)         { return nil, nil }
+func (okEngine) PlanForget(context.Context, engine.Repo, engine.RetentionPolicy) (engine.ForgetPlan, error) {
+	return engine.ForgetPlan{Keep: []engine.Snapshot{{ID: "snap-ok"}}}, nil
+}
+func (okEngine) DeleteSnapshots(context.Context, engine.Repo, ...string) error     { return nil }
+func (okEngine) Prune(context.Context, engine.Repo) error                          { return nil }
+func (okEngine) Check(context.Context, engine.Repo, bool) error                    { return nil }
+func (okEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot, error) { return nil, nil }
 func (okEngine) List(context.Context, engine.Repo, string, string) ([]engine.Node, error) {
 	return nil, nil
 }
-func (okEngine) Restore(context.Context, engine.RestoreRequest) error                      { return nil }
-func (okEngine) Name() string                                                              { return "restic" }
-func (okEngine) Version(context.Context) string                                            { return "0.19.1" }
+func (okEngine) Restore(context.Context, engine.RestoreRequest) error { return nil }
+func (okEngine) Name() string                                         { return "restic" }
+func (okEngine) Version(context.Context) string                       { return "0.19.1" }
 
 // TestRunBackupSteps_FailedRestartSurfaces is the #598 regression: when a
 // container ballast stopped for a consistent backup fails to restart, that

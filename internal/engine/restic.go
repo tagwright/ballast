@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -245,8 +246,10 @@ func parseBackupSummary(stdout []byte) (BackupResult, error) {
 	return BackupResult{}, errors.New("no summary message in restic backup output")
 }
 
-func (r *Restic) Forget(ctx context.Context, repo Repo, policy RetentionPolicy) error {
-	args := []string{"forget", "--json"}
+// PlanForget asks restic what the policy would delete. It takes no lock, so it
+// does not wait for a backup that is running, and it changes nothing.
+func (r *Restic) PlanForget(ctx context.Context, repo Repo, policy RetentionPolicy) (ForgetPlan, error) {
+	args := []string{"forget", "--dry-run", "--no-lock", "--json"}
 
 	if policy.Last > 0 {
 		args = append(args, "--keep-last", strconv.Itoa(policy.Last))
@@ -273,25 +276,72 @@ func (r *Restic) Forget(ctx context.Context, repo Repo, policy RetentionPolicy) 
 		args = append(args, "--keep-tag", tag)
 	}
 
-	// No --prune here: Prune is a separate, explicit step Ballast calls on
-	// its own schedule, never bundled into a forget.
-	if _, err := r.run(ctx, repo, nil, args...); err != nil {
-		return fmt.Errorf("engine: forget: %w", err)
+	res, err := r.run(ctx, repo, nil, args...)
+	if err != nil {
+		return ForgetPlan{}, fmt.Errorf("engine: forget: %w", err)
 	}
-	return nil
+	// One entry for each series of snapshots. restic prints nothing at all for a
+	// repository without snapshots, which is an error here too: the caller has
+	// just saved one.
+	var series []struct {
+		Keep   []resticSnapshot `json:"keep"`
+		Remove []resticSnapshot `json:"remove"`
+	}
+	if err := json.Unmarshal(res.Stdout, &series); err != nil {
+		return ForgetPlan{}, fmt.Errorf("engine: forget: parse output: %w", err)
+	}
+	var plan ForgetPlan
+	for _, s := range series {
+		plan.Keep = append(plan.Keep, toSnapshots(s.Keep)...)
+		plan.Remove = append(plan.Remove, toSnapshots(s.Remove)...)
+	}
+	return plan, nil
 }
 
-// DeleteSnapshot removes a single snapshot by ID via `restic forget <id>`,
-// independent of any retention policy. No --prune here either, matching
-// Forget: reclaiming the now-unreferenced data is a separate, explicit step.
-func (r *Restic) DeleteSnapshot(ctx context.Context, repo Repo, id string) error {
-	if id == "" {
-		return errors.New("engine: delete snapshot: empty snapshot ID")
+// DeleteSnapshots removes the snapshots with these IDs via `restic forget
+// <id>...`. No --prune here: Prune is a separate, explicit step Ballast calls on
+// its own schedule.
+//
+// restic deletes none of them when one is already gone, as after a forget of
+// another host. So when it fails, the ones that are gone are left out and the
+// rest is tried again.
+func (r *Restic) DeleteSnapshots(ctx context.Context, repo Repo, ids ...string) error {
+	if len(ids) == 0 || slices.Contains(ids, "") {
+		return errors.New("engine: delete snapshots: empty snapshot ID")
 	}
-	if _, err := r.run(ctx, repo, nil, "forget", id); err != nil {
-		return fmt.Errorf("engine: delete snapshot %s: %w", id, err)
+	for {
+		_, err := r.run(ctx, repo, nil, append([]string{"forget"}, ids...)...)
+		if err == nil {
+			return nil
+		}
+		if rerr := (*resticError)(nil); len(ids) > 1 && errors.As(err, &rerr) {
+			// The error goes into a notification, where a long list of IDs would
+			// push the reason out.
+			rerr.command = fmt.Sprintf("forget (%d snapshots)", len(ids))
+		}
+		err = fmt.Errorf("engine: delete snapshots: %w", err)
+		if errors.Is(err, ErrLocked) {
+			return err
+		}
+
+		there, lerr := r.Snapshots(ctx, repo)
+		if lerr != nil {
+			return err
+		}
+		var left []string
+		for _, id := range ids {
+			if slices.ContainsFunc(there, func(s Snapshot) bool { return strings.HasPrefix(s.ID, id) }) {
+				left = append(left, id)
+			}
+		}
+		if len(left) == len(ids) {
+			return err
+		}
+		if len(left) == 0 {
+			return nil
+		}
+		ids = left
 	}
-	return nil
 }
 
 func (r *Restic) Prune(ctx context.Context, repo Repo) error {
@@ -314,7 +364,7 @@ func (r *Restic) Check(ctx context.Context, repo Repo, readData bool) error {
 }
 
 // resticSnapshot is the shape of one entry in `restic snapshots --json`
-// output.
+// output, and in the keep and remove lists of `restic forget --json`.
 type resticSnapshot struct {
 	ID       string    `json:"id"`
 	Time     time.Time `json:"time"`
@@ -334,6 +384,10 @@ func (r *Restic) Snapshots(ctx context.Context, repo Repo) ([]Snapshot, error) {
 		return nil, fmt.Errorf("engine: snapshots: parse output: %w", err)
 	}
 
+	return toSnapshots(raw), nil
+}
+
+func toSnapshots(raw []resticSnapshot) []Snapshot {
 	snapshots := make([]Snapshot, 0, len(raw))
 	for _, s := range raw {
 		// restic's JSON only carries "hostname"; Snapshot exposes both Host
@@ -347,7 +401,7 @@ func (r *Restic) Snapshots(ctx context.Context, repo Repo) ([]Snapshot, error) {
 			Paths:    s.Paths,
 		})
 	}
-	return snapshots, nil
+	return snapshots
 }
 
 // resticLsLine is one line of `restic ls --json` output: the snapshot header

@@ -137,7 +137,7 @@ func TestSymlinkedMount(t *testing.T) {
 			if tc.set != nil {
 				tc.set(h)
 			}
-			eng := &repoEngine{}
+			eng := usedRepo()
 			spec, d := h.run(eng, tc.source)
 			err := RunBackup(context.Background(), spec, d)
 			if (err != nil) != (len(tc.failed) > 0) {
@@ -153,8 +153,8 @@ func TestSymlinkedMount(t *testing.T) {
 			if len(eng.backups) != 1 || !reflect.DeepEqual(eng.backups[0].Paths, paths) {
 				t.Errorf("backed up %+v, want %v", eng.backups, paths)
 			}
-			if held := len(eng.forgets) == 0; held != (err != nil) {
-				t.Errorf("%d forgets after a run that ended with %v", len(eng.forgets), err)
+			if held := len(eng.deleted) == 0; held != (err != nil) {
+				t.Errorf("deleted %v in a run that ended with %v", eng.deleted, err)
 			}
 			rec := readRunRecord(t, d.StateDir, "app")
 			if !reflect.DeepEqual(rec.Paths, paths) || rec.SnapshotID == nil || (rec.Retention == nil) != (err != nil) {
@@ -200,7 +200,7 @@ func TestSymlinkedMountUnderTheWholeHost(t *testing.T) {
 	h.file("host/opt/photos/f", "x")
 	h.file("host/srv/f", "x")
 	h.link("host/srv/app", "/opt/photos")
-	eng := &repoEngine{}
+	eng := usedRepo()
 	_, d := h.run(eng, "/srv/app")
 	d.Config.HostRoots = map[string]string{"/": h.path("host")}
 	spec, _, err := discovery.Discover(runtime.Container{ID: "c1", Name: "app", Labels: map[string]string{"ballast.enable": "true"},

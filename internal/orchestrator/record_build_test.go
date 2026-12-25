@@ -28,10 +28,10 @@ func (f fakeEngine) EnsureRepo(context.Context, engine.Repo) error { return engi
 func (f fakeEngine) Backup(context.Context, engine.BackupRequest) (engine.BackupResult, error) {
 	return engine.BackupResult{}, engine.ErrNotImplemented
 }
-func (f fakeEngine) Forget(context.Context, engine.Repo, engine.RetentionPolicy) error {
-	return engine.ErrNotImplemented
+func (f fakeEngine) PlanForget(context.Context, engine.Repo, engine.RetentionPolicy) (engine.ForgetPlan, error) {
+	return engine.ForgetPlan{}, engine.ErrNotImplemented
 }
-func (f fakeEngine) DeleteSnapshot(context.Context, engine.Repo, string) error {
+func (f fakeEngine) DeleteSnapshots(context.Context, engine.Repo, ...string) error {
 	return engine.ErrNotImplemented
 }
 func (f fakeEngine) Prune(context.Context, engine.Repo) error { return engine.ErrNotImplemented }

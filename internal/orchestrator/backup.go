@@ -10,7 +10,6 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/tagwright/ballast/internal/discovery"
@@ -130,30 +129,7 @@ func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine
 		return backupErr
 	}
 
-	// Forget deletes snapshots, so it runs only when nothing speaks against it.
-	held, err := checkHosts(ctx, repo, d, out)
-	if err != nil {
-		return err
-	}
-	if held != "" {
-		out.held = append(out.held, held)
-	}
-	out.held = append(out.held, spec.RetentionHeld...)
-	if len(out.held) > 0 {
-		log.Warn("orchestrator: no old snapshots deleted", "service", spec.Service, "reason", strings.Join(out.held, " "))
-		return nil
-	}
-
-	policy, err := retentionPolicy(spec.Retention, d.Config.Retention)
-	if err != nil {
-		return fmt.Errorf("parse retention: %w", err)
-	}
-	ferr := d.Engine.Forget(ctx, repo, policy)
-	out.retention = &retentionOutcome{applied: ferr == nil, err: ferr}
-	if ferr != nil {
-		return fmt.Errorf("forget: %w", ferr)
-	}
-	return nil
+	return applyRetention(ctx, spec, repo, d, log, out)
 }
 
 // startContainer starts the container ballast stopped for its backup. before is
@@ -329,7 +305,7 @@ func runStreamBackup(ctx context.Context, spec *discovery.BackupSpec, stream dis
 		if res.SnapshotID != "" {
 			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteTimeout)
 			defer cancel()
-			if derr := d.Engine.DeleteSnapshot(delCtx, repo, res.SnapshotID); derr != nil {
+			if derr := d.Engine.DeleteSnapshots(delCtx, repo, res.SnapshotID); derr != nil {
 				oc.err = fmt.Errorf("%w (additionally failed to delete resulting snapshot %s: %v)", oc.err, res.SnapshotID, derr)
 			}
 		}

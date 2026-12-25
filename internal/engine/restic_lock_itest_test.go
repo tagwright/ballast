@@ -9,7 +9,7 @@
 // runs into a live lock waits for it, and a live lock held by another host is
 // never taken. It needs a restic binary on PATH and CAP_SYS_ADMIN (one test
 // makes a process with a different hostname), and test/integration/
-// run-restic-locks.sh runs it in a throwaway container that has both.
+// run-restic.sh runs it in a throwaway container that has both.
 package engine
 
 import (
@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -161,8 +162,11 @@ func (l *lockRepo) cancelledOnce(do func(ctx context.Context) error, afterCancel
 	}
 }
 
+// noSnapshot is an id no snapshot has.
+var noSnapshot = strings.Repeat("0", 64)
+
 // assertClean checks that a cancel left the repository usable: no lock, and a
-// forget, which needs an exclusive lock, goes through.
+// delete, which needs an exclusive lock, goes through.
 func (l *lockRepo) assertClean(err error) {
 	l.t.Helper()
 	if ids := l.locks(); len(ids) != 0 {
@@ -171,8 +175,8 @@ func (l *lockRepo) assertClean(err error) {
 	if !errors.Is(err, context.Canceled) {
 		l.t.Fatalf("the cancelled command returned %v, want it to report context.Canceled (did it finish before the cancel?)", err)
 	}
-	if err := l.r.Forget(context.Background(), l.repo, RetentionPolicy{Last: 1}); err != nil {
-		l.t.Fatalf("Forget after the cancel: %v", err)
+	if err := l.r.DeleteSnapshots(context.Background(), l.repo, noSnapshot); err != nil {
+		l.t.Fatalf("DeleteSnapshots after the cancel: %v", err)
 	}
 }
 
@@ -222,8 +226,8 @@ func (l *lockRepo) seedPrunable() {
 	}
 	randomFiles(l.t, dir, 4, 48)
 	l.backupDir(dir)
-	if err := l.r.DeleteSnapshot(context.Background(), l.repo, first); err != nil {
-		l.t.Fatalf("DeleteSnapshot: %v", err)
+	if err := l.r.DeleteSnapshots(context.Background(), l.repo, first); err != nil {
+		l.t.Fatalf("DeleteSnapshots: %v", err)
 	}
 }
 
@@ -266,9 +270,7 @@ func TestRealResticLockKilledPruneIsCleared(t *testing.T) {
 	if _, err := l.r.Snapshots(ctx, l.repo); err != nil {
 		t.Fatalf("Snapshots after a killed prune: %v", err)
 	}
-	if err := l.r.Forget(ctx, l.repo, RetentionPolicy{Last: 1}); err != nil {
-		t.Fatalf("Forget after a killed prune: %v", err)
-	}
+	forget(t, l.r, l.repo, RetentionPolicy{Last: 1})
 	if ids := l.locks(); len(ids) != 0 {
 		t.Fatalf("locks left: %v", ids)
 	}
@@ -342,9 +344,9 @@ func TestRealResticLockForeignFreshLockSurvives(t *testing.T) {
 	id := l.startForeignLock()
 
 	bin, calls := loggingRestic(t)
-	err := NewRestic(bin).Forget(context.Background(), l.repo, RetentionPolicy{Last: 1})
+	err := NewRestic(bin).DeleteSnapshots(context.Background(), l.repo, noSnapshot)
 	if !errors.Is(err, ErrLocked) {
-		t.Fatalf("Forget error = %v, want ErrLocked", err)
+		t.Fatalf("DeleteSnapshots error = %v, want ErrLocked", err)
 	}
 	got := calls()
 	if len(got) != 3 || got[1] != "unlock" || strings.Contains(strings.Join(got, "\n"), "--remove-all") {
@@ -386,5 +388,69 @@ func TestRealResticLockWaitsForLiveLock(t *testing.T) {
 	}
 	if err := holder.Wait(); err != nil {
 		t.Fatalf("the lock holder: %v", err)
+	}
+}
+
+// What restic says about the snapshots a policy would delete, and what it does
+// with one that is gone, as after a forget of another host: it fails and deletes
+// none of those it was given, so ballast has to leave the gone one out.
+func TestRealResticForgetPlanThenDelete(t *testing.T) {
+	l := newLockRepo(t)
+	ctx := context.Background()
+	if plan, err := l.r.PlanForget(ctx, l.repo, RetentionPolicy{Last: 1}); err == nil {
+		t.Errorf("the plan for a repository without snapshots is %+v, want an error", plan)
+	}
+
+	data := filepath.Join(t.TempDir(), "data")
+	randomFiles(t, data, 1, 1)
+	var ids []string
+	for range 4 {
+		ids = append(ids, l.backupDir(data))
+	}
+	for name, policy := range map[string]RetentionPolicy{
+		"no rule at all":             {},
+		"a tag that no snapshot has": {KeepTags: []string{"gold"}},
+		"a value restic cannot read": {Within: "soon"},
+	} {
+		if plan, err := l.r.PlanForget(ctx, l.repo, policy); err == nil {
+			t.Errorf("%s: the plan is %+v, want an error", name, plan)
+		}
+	}
+
+	// The plan needs no lock, so a backup that runs does not hold it up.
+	holder := l.startForeignLock()
+	plan, err := l.r.PlanForget(ctx, l.repo, RetentionPolicy{Last: 1})
+	if err != nil {
+		t.Fatalf("PlanForget while another host held a lock: %v", err)
+	}
+	if len(plan.Keep) != 1 || plan.Keep[0].ID != ids[3] || plan.Keep[0].Time.IsZero() || plan.Keep[0].Host != "svc" {
+		t.Errorf("the plan keeps %+v, want the newest snapshot, %s", plan.Keep, ids[3])
+	}
+	var remove []string
+	for _, s := range plan.Remove {
+		remove = append(remove, s.ID)
+	}
+	slices.Sort(remove)
+	if want := slices.Sorted(slices.Values(ids[:3])); !slices.Equal(remove, want) {
+		t.Errorf("the plan removes %v, want %v", remove, want)
+	}
+	l.restic("unlock", "--remove-all")
+	if left := l.locks(); len(left) != 0 {
+		t.Fatalf("precondition: locks %v are left after %s was taken away", left, holder)
+	}
+
+	l.restic("forget", ids[0])
+	if err := l.r.DeleteSnapshots(ctx, l.repo, ids[:3]...); err != nil {
+		t.Errorf("DeleteSnapshots with one that is gone: %v", err)
+	}
+	if err := l.r.DeleteSnapshots(ctx, l.repo, ids[1]); err != nil {
+		t.Errorf("DeleteSnapshots of one that is gone: %v", err)
+	}
+	left, err := l.r.Snapshots(ctx, l.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 1 || left[0].ID != ids[3] {
+		t.Errorf("the snapshots left are %+v, want %s alone", left, ids[3])
 	}
 }

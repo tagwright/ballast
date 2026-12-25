@@ -49,16 +49,16 @@ type Engine interface {
 	// in progress. The caller ends it, by closing what it reads from.
 	Backup(ctx context.Context, req BackupRequest) (BackupResult, error)
 
-	// Forget applies a retention policy, deleting snapshots the policy does not
-	// keep. It does not prune repository data; that is a separate step.
-	Forget(ctx context.Context, repo Repo, policy RetentionPolicy) error
+	// PlanForget sorts every snapshot in the repository into those a retention
+	// policy keeps and those it does not. It deletes nothing and waits for no
+	// lock. A policy with no rule, a repository with no snapshots, and an answer
+	// that cannot be read are errors.
+	PlanForget(ctx context.Context, repo Repo, policy RetentionPolicy) (ForgetPlan, error)
 
-	// DeleteSnapshot removes a single snapshot by ID, independent of any
-	// retention policy. It exists for compensating cleanup: a stream backup
-	// whose dump command failed after the engine had already begun (or even
-	// finished) writing a snapshot from its partial stdout must not leave
-	// that truncated snapshot behind. It does not prune repository data.
-	DeleteSnapshot(ctx context.Context, repo Repo, id string) error
+	// DeleteSnapshots removes the snapshots with these IDs and no others. An ID
+	// that is already gone is not an error. It does not prune repository data;
+	// that is a separate step.
+	DeleteSnapshots(ctx context.Context, repo Repo, ids ...string) error
 
 	// Prune reclaims space from data no snapshot references.
 	Prune(ctx context.Context, repo Repo) error
@@ -169,6 +169,13 @@ type RetentionPolicy struct {
 	Yearly   int
 	Within   string   // restic duration, e.g. "7d"; empty if unset
 	KeepTags []string // snapshots with these tags are never forgotten
+}
+
+// ForgetPlan is what a retention policy would do to a repository. Every snapshot
+// that was in the repository when the plan was made is in one of the lists.
+type ForgetPlan struct {
+	Keep   []Snapshot
+	Remove []Snapshot
 }
 
 // Snapshot is one snapshot in a repository.
