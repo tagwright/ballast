@@ -25,6 +25,7 @@ import (
 	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
+	"github.com/tagwright/ballast/internal/execout"
 	"github.com/tagwright/ballast/internal/record"
 	"github.com/tagwright/ballast/internal/safename"
 	"github.com/tagwright/ballast/internal/secret"
@@ -41,6 +42,23 @@ const notifyTimeout = 30 * time.Second
 // defaultStopTimeoutSeconds is how long Runtime.Stop waits for a graceful
 // stop before killing the container, for services with ballast.stop=true.
 const defaultStopTimeoutSeconds = 30
+
+// stopTimeout and startTimeout bound the calls that stop a container for its
+// backup and start it again. Neither call is cut short by the run's own
+// context, see runBackupSteps.
+const (
+	stopTimeout  = (defaultStopTimeoutSeconds + 30) * time.Second
+	startTimeout = 60 * time.Second
+)
+
+// deleteTimeout bounds the removal of a snapshot made from a failed dump. It
+// runs detached from the run's context, which may already have ended.
+const deleteTimeout = 5 * time.Minute
+
+// postHookTimeout bounds an exec.post hook whose label sets no limit
+// (exec.post.timeout=0). The hook runs detached from the run's context, so
+// without a limit nothing would end the wait for one that hangs.
+const postHookTimeout = 5 * time.Minute
 
 // Deps are the collaborators RunBackup needs. All fields are required except
 // Notifier, which may be nil (outcome reporting is then skipped).
@@ -97,12 +115,13 @@ func (d Deps) logger() *slog.Logger {
 //  1. build the service's engine.Repo from spec and d.Config
 //  2. EnsureRepo
 //  3. exec.pre (a non-zero exit aborts the run, but exec.post still runs)
-//  4. stop the container, if spec.Stop
+//  4. stop the container, if spec.Stop and it is running
 //  5. filesystem backup, if spec.Paths is non-empty
 //  6. stream backups, one per spec.Streams
 //  7. start the container again, if it was stopped (before retention)
 //  8. retention (forget), spec.Retention or the global default
-//  9. exec.post, unconditionally; its own failure only warns
+//  9. exec.post, unconditionally, even when ctx has ended; its own failure
+//     only warns
 //  10. report the outcome to beacon, both Notify and Report
 //
 // Every step after the first failure is skipped except exec.post and the
@@ -153,7 +172,13 @@ func RunBackup(ctx context.Context, spec *discovery.BackupSpec, d Deps) error {
 	}
 
 	if spec.ExecPost != nil {
-		oc, err := runHook(ctx, d.Runtime, spec.ContainerID, spec.ExecPost)
+		// Detached from ctx: what exec.pre set up (a lock, a maintenance mode)
+		// has to be undone for a cancelled run too.
+		post := *spec.ExecPost
+		if post.Timeout <= 0 {
+			post.Timeout = postHookTimeout
+		}
+		oc, err := runHook(context.WithoutCancel(ctx), d.Runtime, spec.ContainerID, &post)
 		out.post = &oc
 		if err != nil {
 			log.Warn("orchestrator: post-hook failed", "service", spec.Service, "error", err)
@@ -262,7 +287,8 @@ func joinRepoURL(base, sub string) string {
 // derived context and its User via ExecSpec.User. The command is run through
 // "sh -c" since HookSpec.Command is a single shell command line, not an
 // argv. Stdout is drained and discarded; a non-zero exit is returned as an
-// error.
+// error. A hook that outlives its Timeout, or ctx, is given up on and is an
+// error too, though its command may keep running in the container.
 func runHook(ctx context.Context, rt runtime.Runtime, containerID string, hook *discovery.HookSpec) (hookOutcome, error) {
 	start := time.Now()
 	oc := hookOutcome{}
@@ -285,20 +311,26 @@ func runHook(ctx context.Context, rt runtime.Runtime, containerID string, hook *
 		return oc, oc.err
 	}
 
-	if _, err := io.Copy(io.Discard, handle.Stdout); err != nil {
-		oc.exit = 1
-		oc.duration = time.Since(start)
-		oc.err = fmt.Errorf("drain output: %w", err)
-		return oc, oc.err
-	}
-	code, werr := handle.Wait()
-	oc.exit = clampExit(code)
+	code, err := execout.Copy(hctx, io.Discard, handle)
+	oc.exit = failedExit(code, err)
 	oc.duration = time.Since(start)
-	if werr != nil {
-		oc.err = fmt.Errorf("non-zero exit: %w", werr)
-		return oc, oc.err
+	switch {
+	case errors.Is(err, execout.ErrUnfinished):
+		oc.err = err
+	case err != nil:
+		oc.err = fmt.Errorf("non-zero exit: %w", err)
 	}
-	return oc, nil
+	return oc, oc.err
+}
+
+// failedExit is the exit code a record carries for a command: its own code,
+// or 1 when the command failed without one (it was given up on, or its exit
+// could not be read), so a failed command never records exit 0.
+func failedExit(code int, err error) int {
+	if err != nil && code == 0 {
+		return 1
+	}
+	return clampExit(code)
 }
 
 // reportOutcome builds a courier.Notification and courier.Health from runErr

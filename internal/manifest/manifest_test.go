@@ -4,6 +4,7 @@
 package manifest
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -38,7 +39,7 @@ func TestBuildCountsAndDigest(t *testing.T) {
 	root := writeTree(t)
 	loc := filepath.Join(t.TempDir(), "m", "run.json")
 
-	h, err := Build([]string{root}, loc)
+	h, err := Build(context.Background(), []string{root}, loc)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -81,11 +82,11 @@ func TestBuildCountsAndDigest(t *testing.T) {
 
 func TestBuildDeterministic(t *testing.T) {
 	root := writeTree(t)
-	h1, err := Build([]string{root}, filepath.Join(t.TempDir(), "1.json"))
+	h1, err := Build(context.Background(), []string{root}, filepath.Join(t.TempDir(), "1.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	h2, err := Build([]string{root}, filepath.Join(t.TempDir(), "2.json"))
+	h2, err := Build(context.Background(), []string{root}, filepath.Join(t.TempDir(), "2.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

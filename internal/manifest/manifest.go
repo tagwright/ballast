@@ -18,6 +18,7 @@
 package manifest
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -62,7 +63,10 @@ type document struct {
 // digest) are deterministic for a given tree regardless of directory
 // iteration order. Symlinks and non-regular files are skipped: only regular
 // file contents are what a restore reproduces and a files-mode verify checks.
-func Build(roots []string, location string) (Handle, error) {
+//
+// Build stops with ctx's error when ctx ends, in the middle of a file too, and
+// then writes no manifest.
+func Build(ctx context.Context, roots []string, location string) (Handle, error) {
 	var entries []Entry
 	var totalBytes uint64
 
@@ -71,10 +75,13 @@ func Build(roots []string, location string) (Handle, error) {
 			if err != nil {
 				return err
 			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if !d.Type().IsRegular() {
 				return nil
 			}
-			sum, size, herr := hashFile(path)
+			sum, size, herr := hashFile(ctx, path)
 			if herr != nil {
 				return herr
 			}
@@ -132,7 +139,7 @@ func Load(location string) ([]Entry, error) {
 
 // hashFile returns the lowercase hex SHA-256 of path's contents and its size
 // in bytes.
-func hashFile(path string) (string, uint64, error) {
+func hashFile(ctx context.Context, path string) (string, uint64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", 0, err
@@ -140,9 +147,22 @@ func hashFile(path string) (string, uint64, error) {
 	defer f.Close()
 
 	h := sha256.New()
-	n, err := io.Copy(h, f)
+	n, err := io.Copy(h, ctxReader{ctx, f})
 	if err != nil {
 		return "", 0, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), uint64(n), nil
+}
+
+// ctxReader reads from r until ctx ends.
+type ctxReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c ctxReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
 }

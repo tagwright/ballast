@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tagwright/ballast/internal/execout"
 	"github.com/tagwright/core/runtime"
 )
 
@@ -62,13 +64,11 @@ func (w *captureWriter) text() string { return string(w.excerpt) }
 // execCapture runs shellCmd through "sh -c" inside container id, streaming the
 // command's stdout into a captureWriter, then waits for its exit.
 //
-// The contract of runtime.ExecHandle is that Stdout must be read to completion
-// before Wait, or Wait deadlocks (the engine muxes stdout through an unbuffered
-// pipe); execCapture always drains Stdout first. A returned transportErr means
-// the exec could not be run, attached, or inspected (an inconclusive
-// condition); a command that simply exited non-zero returns that exit code with
-// a nil transportErr, because a non-zero probe is a verdict, not a harness
-// failure.
+// A returned transportErr means the exec could not be run, attached, or
+// inspected, or that ctx ended before the command did (an inconclusive
+// condition, and the error then wraps the context's); a command that simply
+// exited non-zero returns that exit code with a nil transportErr, because a
+// non-zero probe is a verdict, not a harness failure.
 func execCapture(ctx context.Context, rt runtime.Runtime, id, shellCmd, user string, stdin io.Reader) (exit int, cap *captureWriter, transportErr error) {
 	hd, err := rt.Exec(ctx, id, runtime.ExecSpec{
 		Cmd:   []string{"sh", "-c", shellCmd},
@@ -79,17 +79,13 @@ func execCapture(ctx context.Context, rt runtime.Runtime, id, shellCmd, user str
 		return 0, nil, err
 	}
 	cw := newCapture()
-	_, rerr := io.Copy(cw, hd.Stdout)
-	code, werr := hd.Wait()
-	if rerr != nil {
-		return code, cw, fmt.Errorf("read exec stdout: %w", rerr)
-	}
-	// Wait returns a non-nil error together with a non-zero code for a normal
-	// non-zero exit (the message carries the command's stderr); that is a
-	// verdict, not a transport failure. Only a non-nil error paired with a zero
-	// code is a genuine transport problem (exec inspect failed).
-	if werr != nil && code == 0 {
-		return 0, cw, werr
+	code, err := execout.Copy(ctx, cw, hd)
+	// A normal non-zero exit comes back as an error together with its code (the
+	// message carries the command's stderr); that is a verdict, not a transport
+	// failure. A command that was given up on, or whose exit could not be read,
+	// gave no verdict.
+	if errors.Is(err, execout.ErrUnfinished) || (err != nil && code == 0) {
+		return code, cw, err
 	}
 	return code, cw, nil
 }

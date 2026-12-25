@@ -14,6 +14,7 @@ import (
 
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
+	"github.com/tagwright/ballast/internal/execout"
 	"github.com/tagwright/ballast/internal/manifest"
 	"github.com/tagwright/core/runtime"
 )
@@ -21,6 +22,20 @@ import (
 // errNoSnapshot is the run error when neither the filesystem pass nor any
 // stream produced a snapshot. The run record carries the same text.
 var errNoSnapshot = errors.New("orchestrator: run produced no snapshot")
+
+// notRunningStates are the container states, in Docker's and Podman's words, in
+// which a container's processes are not running. Any other state, paused,
+// restarting and an unknown one included, counts as running: stopping such a
+// container for its backup is what keeps the copy consistent.
+var notRunningStates = map[string]bool{
+	"created":     true,
+	"configured":  true,
+	"initialized": true,
+	"exited":      true,
+	"stopped":     true,
+	"dead":        true,
+	"removing":    true,
+}
 
 // runBackupSteps runs the stop/backup/start portion of the lifecycle
 // (RunBackup's steps 4-7), then applies retention (step 8) if the backups
@@ -31,22 +46,48 @@ var errNoSnapshot = errors.New("orchestrator: run produced no snapshot")
 func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine.Repo, d Deps, log *slog.Logger, out *runOutcome) error {
 	backupErr := func() (stepErr error) {
 		if spec.Stop {
-			if err := d.Runtime.Stop(ctx, spec.ContainerID, defaultStopTimeoutSeconds); err != nil {
-				return fmt.Errorf("stop container: %w", err)
+			c, err := d.Runtime.Inspect(ctx, spec.ContainerID)
+			if err != nil {
+				return fmt.Errorf("inspect container before stopping it: %w", err)
 			}
-			out.stopped = true
-			defer func() {
-				startCtx := context.WithoutCancel(ctx)
-				if err := d.Runtime.Start(startCtx, spec.ContainerID); err != nil {
-					// A failed restart is a loud failure, not a silent success:
-					// the container ballast stopped for a consistent backup is
-					// still down, so fold it into the run outcome (exit != 0,
-					// error recorded) instead of only logging it. Combined with
-					// any backup error above so both surface.
-					log.Error("orchestrator: start container after backup", "service", spec.Service, "error", err)
-					stepErr = combine(stepErr, fmt.Errorf("restart container after backup: %w", err))
+			if notRunningStates[c.State] {
+				// Neither stopped nor started: a service its operator took
+				// down stays down.
+				log.Info("orchestrator: container is not running, so ballast.stop leaves it as it is",
+					"service", spec.Service, "state", c.State)
+			} else {
+				// Registered before the stop: a stop that fails can still have
+				// brought the container down, and a panic below must not leave
+				// it down either.
+				defer func() {
+					startCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), startTimeout)
+					defer cancel()
+					if err := d.Runtime.Start(startCtx, spec.ContainerID); err != nil {
+						// A failed restart is a loud failure, not a silent success:
+						// the container ballast stopped for a consistent backup is
+						// still down, so fold it into the run outcome (exit != 0,
+						// error recorded) instead of only logging it. Combined with
+						// any backup error above so both surface.
+						log.Error("orchestrator: start container after backup", "service", spec.Service, "error", err)
+						stepErr = combine(stepErr, fmt.Errorf("restart container after backup: %w", err))
+					}
+				}()
+
+				// The stop is not cut short when ctx ends. An engine carries on
+				// with a stop whose client went away, and a start sent while the
+				// container is still going down is answered "already started",
+				// which would leave it down. So see the stop through, then start.
+				stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stopTimeout)
+				err := d.Runtime.Stop(stopCtx, spec.ContainerID, defaultStopTimeoutSeconds)
+				cancel()
+				if err != nil {
+					return fmt.Errorf("stop container: %w", err)
 				}
-			}()
+				out.stopped = true
+				if err := ctx.Err(); err != nil {
+					return fmt.Errorf("run ended while the container was stopping: %w", err)
+				}
+			}
 		}
 
 		var err error
@@ -60,7 +101,7 @@ func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine
 				// workload is still stopped here (its restart defer has not yet
 				// fired), so the manifest is hashed over the same quiesced tree
 				// the snapshot captured.
-				recordManifest(spec, d, log, out)
+				recordManifest(ctx, spec, d, log, out)
 			}
 		}
 		for _, stream := range spec.Streams {
@@ -109,13 +150,13 @@ func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine
 // succeeded, and the manifest is auxiliary compliance evidence, so its
 // failure must not turn a good backup into a failed run. In that case the run
 // record's manifest stays null, exactly as if verify were not configured.
-func recordManifest(spec *discovery.BackupSpec, d Deps, log *slog.Logger, out *runOutcome) {
+func recordManifest(ctx context.Context, spec *discovery.BackupSpec, d Deps, log *slog.Logger, out *runOutcome) {
 	if !spec.VerifyConfigured || d.StateDir == "" || out.runID == "" || len(spec.Paths) == 0 {
 		return
 	}
 
 	location := filepath.Join(d.StateDir, "manifests", spec.Service, out.runID+".json")
-	h, err := manifest.Build(spec.Paths, location)
+	h, err := manifest.Build(ctx, spec.Paths, location)
 	if err != nil {
 		log.Warn("orchestrator: backup-time manifest failed; run record manifest will be null",
 			"service", spec.Service, "error", err)
@@ -171,23 +212,15 @@ func clampExit(code int) int {
 // runStreamBackup execs stream's dump command in the container and pipes its
 // stdout into the engine as a single stdin snapshot.
 //
-// The exec's stdout is wrapped in a streamWaitReader so that, once it is
-// fully drained, the dump's own exit code is checked before the reader
-// reports its final EOF to the engine's child process. A non-zero dump exit
-// is surfaced as a read error instead of a clean EOF wherever Go's io.Copy
-// loop observes it directly (e.g. if the engine's own backup command fails
-// its stdin copy and reports that as its error).
-//
-// That surfacing is best-effort, not a guarantee: os.Pipe (what os/exec
-// wires a generic io.Reader Stdin through) has no way to signal "the writer
-// errored" to the reading end, only a plain close, which looks exactly like
-// a clean EOF to the child. So restic may already have read a short (even
-// empty) stdin to what it sees as a normal end of input, and successfully
-// committed a truncated snapshot, before this function ever learns the dump
-// failed. To make sure a failed dump never leaves such a snapshot behind
-// regardless of that race, the dump's exit is always checked (not only when
-// wait hasn't already fired), and if it failed, any snapshot the engine
-// reports as written is explicitly deleted before returning the dump error.
+// The engine cannot be told that a dump failed. os.Pipe (what os/exec wires a
+// generic io.Reader Stdin through) has no way to signal "the writer errored"
+// to the reading end, only a plain close, which looks exactly like a clean end
+// of input to the child. So the engine may commit a snapshot of a cut-off
+// dump and report success, whether the dump command failed, ran out of time,
+// or had its output closed by us. The verdict therefore comes from the dump
+// alone: it is good only when its output was read to the end and it exited 0.
+// Anything else is a failed dump whatever the engine reported, and a snapshot
+// the engine wrote from it is deleted.
 func runStreamBackup(ctx context.Context, spec *discovery.BackupSpec, stream discovery.StreamSpec, repo engine.Repo, d Deps) (streamOutcome, error) {
 	start := time.Now()
 	oc := streamOutcome{id: stream.ID, filename: stream.Filename}
@@ -210,7 +243,7 @@ func runStreamBackup(ctx context.Context, spec *discovery.BackupSpec, stream dis
 		return oc, oc.err
 	}
 
-	wait := &streamWaitReader{r: handle.Stdout, wait: handle.Wait}
+	dump := execout.New(sctx, handle)
 
 	req := engine.BackupRequest{
 		Repo:          repo,
@@ -218,38 +251,32 @@ func runStreamBackup(ctx context.Context, spec *discovery.BackupSpec, stream dis
 		Tags:          autoTags(spec, "stream="+stream.ID),
 		Excludes:      spec.Excludes,
 		ExcludeCaches: spec.ExcludeCaches,
-		Stdin:         wait,
+		Stdin:         dump,
 		StdinFilename: stream.Filename,
 	}
 	res, backupErr := d.Engine.Backup(sctx, req)
 
-	// The engine's child process may have stopped reading (or never started)
-	// without driving wait's Read to EOF, e.g. if Backup itself failed
-	// before consuming stdin. Check the dump's own exit unconditionally
-	// (not only when wait hasn't already fired) so wait.err below reflects
-	// it even when Backup reported success.
-	wait.ensureWaited()
+	// The engine's child may have stopped reading before the end of the dump,
+	// and its stdin copy may even still be in Read. Close the output before
+	// asking for the exit, or a dump that is still writing would never end.
+	_ = dump.Close()
+	code, dumpErr := dump.Finish()
 
-	oc.bytes = wait.read
-	oc.exit = clampExit(wait.exitCode)
+	oc.bytes = dump.Bytes()
+	oc.exit = failedExit(code, dumpErr)
 
-	if dumpErr := wait.err(); dumpErr != nil {
-		// The dump failed. Whatever the engine did with the partial (or
-		// empty) stdin it received, delete any snapshot it nonetheless
-		// wrote: see the doc comment above for why "Backup reported success"
-		// does not mean the dump succeeded, and note res.SnapshotID can be
-		// populated even when backupErr is also non-nil (engine.Restic.Backup
-		// parses a real summary out of stdout regardless of its own error,
-		// for exactly this reason).
+	if dumpErr != nil {
+		oc.err = streamError(dumpErr, backupErr)
+		// res.SnapshotID can be set even when backupErr is non-nil:
+		// engine.Restic.Backup parses a real summary out of stdout regardless
+		// of its own error, for exactly this reason.
 		if res.SnapshotID != "" {
-			delCtx := context.WithoutCancel(ctx)
+			delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deleteTimeout)
+			defer cancel()
 			if derr := d.Engine.DeleteSnapshot(delCtx, repo, res.SnapshotID); derr != nil {
-				oc.err = fmt.Errorf("%w (additionally failed to delete resulting snapshot %s: %v)", dumpErr, res.SnapshotID, derr)
-				oc.duration = time.Since(start)
-				return oc, oc.err
+				oc.err = fmt.Errorf("%w (additionally failed to delete resulting snapshot %s: %v)", oc.err, res.SnapshotID, derr)
 			}
 		}
-		oc.err = dumpErr
 		oc.duration = time.Since(start)
 		return oc, oc.err
 	}
@@ -261,60 +288,23 @@ func runStreamBackup(ctx context.Context, spec *discovery.BackupSpec, stream dis
 	return oc, backupErr
 }
 
-// streamWaitReader wraps a stream dump's stdout. On the first read that
-// would report io.EOF, it calls wait (blocking briefly for the exec to
-// finish, per runtime.ExecHandle's contract) and, if the dump exited
-// non-zero, returns that error instead of io.EOF so the engine's own child
-// process sees a broken stdin rather than a clean end of input.
-type streamWaitReader struct {
-	r    io.Reader
-	wait func() (exitCode int, err error)
-
-	read     uint64
-	waited   bool
-	exitCode int
-	waitErr  error
-}
-
-// ensureWaited calls wait exactly once, recording the dump's exit code and, if
-// it failed, the resulting error. It is idempotent, so both the EOF path in
-// Read and the unconditional check in runStreamBackup can call it.
-//
-// A non-zero exit code is a failure even when wait returns a nil error: the
-// gate keys on the code as well as the error so a future runtime/core that
-// reports (code, nil) on a non-zero exit cannot let a truncated or failed dump
-// be kept and reported OK. The current core returns a non-nil error on a
-// non-zero exit, so this only adds a belt to the existing suspenders.
-func (s *streamWaitReader) ensureWaited() {
-	if s.waited {
-		return
+// streamError picks what a failed dump reports. A dump that failed by itself
+// is the cause, whatever the engine said about the broken input. One that was
+// cut because the engine stopped first is the engine's failure. When the time
+// ran out or the run was cancelled, the engine's own words come along, since
+// it can have failed before that while the dump sat silent.
+func streamError(dumpErr, backupErr error) error {
+	if !errors.Is(dumpErr, execout.ErrUnfinished) {
+		return fmt.Errorf("dump exited non-zero: %w", dumpErr)
 	}
-	s.waited = true
-	code, werr := s.wait()
-	s.exitCode = code
-	if werr != nil {
-		s.waitErr = fmt.Errorf("dump exited non-zero: %w", werr)
-	} else if code != 0 {
-		s.waitErr = fmt.Errorf("dump exited non-zero: exit status %d", code)
+	if backupErr == nil {
+		return fmt.Errorf("dump: %w", dumpErr)
 	}
-}
-
-// err returns the dump's non-zero-exit error, if it has been waited on and
-// exited non-zero. It is nil if the dump hasn't been waited on yet or exited
-// zero.
-func (s *streamWaitReader) err() error {
-	return s.waitErr
-}
-
-func (s *streamWaitReader) Read(p []byte) (int, error) {
-	n, err := s.r.Read(p)
-	s.read += uint64(n)
-	if err != io.EOF {
-		return n, err
+	if errors.Is(dumpErr, context.Canceled) || errors.Is(dumpErr, context.DeadlineExceeded) {
+		return fmt.Errorf("dump: %w (engine: %w)", dumpErr, backupErr)
 	}
-	s.ensureWaited()
-	if s.waitErr != nil {
-		return n, s.waitErr
+	if errors.Is(dumpErr, io.ErrClosedPipe) {
+		return backupErr
 	}
-	return n, io.EOF
+	return fmt.Errorf("dump: %w", dumpErr)
 }

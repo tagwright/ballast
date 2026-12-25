@@ -134,6 +134,7 @@ type execResult struct {
 	match  string
 	stdout string
 	exit   int
+	hangs  bool // silent, and never ends
 }
 
 // fakeRuntime satisfies runtime.Runtime, runtime.Provisioner, and
@@ -199,6 +200,9 @@ func (f *fakeRuntime) Exec(_ context.Context, _ string, spec runtime.ExecSpec) (
 	}
 	stdout, exit := "", 0
 	for _, e := range f.execs {
+		if e.match != "" && bytesContains(cmd, e.match) && e.hangs {
+			return hangingHandle(), nil
+		}
 		if e.match != "" && bytesContains(cmd, e.match) {
 			stdout, exit = e.stdout, e.exit
 			break
@@ -217,6 +221,13 @@ func handleFor(stdout string, exit int) *runtime.ExecHandle {
 			return 0, nil
 		},
 	}
+}
+
+// hangingHandle is a command that writes nothing and never ends. As with the
+// real runtime, closing its output ends the read and not the Wait.
+func hangingHandle() *runtime.ExecHandle {
+	pr, _ := io.Pipe()
+	return &runtime.ExecHandle{Stdout: pr, Wait: func() (int, error) { select {} }}
 }
 
 func bytesContains(s, sub string) bool { return bytes.Contains([]byte(s), []byte(sub)) }

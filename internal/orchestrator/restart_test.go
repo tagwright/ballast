@@ -14,6 +14,7 @@ import (
 	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
+	"github.com/tagwright/core/runtime"
 	"github.com/tagwright/core/runtime/runtimetest"
 )
 
@@ -44,6 +45,7 @@ func (okEngine) Version(context.Context) string                                 
 // success while the workload stays down.
 func TestRunBackupSteps_FailedRestartSurfaces(t *testing.T) {
 	rt := runtimetest.New()
+	rt.Containers = []runtime.Container{{ID: "c1", State: "running"}}
 	rt.Faults.Start = errors.New("simulated restart failure")
 
 	d := Deps{

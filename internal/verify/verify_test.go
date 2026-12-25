@@ -116,7 +116,7 @@ func stageManifestRoots(t *testing.T, stateDir, service, snapID string, roots []
 			t.Fatal(err)
 		}
 	}
-	h, err := manifest.Build(roots, manLoc)
+	h, err := manifest.Build(context.Background(), roots, manLoc)
 	if err != nil {
 		t.Fatalf("manifest.Build: %v", err)
 	}
@@ -279,6 +279,61 @@ func TestStreamRestoreImageUnavailable(t *testing.T) {
 	}
 	if leaks := rt.leaked(); len(leaks) != 0 {
 		t.Errorf("leaked: %v", leaks)
+	}
+}
+
+// A command in the throwaway container that never ends is given up on when the
+// verify's time runs out or it is cancelled. The record says which, and
+// everything the verify created is torn down.
+func TestStreamRestoreHungCommand(t *testing.T) {
+	for name, tc := range map[string]struct {
+		hang   string
+		cancel bool
+		code   string
+	}{
+		"probe":            {"count(*)", false, "probe_timeout"},
+		"import":           {"ON_ERROR_STOP", false, "restore_timeout"},
+		"ready":            {"isready", false, "other"},
+		"probe, cancelled": {"count(*)", true, "cancelled"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rt := &fakeRuntime{
+				container: runtime.Container{ID: "abc123def456", Name: "app-db"},
+				execs:     streamExecs("417", 0),
+			}
+			for i := range rt.execs {
+				rt.execs[i].hangs = rt.execs[i].match == tc.hang
+			}
+			spec := streamSpec("app-db")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancel {
+				time.AfterFunc(time.Second, cancel)
+			} else {
+				spec.Verify.Timeout = time.Second
+			}
+
+			done := make(chan *record.Verify, 1)
+			d := baseDeps(streamEngine(), rt, t.TempDir())
+			go func() {
+				v, err := Run(ctx, spec, rt.container, "latest", d)
+				if err != nil {
+					t.Errorf("Run: %v", err)
+				}
+				done <- v
+			}()
+			select {
+			case v := <-done:
+				if v.Result != "inconclusive" || deref(v.ReasonCode) != tc.code {
+					t.Errorf("Result=%q code=%q, want inconclusive %q", v.Result, deref(v.ReasonCode), tc.code)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the verify had not returned 10s after its time ran out")
+			}
+			if leaks := rt.leaked(); len(leaks) != 0 {
+				t.Errorf("leaked: %v", leaks)
+			}
+		})
 	}
 }
 

@@ -448,7 +448,7 @@ func newResticPSC(t *testing.T) *resticPSC {
 		t.Fatalf("backup: %v", err)
 	}
 	stateDir := t.TempDir()
-	h, err := manifest.Build([]string{root}, filepath.Join(stateDir, "manifests", "psc", "run1.json"))
+	h, err := manifest.Build(context.Background(), []string{root}, filepath.Join(stateDir, "manifests", "psc", "run1.json"))
 	if err != nil {
 		t.Fatalf("manifest.Build: %v", err)
 	}
