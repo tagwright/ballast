@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 techgaud
+
+package engine
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// scriptRestic writes a shell script standing in for the restic binary. The
+// script appends one line of argv to calls.txt each time it runs, then runs
+// body. It returns the binary path and a func that reads the calls so far.
+func scriptRestic(t *testing.T, body string) (bin string, calls func() []string) {
+	t.Helper()
+	dir := t.TempDir()
+	callsFile := filepath.Join(dir, "calls.txt")
+	bin = filepath.Join(dir, "restic")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + callsFile + "'\n" + body + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, func() []string {
+		b, err := os.ReadFile(callsFile)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			t.Fatal(err)
+		}
+		return strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+	}
+}
+
+func equalLines(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// A repository that stays locked gets exactly one plain unlock and one retry
+// that waits for the lock, then the locked error comes back.
+func TestRunLockedUnlocksOnceThenRetriesWithWait(t *testing.T) {
+	bin, calls := scriptRestic(t, `case "$1" in unlock) exit 0;; esac
+echo "unable to create lock in backend: repository is already locked" >&2
+exit 11`)
+	_, err := NewRestic(bin).Snapshots(context.Background(), testRepo())
+	if !errors.Is(err, ErrLocked) {
+		t.Fatalf("Snapshots error = %v, want ErrLocked", err)
+	}
+	want := []string{"snapshots --json", "unlock", "snapshots --retry-lock 2m --json"}
+	if got := calls(); !equalLines(got, want) {
+		t.Fatalf("calls = %q, want %q", got, want)
+	}
+	for _, c := range calls() {
+		if strings.Contains(c, "--remove-all") {
+			t.Errorf("call %q removes every lock, which would take a live one", c)
+		}
+	}
+}
+
+// The retry that follows an unlock can succeed, and the command's output is
+// what comes back.
+func TestRunLockedThenFreeSucceeds(t *testing.T) {
+	bin, calls := scriptRestic(t, `case "$1" in unlock) exit 0;; esac
+if [ "$(wc -l < "$(dirname "$0")/calls.txt")" -le 1 ]; then exit 11; fi
+echo '[]'`)
+	snaps, err := NewRestic(bin).Snapshots(context.Background(), testRepo())
+	if err != nil {
+		t.Fatalf("Snapshots error = %v, want nil after the retry", err)
+	}
+	if len(snaps) != 0 {
+		t.Fatalf("snapshots = %v, want none", snaps)
+	}
+	if got, want := len(calls()), 3; got != want {
+		t.Fatalf("%d calls, want %d: %q", got, want, calls())
+	}
+}
+
+// A failed unlock is not a reason to skip the retry.
+func TestRunLockedUnlockFailureStillRetries(t *testing.T) {
+	bin, calls := scriptRestic(t, `case "$1" in unlock) echo "unlock broke" >&2; exit 1;; esac
+exit 11`)
+	err := NewRestic(bin).Prune(context.Background(), testRepo())
+	if !errors.Is(err, ErrLocked) {
+		t.Fatalf("Prune error = %v, want ErrLocked", err)
+	}
+	want := []string{"prune", "unlock", "prune --retry-lock 2m"}
+	if got := calls(); !equalLines(got, want) {
+		t.Fatalf("calls = %q, want %q", got, want)
+	}
+}
+
+// A stdin backup is never run twice, because its dump is already partly read.
+// It waits for the lock on its one attempt.
+func TestStdinBackupNeverRetried(t *testing.T) {
+	bin, calls := scriptRestic(t, `cat >/dev/null
+exit 11`)
+	_, err := NewRestic(bin).Backup(context.Background(), BackupRequest{
+		Repo:          testRepo(),
+		Host:          "svc",
+		Stdin:         strings.NewReader("dump"),
+		StdinFilename: "db.sql",
+	})
+	if !errors.Is(err, ErrLocked) {
+		t.Fatalf("Backup error = %v, want ErrLocked", err)
+	}
+	want := []string{"backup --retry-lock 2m --json --host svc --stdin --stdin-filename db.sql"}
+	if got := calls(); !equalLines(got, want) {
+		t.Fatalf("calls = %q, want %q", got, want)
+	}
+}
+
+// A command that finds no lock runs once with the argv it always had.
+func TestRunNoLockKeepsArgv(t *testing.T) {
+	bin, calls := scriptRestic(t, `echo '[]'`)
+	r := NewRestic(bin)
+	ctx := context.Background()
+	if _, err := r.Snapshots(ctx, testRepo()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Forget(ctx, testRepo(), RetentionPolicy{Last: 3, KeepTags: []string{"keep"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Prune(ctx, testRepo()); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Check(ctx, testRepo(), true); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Restore(ctx, RestoreRequest{Repo: testRepo(), SnapshotID: "abc", Target: "/t", Include: []string{"/a"}}); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"snapshots --json",
+		"forget --json --keep-last 3 --keep-tag keep",
+		"prune",
+		"check --read-data",
+		"restore abc --target /t --include /a",
+	}
+	if got := calls(); !equalLines(got, want) {
+		t.Fatalf("calls = %q, want %q", got, want)
+	}
+}
+
+// The exit codes restic documents for the three repository states match the
+// sentinels, and only those.
+func TestResticErrorSentinels(t *testing.T) {
+	cases := []struct {
+		code int
+		want error
+	}{{10, ErrNoRepository}, {11, ErrLocked}, {12, ErrWrongPassword}}
+	all := []error{ErrNoRepository, ErrLocked, ErrWrongPassword}
+	for _, tc := range cases {
+		// Exit 11 also triggers the unlock and retry, which exit the same way.
+		bin, _ := scriptRestic(t, "exit "+strconv.Itoa(tc.code))
+		_, err := NewRestic(bin).Snapshots(context.Background(), testRepo())
+		for _, s := range all {
+			if got := errors.Is(err, s); got != (s == tc.want) {
+				t.Errorf("exit %d: errors.Is(err, %v) = %v", tc.code, s, got)
+			}
+		}
+	}
+	bin, _ := scriptRestic(t, "exit 1")
+	_, err := NewRestic(bin).Snapshots(context.Background(), testRepo())
+	for _, s := range all {
+		if errors.Is(err, s) {
+			t.Errorf("exit 1 matches %v", s)
+		}
+	}
+}
+
+// A cancelled command gets SIGTERM, which lets restic remove its lock, and
+// the error says the context ended.
+func TestRunCancelSendsTermAndReportsContext(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "term")
+	bin, _ := scriptRestic(t, `trap 'echo got-term > '"'`+marker+`'"'; kill $pid; exit 130' TERM
+sleep 30 &
+pid=$!
+wait`)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err := NewRestic(bin).Snapshots(ctx, testRepo())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("took %v to stop", d)
+	}
+	if b, _ := os.ReadFile(marker); !strings.Contains(string(b), "got-term") {
+		t.Fatalf("the child never saw SIGTERM")
+	}
+}
+
+func TestRunDeadlineReportsContext(t *testing.T) {
+	bin, _ := scriptRestic(t, `trap 'kill $pid; exit 130' TERM
+sleep 30 &
+pid=$!
+wait`)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := NewRestic(bin).Snapshots(ctx, testRepo())
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+// A child that ignores SIGTERM is killed after the grace period, and a
+// cancelled command does not unlock or retry.
+func TestRunCancelKillsAChildThatIgnoresTerm(t *testing.T) {
+	old := termGrace
+	termGrace = 300 * time.Millisecond
+	defer func() { termGrace = old }()
+
+	bin, calls := scriptRestic(t, `trap '' TERM
+sleep 30 &
+wait`)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	err := NewRestic(bin).Prune(ctx, testRepo())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
+	}
+	if d := time.Since(start); d > 10*time.Second {
+		t.Fatalf("took %v to stop a child that ignores SIGTERM", d)
+	}
+	if got := calls(); len(got) != 1 {
+		t.Fatalf("calls = %q, want the one prune", got)
+	}
+}
+
+// Only restic's exit 10 means the repository is not there to be initialized.
+// A 403 comes back with restic's own text and starts neither the guard nor
+// init.
+func TestEnsureRepoAccessErrorDoesNotInit(t *testing.T) {
+	bin, calls := scriptRestic(t, `echo "Fatal: unable to open config file: Stat: 403 Forbidden" >&2
+exit 1`)
+	guarded := false
+	repo := testRepo()
+	repo.GuardInit = func() error { guarded = true; return nil }
+	err := NewRestic(bin).EnsureRepo(context.Background(), repo)
+	if err == nil || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("EnsureRepo error = %v, want one holding 403", err)
+	}
+	if guarded {
+		t.Error("GuardInit ran for an access error")
+	}
+	if got := calls(); !equalLines(got, []string{"cat config"}) {
+		t.Fatalf("calls = %q, want only cat config", got)
+	}
+}
+
+func TestEnsureRepoNoRepositoryInitializes(t *testing.T) {
+	bin, calls := scriptRestic(t, `case "$1" in init) exit 0;; esac
+echo "Fatal: repository does not exist" >&2
+exit 10`)
+	guarded := false
+	repo := testRepo()
+	repo.GuardInit = func() error { guarded = true; return nil }
+	if err := NewRestic(bin).EnsureRepo(context.Background(), repo); err != nil {
+		t.Fatalf("EnsureRepo error = %v", err)
+	}
+	if !guarded {
+		t.Error("GuardInit did not run on the would-init path")
+	}
+	if got := calls(); !equalLines(got, []string{"cat config", "init"}) {
+		t.Fatalf("calls = %q", got)
+	}
+}
+
+// When the guard refuses, its error is kept and restic's own text rides along.
+func TestEnsureRepoGuardRefusalCarriesResticText(t *testing.T) {
+	bin, calls := scriptRestic(t, `echo "Fatal: repository does not exist: unable to open config file" >&2
+exit 10`)
+	refusal := errors.New("refusing to re-initialize")
+	repo := testRepo()
+	repo.GuardInit = func() error { return refusal }
+	err := NewRestic(bin).EnsureRepo(context.Background(), repo)
+	if !errors.Is(err, refusal) {
+		t.Fatalf("EnsureRepo error = %v, want the guard's refusal", err)
+	}
+	if !strings.Contains(err.Error(), "unable to open config file") {
+		t.Errorf("error %q does not carry restic's text", err)
+	}
+	if got := calls(); !equalLines(got, []string{"cat config"}) {
+		t.Fatalf("calls = %q, want no init", got)
+	}
+}
+
+// A wrong password is not an uninitialized repository either.
+func TestEnsureRepoWrongPasswordDoesNotInit(t *testing.T) {
+	bin, calls := scriptRestic(t, `echo "Fatal: wrong password or no key found" >&2
+exit 12`)
+	err := NewRestic(bin).EnsureRepo(context.Background(), testRepo())
+	if !errors.Is(err, ErrWrongPassword) {
+		t.Fatalf("EnsureRepo error = %v, want ErrWrongPassword", err)
+	}
+	if got := calls(); !equalLines(got, []string{"cat config"}) {
+		t.Fatalf("calls = %q", got)
+	}
+}

@@ -21,6 +21,20 @@ import (
 // ErrNotImplemented is returned by driver methods that are not wired up yet.
 var ErrNotImplemented = errors.New("engine: not implemented")
 
+// Errors a driver reports for the three repository states a caller treats
+// differently. They match with errors.Is, whatever text the engine printed.
+var (
+	// ErrNoRepository means there is no repository at the location (restic
+	// exit 10).
+	ErrNoRepository = errors.New("engine: no repository at this location")
+	// ErrLocked means another process holds a lock on the repository (restic
+	// exit 11).
+	ErrLocked = errors.New("engine: repository is locked")
+	// ErrWrongPassword means the repository password was refused (restic exit
+	// 12).
+	ErrWrongPassword = errors.New("engine: wrong repository password")
+)
+
 // Engine is a backup engine Ballast can drive. Implementations shell out to a
 // proven backup tool and parse its structured output. They must not lose or
 // mutate data on their own initiative: Ballast decides when to forget and prune.

@@ -11,14 +11,25 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
+
+// termGrace is how long a restic child gets to clean up after SIGTERM before
+// it is killed. restic handles SIGTERM by cancelling its work and removing its
+// lock, and a repository on a remote backend can need a while to do so.
+var termGrace = 30 * time.Second
+
+// retryLockWait is how long a command that found the repository locked waits
+// for the lock on its second attempt (restic's --retry-lock).
+var retryLockWait = 2 * time.Minute
 
 // Restic drives the restic CLI. It is the first and default engine.
 //
@@ -81,8 +92,10 @@ func (r *Restic) EnsureRepo(ctx context.Context, repo Repo) error {
 		return nil
 	}
 
-	var rerr *resticError
-	if !errors.As(err, &rerr) || !looksUninitialized(rerr.stderr) {
+	// Only exit 10 means there is no repository. Anything else (an access
+	// error, a wrong password, a lock, a network failure) is returned with
+	// restic's own text and never reaches the guard or init.
+	if !errors.Is(err, ErrNoRepository) {
 		return fmt.Errorf("engine: check repository: %w", err)
 	}
 
@@ -95,8 +108,12 @@ func (r *Restic) EnsureRepo(ctx context.Context, repo Repo) error {
 	// a non-nil GuardInit that returns an error refuses it, surfaced as this
 	// method's failure. A nil guard, or a nil return, initializes as before.
 	if repo.GuardInit != nil {
-		if err := repo.GuardInit(); err != nil {
-			return err
+		if gerr := repo.GuardInit(); gerr != nil {
+			var rerr *resticError
+			if errors.As(err, &rerr) && rerr.stderr != "" {
+				return fmt.Errorf("%w (restic said: %s)", gerr, rerr.stderr)
+			}
+			return gerr
 		}
 	}
 
@@ -104,18 +121,6 @@ func (r *Restic) EnsureRepo(ctx context.Context, repo Repo) error {
 		return fmt.Errorf("engine: init repository: %w", err)
 	}
 	return nil
-}
-
-// looksUninitialized reports whether stderr from `restic cat config`
-// indicates the repository has simply never been initialized, as opposed to
-// some other failure (wrong password, unreachable backend, corrupt repo)
-// that EnsureRepo must surface rather than paper over with a fresh init.
-func looksUninitialized(stderr string) bool {
-	s := strings.ToLower(stderr)
-	return strings.Contains(s, "does not exist") ||
-		strings.Contains(s, "unable to open config file") ||
-		strings.Contains(s, "no repository found") ||
-		strings.Contains(s, "repository not found")
 }
 
 func (r *Restic) Backup(ctx context.Context, req BackupRequest) (BackupResult, error) {
@@ -139,6 +144,9 @@ func (r *Restic) Backup(ctx context.Context, req BackupRequest) (BackupResult, e
 
 	var stdin io.Reader
 	if req.Stdin != nil {
+		// A stdin backup cannot be run twice, because its dump is already
+		// partly read, so it waits for a lock on its one attempt.
+		args = withRetryLock(args)
 		args = append(args, "--stdin")
 		if req.StdinFilename != "" {
 			args = append(args, "--stdin-filename", req.StdinFilename)
@@ -407,11 +415,17 @@ type runResult struct {
 // message includes the restic subcommand, its exit code, and the head of
 // stderr, truncated to a cap; it never includes the repository password, which restic
 // only ever receives via a 0600 temp file, not argv and not a log line.
+//
+// It matches the engine's sentinel errors by restic's documented exit codes
+// (10 no repository, 11 locked, 12 wrong password), and, when the context
+// ended while the command ran, it also unwraps to the context's error, so a
+// command stopped by a cancel or a timeout reports that and not "signal".
 type resticError struct {
 	command  string
 	exitCode int
 	stderr   string
 	cause    error
+	ctxErr   error
 }
 
 func (e *resticError) Error() string {
@@ -421,13 +435,74 @@ func (e *resticError) Error() string {
 	return fmt.Sprintf("restic %s: exit %d: %s", e.command, e.exitCode, e.stderr)
 }
 
-func (e *resticError) Unwrap() error { return e.cause }
+func (e *resticError) Unwrap() []error {
+	if e.ctxErr != nil {
+		return []error{e.cause, e.ctxErr}
+	}
+	return []error{e.cause}
+}
+
+// Is reports whether target is the sentinel for this error's exit code.
+func (e *resticError) Is(target error) bool {
+	switch e.exitCode {
+	case 10:
+		return target == ErrNoRepository
+	case 11:
+		return target == ErrLocked
+	case 12:
+		return target == ErrWrongPassword
+	}
+	return false
+}
+
+// retryLockArg formats d the way restic reads a duration, with whole minutes
+// as "2m" and not Go's "2m0s".
+func retryLockArg(d time.Duration) string {
+	if d > 0 && d%time.Minute == 0 {
+		return strconv.Itoa(int(d/time.Minute)) + "m"
+	}
+	return d.String()
+}
+
+// withRetryLock returns args with restic's --retry-lock set right after the
+// subcommand, so the command waits for a lock held by another process.
+func withRetryLock(args []string) []string {
+	out := make([]string, 0, len(args)+2)
+	out = append(out, args[0], "--retry-lock", retryLockArg(retryLockWait))
+	return append(out, args[1:]...)
+}
 
 // run executes `restic <args...>` against repo. stdin, if non-nil, is piped
 // to the child's standard input (used for streamed backups). Stdout and
 // stderr are captured separately; a non-zero exit produces a *resticError
 // carrying the exit code and the head of stderr, truncated to a cap.
+//
+// When the command finds the repository locked (exit 11) and its context is
+// still alive, run clears stale locks with a plain `restic unlock` and runs
+// the command once more, this time waiting for the lock. A plain unlock
+// removes only locks restic itself calls stale: older than 30 minutes, or made
+// on this host by a process that is gone. It never takes a live lock, and
+// ballast never passes --remove-all. A command with stdin is never run twice,
+// because its input is already partly read.
 func (r *Restic) run(ctx context.Context, repo Repo, stdin io.Reader, args ...string) (runResult, error) {
+	res, err := r.runOnce(ctx, repo, stdin, args)
+	if stdin != nil || ctx.Err() != nil || !errors.Is(err, ErrLocked) {
+		return res, err
+	}
+
+	if _, uerr := r.runOnce(ctx, repo, nil, []string{"unlock"}); uerr != nil {
+		slog.Warn("restic unlock after a locked repository failed, retrying the command anyway", "error", uerr)
+	}
+	if ctx.Err() != nil {
+		return res, err
+	}
+	return r.runOnce(ctx, repo, nil, withRetryLock(args))
+}
+
+// runOnce starts one restic child and waits for it. A cancelled context sends
+// the child SIGTERM, so restic removes its own lock, and kills it only after
+// termGrace.
+func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, args []string) (runResult, error) {
 	env, cleanup, err := r.childEnv(repo)
 	if err != nil {
 		return runResult{}, err
@@ -435,6 +510,8 @@ func (r *Restic) run(ctx context.Context, repo Repo, stdin io.Reader, args ...st
 	defer cleanup()
 
 	cmd := exec.CommandContext(ctx, r.binary, args...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = termGrace
 	cmd.Env = env
 	if stdin != nil {
 		cmd.Stdin = stdin
@@ -462,6 +539,7 @@ func (r *Restic) run(ctx context.Context, repo Repo, stdin io.Reader, args ...st
 		exitCode: exitCode,
 		stderr:   truncateOutput(res.Stderr, maxStderrInError),
 		cause:    runErr,
+		ctxErr:   ctx.Err(),
 	}
 }
 

@@ -24,7 +24,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 )
@@ -47,9 +46,7 @@ func repoInitialized(repoDir string) bool {
 // TestEnsureRepoGuard exercises both branches of EnsureRepo's auto-init guard
 // against a real restic binary.
 func TestEnsureRepoGuard(t *testing.T) {
-	if _, err := exec.LookPath("restic"); err != nil {
-		t.Skip("restic not found on PATH; run via test/integration/run-ensurerepo-guard.sh")
-	}
+	requireRestic(t)
 
 	ctx := context.Background()
 	r := NewRestic("")

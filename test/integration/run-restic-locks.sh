@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 techgaud
+#
+# Restic processes and locks against real restic: proves that a cancelled
+# ballast command leaves no lock (a paths backup, a stdin backup, a restore and
+# a prune), that a lock a killed prune left is cleared by the next commands,
+# that a command which runs into a live lock waits for it, and that a lock
+# another host made a moment ago is never taken.
+#
+# Like run-verify-partial.sh this is deliberately NOT a Docker-container
+# itest: internal/engine/restic_lock_itest_test.go (build tag "integration")
+# holds the TestRealResticLock* tests, which need a restic binary and nothing
+# else, no Docker socket and no network beyond fetching restic. The script runs
+# them inside a throwaway container (golang:1.26.12 plus the same
+# checksum-pinned restic the Dockerfile ships), uses `go test -json`, and fails
+# unless every named test reports pass, so a test that was skipped or never ran
+# cannot read as green.
+#
+# The container gets CAP_SYS_ADMIN, in its own namespaces, for one reason: the
+# foreign-lock test starts a restic process under a different hostname (a
+# fresh UTS namespace) so the lock it leaves is, to this machine, another
+# host's. It mounts nothing but the source (read-only) and a Go cache volume,
+# and never touches the Docker socket, another container, network or image.
+# Test data lives on a tmpfs inside the container.
+#
+# The only Docker object it creates is the runner container
+# "ballast-itest-restic-locks-runner", removed whether the tests pass or not.
+#
+# Usage: test/integration/run-restic-locks.sh
+
+set -euo pipefail
+
+HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$HARNESS_DIR/../.." && pwd)"
+
+RUNNER=ballast-itest-restic-locks-runner
+
+# The restic release and checksum the production Dockerfile pins, read from it
+# here so the two cannot drift apart. An empty read stops the run.
+dockerfile_arg() {
+  sed -n "s/^ARG $1=//p" "$REPO_ROOT/Dockerfile" | head -n 1
+}
+RESTIC_VERSION="$(dockerfile_arg RESTIC_VERSION)"
+RESTIC_SHA256="$(dockerfile_arg RESTIC_SHA256)"
+if [ -z "$RESTIC_VERSION" ] || [ -z "$RESTIC_SHA256" ]; then
+  echo "FAIL: could not read RESTIC_VERSION and RESTIC_SHA256 from $REPO_ROOT/Dockerfile" >&2
+  exit 1
+fi
+
+# Every test this scenario must see pass.
+REQUIRED_TESTS="TestRealResticLockCancelPathsBackup TestRealResticLockCancelStdinBackup TestRealResticLockCancelRestore TestRealResticLockCancelPrune TestRealResticLockKilledPruneIsCleared TestRealResticLockForeignFreshLockSurvives TestRealResticLockWaitsForLiveLock"
+
+log() { printf '\n=== %s ===\n' "$1"; }
+
+cleanup() {
+  log "cleanup"
+  docker rm -f "$RUNNER" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+log "running the TestRealResticLock* tests in a throwaway golang:1.26.12 + restic container"
+docker run --rm --name "$RUNNER" \
+  --label autogatus.enable=false --memory 4g --memory-swap 4g \
+  --label "org.techgaud.oc-hold=${OC_HOLD:-none}" \
+  --cap-add SYS_ADMIN \
+  --tmpfs /scratch:rw,exec,size=2g \
+  -e RESTIC_VERSION="$RESTIC_VERSION" \
+  -e RESTIC_SHA256="$RESTIC_SHA256" \
+  -e REQUIRED_TESTS="$REQUIRED_TESTS" \
+  -e TMPDIR=/scratch \
+  -e GOCACHE=/gocache/build12612 -e GOMODCACHE=/gocache/mod -e GOTOOLCHAIN=local \
+  -e GOPRIVATE='github.com/tagwright/*' -e GOFLAGS=-buildvcs=false \
+  -v ballast-go-target:/gocache \
+  -v "$REPO_ROOT":/src:ro \
+  -w /build \
+  golang:1.26.12 \
+  bash -euo pipefail -c '
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends bzip2 ca-certificates wget >/dev/null
+    wget -q -O /scratch/restic.bz2 "https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_amd64.bz2"
+    echo "${RESTIC_SHA256}  /scratch/restic.bz2" | sha256sum -c -
+    bunzip2 /scratch/restic.bz2
+    mv /scratch/restic /usr/local/bin/restic
+    chmod +x /usr/local/bin/restic
+    restic version
+
+    mkdir -p /build && cp -r /src /build/src
+    cd /build/src
+    out=/scratch/restic-locks.json
+    rc=0
+    go test -tags integration ./internal/engine/ -run "^TestRealResticLock" -count=1 -timeout 240s -json | tee "$out" >/dev/null || rc=$?
+    # Human-readable view of the run.
+    grep -o "\"Output\":\"[^\"]*\"" "$out" | sed "s/^\"Output\":\"//; s/\"$//" | sed "s/\\\\n/\n/g; s/\\\\t/\t/g" || true
+    if [ "$rc" -ne 0 ]; then
+      echo "FAIL: go test exited $rc" >&2
+      exit 1
+    fi
+    for name in $REQUIRED_TESTS; do
+      if ! grep -q "\"Action\":\"pass\".*\"Test\":\"${name}\"" "$out"; then
+        echo "FAIL: ${name} did not report pass (skipped, failed or never ran)" >&2
+        exit 1
+      fi
+      echo "pass: ${name}"
+    done
+  '
+
+echo "PASS: restic processes and locks against real restic"
+
+log "done"

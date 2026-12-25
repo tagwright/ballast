@@ -100,9 +100,7 @@ func snapshotIDsByTag(t *testing.T, ctx context.Context, r *Restic, repo Repo) m
 // days (today, yesterday, the day before), with only the LATER of the two
 // same-day snapshots surviving from that middle day.
 func TestForgetKeepDailyTimeBased(t *testing.T) {
-	if _, err := exec.LookPath("restic"); err != nil {
-		t.Skip("restic not found on PATH; run via test/integration/run-retention-time.sh")
-	}
+	requireRestic(t)
 
 	// Pin every restic subprocess's day-bucket evaluation to UTC (both the
 	// seeded --time backups above and Forget's own daily-bucket evaluation
