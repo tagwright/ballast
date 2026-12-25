@@ -63,6 +63,11 @@ type Config struct {
 	// "@every <dur>" schedules are never splayed regardless of this setting.
 	Splay *bool
 
+	// OnDrop, when set, is told of a job the scheduler has stopped running
+	// because its schedule has no next time. It is called with the Scheduler
+	// locked, so it must return at once and not call the Scheduler.
+	OnDrop func(Job)
+
 	// Logger receives the scheduler's own warnings and errors. Defaults to
 	// slog.Default() when nil.
 	Logger *slog.Logger
@@ -97,7 +102,8 @@ type Scheduler struct {
 	sem  chan struct{}
 	wg   sync.WaitGroup
 
-	log *slog.Logger
+	onDrop func(Job)
+	log    *slog.Logger
 }
 
 // New builds a Scheduler from cfg, parsing its splay window once up front.
@@ -138,6 +144,7 @@ func New(cfg Config) (*Scheduler, error) {
 		now:         time.Now,
 		wake:        make(chan struct{}, 1),
 		sem:         make(chan struct{}, concurrency),
+		onDrop:      cfg.OnDrop,
 		log:         log,
 	}, nil
 }
@@ -152,6 +159,13 @@ func (s *Scheduler) SetClock(now func() time.Time) {
 	s.mu.Lock()
 	s.now = now
 	s.mu.Unlock()
+}
+
+// Check reports the error Add would return for a job on expr, without adding
+// one.
+func (s *Scheduler) Check(expr string) error {
+	_, err := Parse("", expr, s.window, s.splay)
+	return err
 }
 
 // Add registers job, parsing its schedule and computing its first firing
@@ -308,6 +322,9 @@ func (s *Scheduler) advance(e *entry, from time.Time) bool {
 		s.log.Error("schedule: this schedule has no next run, so the job no longer runs. Change the schedule to bring it back",
 			"job", e.job.Name, "schedule", e.job.Schedule, "after", from)
 		delete(s.entries, e.job.Name)
+		if s.onDrop != nil {
+			s.onDrop(e.job)
+		}
 		return false
 	}
 	e.nextFire = next
