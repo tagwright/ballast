@@ -303,13 +303,27 @@ func (r *Restic) PlanForget(ctx context.Context, repo Repo, policy RetentionPoli
 // <id>...`. No --prune here: Prune is a separate, explicit step Ballast calls on
 // its own schedule.
 //
-// restic deletes none of them when one is already gone, as after a forget of
-// another host. So when it fails, the ones that are gone are left out and the
-// rest is tried again.
+// They go in groups of deleteAtOnce, and the first group that fails ends it.
 func (r *Restic) DeleteSnapshots(ctx context.Context, repo Repo, ids ...string) error {
 	if len(ids) == 0 || slices.Contains(ids, "") {
 		return errors.New("engine: delete snapshots: empty snapshot ID")
 	}
+	for group := range slices.Chunk(ids, deleteAtOnce) {
+		if err := r.deleteGroup(ctx, repo, group); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteAtOnce is how many IDs go on one command line. Linux ends one at 2 MiB,
+// which is about 30,000 of them.
+const deleteAtOnce = 1000
+
+// deleteGroup deletes snapshots with one command. restic deletes none of them
+// when one is already gone, as after a forget of another host. So when it fails,
+// the ones that are gone are left out and the rest is tried again.
+func (r *Restic) deleteGroup(ctx context.Context, repo Repo, ids []string) error {
 	for {
 		_, err := r.run(ctx, repo, nil, append([]string{"forget"}, ids...)...)
 		if err == nil {

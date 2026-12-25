@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -298,6 +299,64 @@ func TestDeleteSnapshots(t *testing.T) {
 				t.Errorf("calls = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// A command line has an end, and a repository whose snapshots were kept for a
+// year can hold more than fit on one. They go in groups, and a group with one that
+// is gone is tried again by itself.
+func TestDeleteManySnapshots(t *testing.T) {
+	const many = 30_500
+	ids := make([]string, many)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("%064x", i)
+	}
+	// The snapshot in the middle is gone, and the stand-in answers as restic does.
+	gone := ids[1500]
+	there, err := json.Marshal([]map[string]string{{"id": ids[1000]}, {"id": ids[1999]}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, calls := scriptRestic(t, "case \"$1 $*\" in\nforget*"+gone+"*) exit 1;;\nsnapshots*) echo '"+string(there)+"';;\nesac")
+	if err := NewRestic(bin).DeleteSnapshots(context.Background(), testRepo(), ids...); err != nil {
+		t.Fatalf("DeleteSnapshots of %d: %v", many, err)
+	}
+	var deletes []string
+	lists := 0
+	deleted := map[string]bool{}
+	for _, call := range calls() {
+		args := strings.Fields(call)
+		if args[0] == "snapshots" {
+			lists++
+			continue
+		}
+		deletes = append(deletes, fmt.Sprint(args[0], " ", len(args)-1))
+		if !slices.Contains(args, gone) {
+			for _, id := range args[1:] {
+				deleted[id] = true
+			}
+		}
+	}
+	// Of the second group the list has two left. The others go once each.
+	want := []string{"forget 1000", "forget 1000", "forget 2"}
+	for range 28 {
+		want = append(want, "forget 1000")
+	}
+	want = append(want, "forget 500")
+	if !slices.Equal(deletes, want) || lists != 1 {
+		t.Errorf("the deletes were %v and %d lists, want %v and one list", deletes, lists, want)
+	}
+	if got := len(deleted); got != many-998 {
+		t.Errorf("%d snapshots deleted, want %d", got, many-998)
+	}
+
+	// An error of a later group is returned, and no group after it is tried.
+	bin, calls = scriptRestic(t, "case \"$1 $*\" in\nforget*"+gone+"*) echo broken >&2; exit 1;;\nsnapshots*) echo '[{\"id\":\""+gone+"\"}]';;\nesac")
+	if err := NewRestic(bin).DeleteSnapshots(context.Background(), testRepo(), ids...); err == nil || !strings.Contains(err.Error(), "broken") {
+		t.Errorf("DeleteSnapshots = %v, want the error of restic", err)
+	}
+	if got := calls(); len(got) != 5 {
+		t.Errorf("%d calls, want the first group, and then a delete and a list, twice", len(got))
 	}
 }
 
