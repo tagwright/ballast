@@ -64,7 +64,8 @@ Field by field (see the schema for exact types and the null rules):
 - `started_at`, `finished_at`, `duration_ms` time the run. Timestamps are
   RFC 3339 UTC with a literal `Z`; durations are integer milliseconds.
 - `paths` are the host-visible filesystem paths backed up (empty for a
-  stream-only service). `bytes_added` and `files_new` are the engine's own
+  stream-only service). For a mount that is a symlink, that is the path of the
+  data behind it. `bytes_added` and `files_new` are the engine's own
   accounting; `bytes_processed` and `files_processed` are the totals scanned,
   `null` when no snapshot was produced.
 - `streams[]` is one entry per `stream.<id>` label, each with its own
@@ -76,7 +77,11 @@ Field by field (see the schema for exact types and the null rules):
   hook was not declared.
 - `stopped_for_backup` says whether `ballast.stop` stopped the workload for
   the filesystem pass. It is `false` for a container that was not running.
-- `retention` is the forget pass outcome, `null` when it did not run.
+- `retention` is the forget pass outcome, `null` when it did not run. It does
+  not run after a failed backup, and it is held when it could delete the wrong
+  snapshots: two streams share a file name, a retention label is negative, or
+  another host backs up to the same repository. A run can pass with it held. The
+  log and the run's notification say why.
 - `manifest` is the backup-time manifest handle (see below), `null` when none
   was recorded.
 - `exit` and `error` are the run's outcome. `exit` is `0` only when the run

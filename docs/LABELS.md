@@ -40,6 +40,9 @@ container starts, and once when the daemon itself starts:
   the global schedule. A global schedule that does not work falls back to
   `@daily`, and `prune_schedule` and `check_schedule` to `@weekly` and
   `@monthly`.
+- **Error**, when the labels put old snapshots at risk: two streams with one
+  file name, or a negative retention value. The service is still backed up, and
+  none of its old snapshots are deleted until the label is fixed.
 - **Warning**, when the service is backed up without all of what the labels or
   mounts ask for: an unrecognized label, a mount no `host_roots` entry covers,
   or a `ballast.volumes` token that matches nothing.
@@ -71,16 +74,16 @@ precedence between the two.
 | `exclude` | CSV of restic glob patterns | none | Paths to exclude from the backup. Mutually exclusive with `exclude.<n>`; setting both is a validation error. |
 | `exclude.<n>` | string, indexed (`exclude.0`, `exclude.1`, ...) | none | Escape hatch for a single exclude pattern that itself contains a comma. Ascending index order; mutually exclusive with `exclude`. |
 | `exclude-caches` | bool | `true` | Honors `CACHEDIR.TAG` to skip cache directories. |
-| `retention.last` | int | `0` (unset) | Keep the last N snapshots regardless of time bucket. |
+| `retention.last` | int | `0` (unset) | Keep the last N snapshots regardless of time bucket. A negative value here, or in any label down to `retention.yearly`, is not a rule. It raises an Error alert, and no old snapshots are deleted until it is fixed. |
 | `retention.hourly` | int | `0` (unset) | Keep N hourly snapshots. |
 | `retention.daily` | int | `0` (unset) | Keep N daily snapshots. |
 | `retention.weekly` | int | `0` (unset) | Keep N weekly snapshots. |
 | `retention.monthly` | int | `0` (unset) | Keep N monthly snapshots. |
 | `retention.yearly` | int | `0` (unset) | Keep N yearly snapshots. |
 | `retention.within` | string (restic duration, e.g. `30d`) | unset | Keep every snapshot within this duration of now, in addition to the bucketed rules above. |
-| `retention.keep-tags` | CSV | none | Snapshots carrying any of these tags are never forgotten. |
+| `retention.keep-tags` | CSV | none | Snapshots carrying any of these tags are never forgotten. On its own it adds to the global policy, see [Notes](#notes). |
 | `stream.<id>.command` | string, indexed by `<id>` | required if any `stream.<id>.*` label is set | Shell command run inside the service's container; its stdout is piped straight into the engine as one stdin snapshot entry. Requires `enable_exec: true` (or `BALLAST_ENABLE_EXEC=true`). |
-| `stream.<id>.filename` | string | `<id>` | Name the stream's snapshot entry is stored under. |
+| `stream.<id>.filename` | string | `<id>` | Name the stream's snapshot entry is stored under. Each stream of a service needs its own, because restic takes two dumps with one name for one series. Two streams with the same one raise an Error alert, and no old snapshots are deleted until one is renamed. Retention then thins out the dumps already saved under the shared name as one series, so copy any you need first. |
 | `stream.<id>.user` | string | container's default user | User the stream command runs as. |
 | `stream.<id>.timeout` | Go duration (e.g. `5m`) | `15m` | How long ballast waits for the stream to finish. Past that the run fails, and ballast deletes any snapshot made from the cut-off dump. The command itself may keep running in the container. |
 | `exec.pre` | string | unset (hook not run) | Command run inside the service's container before the backup starts. Requires `enable_exec: true`. |
@@ -91,7 +94,7 @@ precedence between the two.
 | `exec.post.user` | string | container's default user | User `exec.post` runs as. |
 | `stop` | bool | `false` | Stops the container for the duration of the filesystem backup, restarting it afterward. A container that is not running is backed up as it is and not started, and the run says so with a warning in the log and a Warning notification. Requires `enable_stop: true` (or `BALLAST_ENABLE_STOP=true`). Incompatible with any `stream.<id>.*` label on the same service (a stopped container can't run a stream command). |
 | `schedule` | cron expression or alias (e.g. `@daily`) | global `schedule` from `ballast.yml` (itself defaulting to `@daily`) | This service's own backup schedule. One that is not valid, or matches no date, raises an Error alert, and the service is backed up on the global schedule instead. |
-| `tags` | CSV | none | Extra tags appended to Ballast's own automatic tags on every snapshot for this service. |
+| `tags` | CSV | none | Extra tags on every snapshot of this service, beside Ballast's own: `ballast`, `service=<name>`, `project=<compose project>`, `fs` or `stream=<id>`, and `host_id=<id>`, the [identity](RECORDS.md#the-host-identity) of the host that made it. |
 | `notify.suppress` | bool | `false` | Mutes this service's alert-channel notifications: its backups, both success and failure, and its scheduled verifies. [Alerts about its labels](#alerts-about-labels) still come through. The Gatus-style telemetry/health push still runs, since it isn't an alert. |
 | `notify.on-success` | bool | `false` | Notifies this service's successful backups at Warning level instead of Info, so successes surface on channels configured to only forward warnings and errors. Failures already notify at Error and are unaffected. |
 | `verify` | bool | `false` | Bare opt-in: a service carrying any `verify.*` label (or a bare `verify`) has a backup-time manifest built for it, and can be checked with `ballast verify`. |
@@ -120,6 +123,31 @@ precedence between the two.
   default). The global `retention:` policy from `ballast.yml` only applies
   when a service sets *no* retention label at all. See the global-config
   format in [ballast.example.yml](../ballast.example.yml).
+- **`retention.keep-tags` alone is the exception.** It says what to keep and
+  not how long to keep the rest, so the global policy applies as well. Without
+  it, restic would delete every snapshot that lacks the tag, the newest
+  included.
+- **Use one destination path per host.** Two hosts that back up a service of the
+  same name to the same destination share one repository, and restic takes their
+  snapshots for one series. Give each host its own path in the destination's
+  `url`, such as `/repos/host-a` and `/repos/host-b`.
+- **What Ballast does when two hosts share a repository.** Both go on backing up,
+  and neither deletes old snapshots:
+  - A run fails when another host has saved a snapshot since this host's previous
+    run. The new snapshot is kept.
+  - A run passes with a Warning when another host's snapshot lies between this
+    host's own. Once that host no longer uses the repository, remove its tag with
+    `restic tag --remove host_id=<id>`, and retention goes on.
+  - A host that was rebuilt has a new identity. Its first run warns, and its
+    second is normal.
+  - Snapshots from before Ballast tagged them with a host are not checked, and
+    neither is a host that still runs such a version.
+- **A mount whose source is a symlink is backed up as the data behind it.** The
+  link's target is a path on the host, so Ballast looks for it through
+  `host_roots`. The snapshot then has the path of the data, not of the link. If
+  no `host_roots` entry covers the target, or it is not there, the run fails and
+  names the link and the target. The other mounts are still saved, and no old
+  snapshots are deleted.
 - **Streams and hooks are gated globally.** `enable_exec: true` (or
   `BALLAST_ENABLE_EXEC=true`) must be set in `ballast.yml`/env before any
   `stream.*` or `exec.*` label takes effect; without it, a service that sets

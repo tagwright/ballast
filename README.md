@@ -84,7 +84,13 @@ host-side path back to itself by default, so mounting it at the same path
 inside the Ballast container is what makes named-volume discovery work with
 zero configuration. See [ballast.example.yml](ballast.example.yml) if you
 also bind-mount host directories from outside the Docker volumes root. Those
-need an explicit `host_roots` entry.
+need an explicit `host_roots` entry, and so does the folder behind one that is a
+symlink.
+
+If you run Ballast on more than one host, give each host its own destination
+path. Two hosts that back up a service of the same name to one path share a
+repository. Ballast then keeps every snapshot, deletes no old ones, and fails
+the runs. See [docs/LABELS.md](docs/LABELS.md#notes).
 
 ## Releases
 
@@ -160,7 +166,8 @@ labels (`last`, `hourly`, `daily`, `weekly`, `monthly`, `yearly`, each a
 plain integer), plus `ballast.retention.within` (a restic duration, e.g.
 `30d`) and `ballast.retention.keep-tags`. A service that sets none of these
 falls back to the global `retention:` default in `ballast.yml` (or
-`daily=7,weekly=4,monthly=6` if that is unset too). See
+`daily=7,weekly=4,monthly=6` if that is unset too). `keep-tags` alone adds to
+that default. See
 [docs/LABELS.md](docs/LABELS.md) for the complete list.
 
 Secrets never live in the compose file or the labels. SOPS decrypts them at
