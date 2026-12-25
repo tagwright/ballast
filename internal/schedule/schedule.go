@@ -36,6 +36,10 @@ type NextFunc func(after time.Time) time.Time
 // ErrEmptySchedule is returned by Parse when given a blank expression.
 var ErrEmptySchedule = errors.New("schedule: expression is empty")
 
+// ErrNeverFires is returned by Parse for an expression that is valid cron but
+// matches no date, such as "0 3 31 4 *" (April has 30 days).
+var ErrNeverFires = errors.New("schedule: expression never fires")
+
 // Window is the local time-of-day range that @daily/@weekly/@monthly slots
 // are splayed across. Start and End are offsets from local midnight. End
 // may be numerically less than or equal to Start to express a window that
@@ -94,6 +98,8 @@ func parseClockTime(s string) (time.Duration, error) {
 // Descriptor option), landing each alias on its canonical, unsplayed
 // boundary (top of the hour, midnight, Sunday midnight, the 1st at
 // midnight) instead.
+//
+// A literal expression that matches no date is refused with ErrNeverFires.
 func Parse(name, expr string, window Window, splay bool) (NextFunc, error) {
 	expr = strings.TrimSpace(expr)
 	if expr == "" {
@@ -129,11 +135,19 @@ func splayOffset(name string, mod int64) int64 {
 
 // nextHourly splays across the hour: the firing minute is
 // hash(name) mod 60, stable per job.
+//
+// It counts elapsed time from the start of the current hour instead of
+// building a clock time, because the hour a clock change repeats has two
+// instants for each clock time and time.Date does not say which it returns.
+// So the result is never more than an hour away.
 func nextHourly(name string) NextFunc {
-	minute := int(splayOffset(name, 60))
+	minute := time.Duration(splayOffset(name, 60)) * time.Minute
 	return func(after time.Time) time.Time {
-		loc := after.Location()
-		candidate := time.Date(after.Year(), after.Month(), after.Day(), after.Hour(), minute, 0, 0, loc)
+		after = after.Round(0) // the slot is a wall clock time, so drop any monotonic reading
+		intoHour := time.Duration(after.Minute())*time.Minute +
+			time.Duration(after.Second())*time.Second +
+			time.Duration(after.Nanosecond())
+		candidate := after.Add(minute - intoHour)
 		if !candidate.After(after) {
 			candidate = candidate.Add(time.Hour)
 		}
@@ -149,17 +163,35 @@ func slotOffset(name string, window Window) time.Duration {
 	return window.Start + off
 }
 
-// nextDaily fires once per day at the job's splayed slot.
+// slotOn is the instant the local clock reads midnight plus slot on the given
+// date. The date normalizes as in time.Date, so day 32 is the next month. A
+// slot of 24 hours or more falls on the following day.
+//
+// On the day the clock skips that time, time.Date returns an instant on either
+// side of the gap, depending on the zone. slotOn always takes the later one, as
+// far past the gap as the slot was into it, so the slot stays on its own date
+// even in a zone that skips midnight.
+func slotOn(year int, month time.Month, day int, slot time.Duration, loc *time.Location) time.Time {
+	seconds := int(slot / time.Second)
+	want := time.Date(year, month, day, 0, 0, seconds, 0, time.UTC)
+	t := time.Date(year, month, day, 0, 0, seconds, 0, loc)
+	got := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), 0, time.UTC)
+	if got.Before(want) {
+		t = t.Add(want.Sub(got))
+	}
+	return t
+}
+
+// nextDaily fires once per date at the job's splayed slot.
 func nextDaily(name string, window Window) NextFunc {
 	slot := slotOffset(name, window)
 	return func(after time.Time) time.Time {
-		loc := after.Location()
-		day := time.Date(after.Year(), after.Month(), after.Day(), 0, 0, 0, 0, loc)
-		candidate := day.Add(slot)
-		if !candidate.After(after) {
-			candidate = candidate.Add(24 * time.Hour)
+		for n := 0; ; n++ {
+			candidate := slotOn(after.Year(), after.Month(), after.Day()+n, slot, after.Location())
+			if candidate.After(after) {
+				return candidate
+			}
 		}
-		return candidate
 	}
 }
 
@@ -169,15 +201,13 @@ func nextDaily(name string, window Window) NextFunc {
 func nextWeekly(name string, window Window) NextFunc {
 	slot := slotOffset(name, window)
 	return func(after time.Time) time.Time {
-		loc := after.Location()
-		day := time.Date(after.Year(), after.Month(), after.Day(), 0, 0, 0, 0, loc)
-		daysSinceMonday := (int(day.Weekday()) + 6) % 7
-		weekStart := day.AddDate(0, 0, -daysSinceMonday)
-		candidate := weekStart.Add(slot)
-		if !candidate.After(after) {
-			candidate = candidate.AddDate(0, 0, 7)
+		monday := after.Day() - (int(after.Weekday())+6)%7
+		for n := 0; ; n++ {
+			candidate := slotOn(after.Year(), after.Month(), monday+7*n, slot, after.Location())
+			if candidate.After(after) {
+				return candidate
+			}
 		}
-		return candidate
 	}
 }
 
@@ -187,12 +217,11 @@ func nextWeekly(name string, window Window) NextFunc {
 func nextMonthly(name string, window Window) NextFunc {
 	slot := slotOffset(name, window)
 	return func(after time.Time) time.Time {
-		loc := after.Location()
-		monthStart := time.Date(after.Year(), after.Month(), 1, 0, 0, 0, 0, loc)
-		candidate := monthStart.Add(slot)
-		if !candidate.After(after) {
-			candidate = monthStart.AddDate(0, 1, 0).Add(slot)
+		for n := 0; ; n++ {
+			candidate := slotOn(after.Year(), after.Month()+time.Month(n), 1, slot, after.Location())
+			if candidate.After(after) {
+				return candidate
+			}
 		}
-		return candidate
 	}
 }
