@@ -335,6 +335,14 @@ Categories, precisely:
 | Restic processes and locks: a lock left by a killed command | **Integration-proven (restic only)** | `TestRealResticLockKilledPruneIsCleared`: a prune killed with SIGKILL leaves its exclusive lock, and the next backup, snapshots and forget all succeed. |
 | Restic processes and locks: never taking a live lock | **Integration-proven (restic only)** | `TestRealResticLockForeignFreshLockSurvives`: a lock made a moment ago under another host name stays after ballast's forget runs a plain unlock and fails with the locked error. `TestRealResticLockWaitsForLiveLock`: a command that finds a lock held by a live restic waits for its release and succeeds. **Accepted gap**: the local repository only, so SIGTERM cleanup on S3 and SFTP backends is unproven, and the 30 minute staleness rule is restic's own and is not exercised. |
 | `EnsureRepo` treats only exit 10 as no repository | **Unit-tested (stand-in restic)** | `TestEnsureRepoAccessErrorDoesNotInit` (a 403 comes back with restic's text and starts neither the guard nor `init`), `TestEnsureRepoNoRepositoryInitializes`, `TestEnsureRepoGuardRefusalCarriesResticText`, `TestEnsureRepoWrongPasswordDoesNotInit`. |
+| A hook or a dump that never ends | **Unit-tested (real client on a stand-in engine socket, stand-in restic)** | `internal/orchestrator/interrupt_test.go`: `TestExecTimeoutEndsTheRun` (a silent and a noisy pre-hook and stream each end the run at their timeout, with exit 1 and an error in the record), `TestHungHookFreesTheWorkerSlot` (the next service is backed up with concurrency 1). `internal/execout/execout_test.go`: `TestCopyVerdict`, `TestCopyEndsWithItsContext`, `TestCloseDrainsAPlainReader`. **Not proven**: a real engine, and that the command in the container ends, which ballast cannot make it do. |
+| A cut-off dump is never kept as a good one | **Unit-tested (real client on a stand-in engine socket, stand-in restic)** | `TestCutDumpSnapshotIsDeleted` (a timeout and a cancel each fail the run and forget the snapshot restic made, and a delete that fails is named in the error), `TestUnreadDumpIsAFailedDump` (the engine reports success on a dump it did not read to its end), `TestStdinBackupNeedsTheWholeDump`. **Accepted gap**: an attach connection that drops while the dump is still running looks like the dump's normal end, and ballast keeps the snapshot. |
+| The engine fails while a dump is running | **Unit-tested (stand-in restic)** | `TestStreamEngineFailsFirst` (a silent and a noisy dump: the run ends in seconds and the record holds the engine's text), `TestStdinBackupEndsWithItsChild`. Run under the race detector, since the copy of the dump is still in its read at that point. |
+| A hung command in a throwaway verify container | **Unit-tested** | `TestStreamRestoreHungCommand`: a hung probe is `probe_timeout`, a hung import `restore_timeout`, a cancel `cancelled`, and everything created is torn down. |
+| `exec.post` after a cancel | **Unit-tested** | `TestCancelStillRunsThePostHook`: the hook runs, and one that hangs is given up on at its own timeout. |
+| `ballast.stop`: the container is started again | **Unit-tested** | `TestStoppedContainerIsAlwaysStarted` (a cancel during the stop, a stop that fails, a later panic), `TestCancelSeesTheStopThrough`, `TestCancelEndsTheManifestPass` (hashing stops in the middle of a file), `TestRunBackupSteps_FailedRestartSurfaces`. |
+| `ballast.stop` on a container that is not running | **Unit-tested** | `TestStopLeavesAStoppedContainerAlone` (exited, created and dead: no stop and no start), `TestInspectFailureFailsBeforeTheStop`. |
+| An interrupted command | **Unit-tested (real binary, stand-in engine socket and restic)** | `internal/cli/interrupt_test.go`: `TestInterruptedBackupStartsTheContainer` (SIGINT and SIGTERM: the container is started and the exit code is 1), `TestSecondSignalKills`, `TestDaemonStopsOnSignal`. |
 | Partial-restore verify on the shipped image (`run-verify-live.sh`) | **Compile-only (first run pending)** | The scenario is written, passes `bash -n` and shellcheck, and is in `run-all.sh`, but it has not run: it needs the live Docker socket, which the self-hosted runner supplies after the push. Until that run is green nothing here counts as integration-proven. It asserts a pass with the partial `dataset` and one `restored.items` for `verify.include-newest`, `inconclusive` with a non-zero exit for a pattern that matches nothing, and the full-restore record with neither label. |
 
 ## Bugs found and fixed
@@ -580,8 +588,9 @@ The scripts bind-mount the dind's own socket, never the host's.
   but no itest gives `exec.post` itself a *failing* command, so
   `orchestrator.RunBackup`'s doc-commented claim that a non-zero
   `exec.post` only warns (rather than failing the command or the outcome
-  report) rests on reading the code, not on an assertion. `exec.pre`/
-  `exec.post`'s `.timeout` and `.user` sub-labels are also unexercised.
+  report) rests on reading the code, not on an assertion. The `.timeout`
+  sub-labels are proven against a stand-in engine only, and `.user` is
+  unexercised.
 - **`ballast.stop`'s concurrent-write race and SIGKILL-after-timeout
   path.** `run-stop.sh` proves the container is genuinely stopped (a real
   `docker events` `die`) and restarted (`start`, a fresh `State.StartedAt`)

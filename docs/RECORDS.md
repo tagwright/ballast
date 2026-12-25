@@ -69,11 +69,13 @@ Field by field (see the schema for exact types and the null rules):
   `null` when no snapshot was produced.
 - `streams[]` is one entry per `stream.<id>` label, each with its own
   `bytes`, `exit`, `duration_ms`, and `error`, because a stream can fail
-  while the filesystem pass succeeds.
+  while the filesystem pass succeeds. `exit` is `1` for a dump that has no exit
+  code of its own, because it ran past its timeout, the run was cancelled, or
+  the engine failed first.
 - `hooks.pre` and `hooks.post` are the exec-hook outcomes, `null` when the
   hook was not declared.
 - `stopped_for_backup` says whether `ballast.stop` stopped the workload for
-  the filesystem pass.
+  the filesystem pass. It is `false` for a container that was not running.
 - `retention` is the forget pass outcome, `null` when it did not run.
 - `manifest` is the backup-time manifest handle (see below), `null` when none
   was recorded.

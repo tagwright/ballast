@@ -53,14 +53,14 @@ precedence between the two.
 | `stream.<id>.command` | string, indexed by `<id>` | required if any `stream.<id>.*` label is set | Shell command run inside the service's container; its stdout is piped straight into the engine as one stdin snapshot entry. Requires `enable_exec: true` (or `BALLAST_ENABLE_EXEC=true`). |
 | `stream.<id>.filename` | string | `<id>` | Name the stream's snapshot entry is stored under. |
 | `stream.<id>.user` | string | container's default user | User the stream command runs as. |
-| `stream.<id>.timeout` | Go duration (e.g. `5m`) | `15m` | How long the stream command may run before it's killed. |
+| `stream.<id>.timeout` | Go duration (e.g. `5m`) | `15m` | How long ballast waits for the stream to finish. Past that the run fails, and ballast deletes any snapshot made from the cut-off dump. The command itself may keep running in the container. |
 | `exec.pre` | string | unset (hook not run) | Command run inside the service's container before the backup starts. Requires `enable_exec: true`. |
-| `exec.pre.timeout` | Go duration | `5m` | Timeout for `exec.pre`. |
+| `exec.pre.timeout` | Go duration | `5m` | How long ballast waits for `exec.pre`. Past that the run fails. The command itself may keep running in the container. |
 | `exec.pre.user` | string | container's default user | User `exec.pre` runs as. |
-| `exec.post` | string | unset (hook not run) | Command run inside the service's container after the backup finishes. Requires `enable_exec: true`. |
-| `exec.post.timeout` | Go duration | `5m` | Timeout for `exec.post`. |
+| `exec.post` | string | unset (hook not run) | Command run inside the service's container after the backup finishes, fails or is cancelled. Requires `enable_exec: true`. |
+| `exec.post.timeout` | Go duration | `5m` | How long ballast waits for `exec.post`. Past that it logs a warning, and the run does not fail for it. The command itself may keep running in the container. |
 | `exec.post.user` | string | container's default user | User `exec.post` runs as. |
-| `stop` | bool | `false` | Stops the container for the duration of the filesystem backup, restarting it afterward. Requires `enable_stop: true` (or `BALLAST_ENABLE_STOP=true`). Incompatible with any `stream.<id>.*` label on the same service (a stopped container can't run a stream command). |
+| `stop` | bool | `false` | Stops the container for the duration of the filesystem backup, restarting it afterward. A container that is not running is left as it is. Requires `enable_stop: true` (or `BALLAST_ENABLE_STOP=true`). Incompatible with any `stream.<id>.*` label on the same service (a stopped container can't run a stream command). |
 | `schedule` | cron expression or alias (e.g. `@daily`) | global `schedule` from `ballast.yml` (itself defaulting to `@daily`) | This service's own backup schedule. |
 | `tags` | CSV | none | Extra tags appended to Ballast's own automatic tags on every snapshot for this service. |
 | `notify.suppress` | bool | `false` | Mutes this service's alert-channel notifications (both success and failure). The Gatus-style telemetry/health push still runs, since it isn't an alert. |
