@@ -4,9 +4,6 @@
 package cli
 
 import (
-	"os/signal"
-	"syscall"
-
 	"github.com/spf13/cobra"
 
 	"github.com/tagwright/ballast/internal/daemon"
@@ -15,9 +12,9 @@ import (
 // newDaemonCmd builds "ballast daemon", the long-running service. It is
 // the container's default command: daemon.Run does all of its own wiring
 // (config, secrets, notifier, runtime, engine, scheduler), so this command
-// only needs to build the logger, install a signal-driven context, and
-// call it. version is threaded through so the daemon can stamp run records
-// with ballast_version.
+// only needs to build the logger and call it with the command's context,
+// which Execute ends on SIGINT or SIGTERM. version is threaded through so the
+// daemon can stamp run records with ballast_version.
 func newDaemonCmd(version string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "daemon",
@@ -35,10 +32,7 @@ This is the container's default command.`,
 				return err
 			}
 
-			ctx, cancel := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
-			defer cancel()
-
-			return daemon.Run(ctx, cfgFile, version, logger)
+			return daemon.Run(cmd.Context(), cfgFile, version, logger)
 		},
 	}
 }

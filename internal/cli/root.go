@@ -32,9 +32,12 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -53,8 +56,17 @@ var (
 // Execute builds the command tree and runs it against os.Args. version is
 // the build-time version string (see cmd/ballast/main.go), reported by
 // both "ballast version" and the auto-generated "ballast --version" flag.
+//
+// Every command runs under a context that SIGINT or SIGTERM ends, so an
+// interrupted one cleans up first: restic removes its lock, a stopped
+// container is started again, a verify destroys its scratch. The handler goes
+// away with the first signal, so a second one kills the process at once.
 func Execute(version string) error {
-	return newRootCmd(version).Execute()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
+
+	return newRootCmd(version).ExecuteContext(ctx)
 }
 
 // newRootCmd builds the root "ballast" command and attaches every
