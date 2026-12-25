@@ -42,6 +42,10 @@ type Restic struct {
 	// binary is the path to the restic executable.
 	binary string
 
+	// Logger receives the driver's own warnings. NewRestic sets it to
+	// slog.Default().
+	Logger *slog.Logger
+
 	// versionOnce guards a single `restic version` invocation, whose parsed
 	// result is cached in version for the life of the driver. The version is
 	// provenance for the run record, not a hot path, so one lazy call is
@@ -56,7 +60,7 @@ func NewRestic(binary string) *Restic {
 	if binary == "" {
 		binary = "restic"
 	}
-	return &Restic{binary: binary}
+	return &Restic{binary: binary, Logger: slog.Default()}
 }
 
 // compile-time assertion that the driver satisfies the interface.
@@ -491,7 +495,7 @@ func (r *Restic) run(ctx context.Context, repo Repo, stdin io.Reader, args ...st
 	}
 
 	if _, uerr := r.runOnce(ctx, repo, nil, []string{"unlock"}); uerr != nil {
-		slog.Warn("restic unlock after a locked repository failed, retrying the command anyway", "error", uerr)
+		r.Logger.Warn("restic unlock after a locked repository failed, retrying the command anyway", "error", uerr)
 	}
 	if ctx.Err() != nil {
 		return res, err

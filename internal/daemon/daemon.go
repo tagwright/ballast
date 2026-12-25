@@ -115,9 +115,12 @@ func Run(ctx context.Context, configPath, version string, logger *slog.Logger) e
 		}
 	}()
 
+	eng := engine.NewRestic("")
+	eng.Logger = logger
+
 	return run(ctx, Deps{
 		Runtime:  rt,
-		Engine:   engine.NewRestic(""),
+		Engine:   eng,
 		Notifier: notifier,
 		Clock:    time.Now,
 		Config:   cfg,

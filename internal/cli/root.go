@@ -60,8 +60,16 @@ var (
 // Every command runs under a context that SIGINT or SIGTERM ends, so an
 // interrupted one cleans up first: restic removes its lock, a stopped
 // container is started again, a verify destroys its scratch. The handler goes
-// away with the first signal, so a second one kills the process at once.
+// away with the first signal, so a second one kills a command at once. The
+// daemon keeps its own, see newDaemonCmd.
+//
+// SIGHUP is caught and dropped. restic asks whether the process that made a
+// lock on this host name is still there by sending it SIGHUP, and after a hard
+// kill and a restart the id in an old lock can be ballast's own. It is caught
+// and not ignored, because children inherit an ignored signal.
 func Execute(version string) error {
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGHUP)
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	context.AfterFunc(ctx, stop)

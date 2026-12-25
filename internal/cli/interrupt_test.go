@@ -71,8 +71,11 @@ func (f *fakeEngineAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // runInterrupted builds the real binary, starts it against a fake engine API
 // and a restic whose backup command runs the shell script backup, and sends it
-// sigs, one second apart, once a backup or the daemon's event watch is under
-// way.
+// sigs, one second apart, once a backup is under way. With no backup script it
+// waits for the daemon's event watch instead. It passes the environment on, so
+// a test can set ballast's own variables, and BALLAST_TEST_LOCKED for a
+// repository that is locked until restic is told to wait and that an unlock
+// does not clear.
 func runInterrupted(t *testing.T, backup string, args []string, sigs ...os.Signal) (api *fakeEngineAPI, waitErr error, took time.Duration, output string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -91,7 +94,10 @@ func runInterrupted(t *testing.T, backup string, args []string, sigs ...os.Signa
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	started := filepath.Join(dir, "backup-started")
-	write("bin/restic", "#!/bin/sh\ncase \"$1\" in backup)\n: > '"+started+"'\n"+backup+"\n;;\nsnapshots) echo '[]';;\nesac\n", 0o755)
+	write("bin/restic", "#!/bin/sh\n"+`if [ -n "$BALLAST_TEST_LOCKED" ]; then
+case "$*" in unlock) exit 1;; *--retry-lock*) ;; *) exit 11;; esac
+fi
+`+"case \"$1\" in backup)\n: > '"+started+"'\n"+backup+"\n;;\nsnapshots) echo '[]';;\nesac\n", 0o755)
 	write("secrets/repo-master-key", "synthetic-test-master-for-hkdf-golden-vectors-01", 0o600)
 	cfg := write("ballast.yml", "destinations:\n  local: {url: /repos}\ndefault_destination: local\nenable_stop: true\n"+
 		"secrets_dir: "+filepath.Join(dir, "secrets")+"\nstate_dir: "+filepath.Join(dir, "state")+"\n", 0o644)
@@ -123,7 +129,7 @@ func runInterrupted(t *testing.T, backup string, args []string, sigs ...os.Signa
 	t.Cleanup(func() { _ = cmd.Process.Kill() })
 	underWay := func() bool {
 		_, err := os.Stat(started)
-		return err == nil || api.isWatched()
+		return err == nil || backup == "" && api.isWatched()
 	}
 	for deadline := time.Now().Add(20 * time.Second); !underWay(); time.Sleep(20 * time.Millisecond) {
 		if time.Now().After(deadline) {
@@ -196,8 +202,78 @@ func TestSecondSignalKills(t *testing.T) {
 
 // The daemon still ends cleanly, with exit 0, when it is told to stop.
 func TestDaemonStopsOnSignal(t *testing.T) {
-	_, err, _, out := runInterrupted(t, ":", []string{"daemon"}, syscall.SIGTERM)
+	_, err, _, out := runInterrupted(t, "", []string{"daemon"}, syscall.SIGTERM)
 	if err != nil {
 		t.Errorf("the daemon ended with %v, want exit 0:\n%s", err, out)
+	}
+}
+
+// slowCleanup is a restic that takes three seconds to end after a SIGTERM.
+const slowCleanup = "trap 'sleep 3; exit 130' TERM\nwhile :; do sleep 0.1; done"
+
+// A second and a third signal do not end the daemon while it cleans up. It
+// starts the container its backup had stopped, and exits 0.
+func TestRepeatedSignalLeavesTheDaemonItsCleanup(t *testing.T) {
+	t.Setenv("BALLAST_SCHEDULE", "@every 1s")
+	for _, sig := range []syscall.Signal{syscall.SIGINT, syscall.SIGTERM} {
+		t.Run(sig.String(), func(t *testing.T) {
+			api, err, took, out := runInterrupted(t, slowCleanup, []string{"daemon"}, sig, sig, sig)
+			if err != nil {
+				t.Errorf("the daemon ended with %v, want exit 0:\n%s", err, out)
+			}
+			if got, want := api.seen(), []string{"stop", "start"}; !reflect.DeepEqual(got, want) {
+				t.Errorf("engine saw %q, want %q", got, want)
+			}
+			if took < 2500*time.Millisecond {
+				t.Errorf("the daemon was gone after %v, so its cleanup did not outlast the signals", took)
+			}
+		})
+	}
+}
+
+// SIGHUP ends neither a command nor the daemon. restic sends it to the process
+// whose id is in a lock, which after a restart can be ballast.
+func TestHangupIsNotTheEnd(t *testing.T) {
+	t.Run("command", func(t *testing.T) {
+		api, err, _, out := runInterrupted(t, `sleep 2; echo '{"message_type":"summary","snapshot_id":"abcdef0123456789"}'`,
+			[]string{"backup", "app"}, syscall.SIGHUP)
+		if err != nil || !strings.Contains(out, "backup complete: app") {
+			t.Errorf("ballast ended with %v, want a finished backup:\n%s", err, out)
+		}
+		if got, want := api.seen(), []string{"stop", "start"}; !reflect.DeepEqual(got, want) {
+			t.Errorf("engine saw %q, want %q", got, want)
+		}
+	})
+	t.Run("daemon", func(t *testing.T) {
+		_, err, took, out := runInterrupted(t, "", []string{"daemon"}, syscall.SIGHUP, syscall.SIGTERM)
+		if err != nil || took < time.Second {
+			t.Errorf("the daemon ended with %v after %v, want exit 0 at the SIGTERM, 1s after the SIGHUP:\n%s", err, took, out)
+		}
+	})
+}
+
+// A warning from the restic driver is written the way log.format says, by a
+// command and by the daemon.
+func TestUnlockWarningUsesTheConfiguredLogger(t *testing.T) {
+	t.Setenv("BALLAST_TEST_LOCKED", "1")
+	t.Setenv("BALLAST_LOG_FORMAT", "json")
+	t.Setenv("BALLAST_SCHEDULE", "@every 1s")
+	for _, args := range [][]string{{"backup", "app"}, {"daemon"}} {
+		t.Run(args[0], func(t *testing.T) {
+			_, _, _, out := runInterrupted(t, "exec sleep 60", args, syscall.SIGTERM)
+			warned := 0
+			for _, line := range strings.Split(out, "\n") {
+				if !strings.Contains(line, "restic unlock after a locked repository failed") {
+					continue
+				}
+				warned++
+				if !strings.HasPrefix(line, "{") {
+					t.Errorf("with log.format json ballast wrote %q", line)
+				}
+			}
+			if warned == 0 {
+				t.Errorf("no warning about the failed unlock:\n%s", out)
+			}
+		})
 	}
 }

@@ -63,11 +63,14 @@ func buildCommonDeps(configPath string) (*commonDeps, error) {
 		return nil, fmt.Errorf("build runtime: %w", err)
 	}
 
+	eng := engine.NewRestic("")
+	eng.Logger = logger
+
 	return &commonDeps{
 		Config:   cfg,
 		Resolver: resolver,
 		Runtime:  rt,
-		Engine:   engine.NewRestic(""),
+		Engine:   eng,
 		Logger:   logger,
 	}, nil
 }

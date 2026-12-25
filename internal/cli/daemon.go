@@ -4,6 +4,10 @@
 package cli
 
 import (
+	"os"
+	"os/signal"
+	"syscall"
+
 	"github.com/spf13/cobra"
 
 	"github.com/tagwright/ballast/internal/daemon"
@@ -31,6 +35,12 @@ This is the container's default command.`,
 			if err != nil {
 				return err
 			}
+
+			// Execute stops listening at the first signal. The daemon goes on
+			// catching the ones after it, so that none of them ends it while
+			// it still has a stopped container to start. What limits its
+			// cleanup is the grace period of whoever is stopping it.
+			signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGTERM)
 
 			return daemon.Run(cmd.Context(), cfgFile, version, logger)
 		},
