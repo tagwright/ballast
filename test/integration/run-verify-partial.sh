@@ -57,6 +57,7 @@ trap cleanup EXIT
 log "running the TestRealResticPartial* tests in a throwaway golang:1.26.12 + restic container"
 docker run --rm --name "$RUNNER" \
   --label autogatus.enable=false --memory 4g --memory-swap 4g \
+  --label "org.techgaud.oc-hold=${OC_HOLD:-none}" \
   -e RESTIC_VERSION="$RESTIC_VERSION" \
   -e RESTIC_SHA256="$RESTIC_SHA256" \
   -e REQUIRED_TESTS="$REQUIRED_TESTS" \
