@@ -123,7 +123,7 @@ func TestParseRetentionEmptyString(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseRetentionPolicy: %v", err)
 	}
-	if !isZeroRetention(got) {
+	if !reflect.DeepEqual(got, engine.RetentionPolicy{}) {
 		t.Errorf("blank spec = %+v, want the zero policy", got)
 	}
 }

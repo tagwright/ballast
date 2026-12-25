@@ -20,12 +20,6 @@ import (
 // empty.
 const defaultRetentionSpec = "daily=7,weekly=4,monthly=6"
 
-// isZeroRetention reports whether p is the zero value of
-// engine.RetentionPolicy.
-func isZeroRetention(p engine.RetentionPolicy) bool {
-	return !hasKeepRule(p) && len(p.KeepTags) == 0
-}
-
 // hasKeepRule reports whether p keeps any snapshot for its age or its place in
 // the series. A policy that does not, and only names tags, has restic delete
 // every snapshot without such a tag, the newest included.
