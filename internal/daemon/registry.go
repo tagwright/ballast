@@ -5,8 +5,11 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/tagwright/courier"
@@ -25,13 +28,90 @@ type registry struct {
 	mu          sync.Mutex
 	byService   map[string]*discovery.BackupSpec
 	byContainer map[string]string
+
+	// said holds, for each container, the alerts that are out since it last
+	// started, so that listing it again does not repeat them.
+	said map[string]map[string]bool
+
+	// held counts, for each container, the running backups that may have
+	// stopped it (ballast.stop).
+	held map[string]int
+
+	// down holds the containers that were not running when last looked at.
+	down map[string]bool
 }
 
 func newRegistry() *registry {
 	return &registry{
 		byService:   make(map[string]*discovery.BackupSpec),
 		byContainer: make(map[string]string),
+		said:        make(map[string]map[string]bool),
+		held:        make(map[string]int),
+		down:        make(map[string]bool),
 	}
+}
+
+// owns reports whether containerID is registered for its service.
+func (r *registry) owns(containerID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.byContainer[containerID]
+	return ok
+}
+
+// containers returns the ID of every registered container.
+func (r *registry) containers() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Collect(maps.Keys(r.byContainer))
+}
+
+// firstTime reports whether this is the first time what is said about
+// containerID since it last started.
+func (r *registry) firstTime(containerID, what string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.said[containerID][what] {
+		return false
+	}
+	if r.said[containerID] == nil {
+		r.said[containerID] = make(map[string]bool)
+	}
+	r.said[containerID][what] = true
+	return true
+}
+
+// hold marks containerID as stopped by a running backup until release is
+// called.
+func (r *registry) hold(containerID string) (release func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.held[containerID]++
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.held[containerID]--; r.held[containerID] == 0 {
+			delete(r.held, containerID)
+		}
+	}
+}
+
+// setRunning records whether containerID is running. One that a backup has
+// stopped counts as running.
+func (r *registry) setRunning(containerID string, running bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if running || r.held[containerID] > 0 {
+		delete(r.down, containerID)
+	} else {
+		r.down[containerID] = true
+	}
+}
+
+func (r *registry) isHeld(containerID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.held[containerID] > 0
 }
 
 // specs returns a snapshot of every currently registered spec.
@@ -49,14 +129,32 @@ func (r *registry) specs() []*discovery.BackupSpec {
 // register adds or replaces spec's scheduled job. If a different container
 // already owns spec.Service, the new spec is rejected as a duplicate: the
 // existing registration is left in place, and the caller is expected to
-// alert.
-func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, spec *discovery.BackupSpec, log *slog.Logger, notifier *courier.Beacon) {
+// alert. The exception is a running container whose name a stopped one holds, as
+// when a leftover is listed first, or a host is still starting its containers
+// when the daemon lists them. The running one takes the name.
+//
+// A schedule label that does not work never costs the service its backup: it
+// runs on the global schedule instead, and an alert says so.
+func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, spec *discovery.BackupSpec, log *slog.Logger, notifier sender) {
 	r.mu.Lock()
+	if existing, ok := r.byService[spec.Service]; ok && existing.ContainerID != spec.ContainerID && r.down[existing.ContainerID] && !r.down[spec.ContainerID] {
+		r.mu.Unlock()
+		r.unregisterContainer(sched, existing.ContainerID)
+		log.Error("daemon: duplicate service name, the running container takes it from the stopped one",
+			"service", spec.Service, "container", spec.ContainerID, "stopped_container", existing.ContainerID)
+		notify(log, notifier, courier.LevelError, "Ballast: duplicate service name",
+			fmt.Sprintf("Two containers have the service name %q. The running one, %s, is backed up now. The stopped one, %s, is no longer backed up. Set ballast.name on one of them.",
+				spec.Service, spec.ContainerName, existing.ContainerName))
+		r.mu.Lock()
+	}
 	if existing, ok := r.byService[spec.Service]; ok && existing.ContainerID != spec.ContainerID {
 		r.mu.Unlock()
+		if !r.firstTime(spec.ContainerID, "duplicate") {
+			return
+		}
 		log.Error("daemon: duplicate service name, skipping",
 			"service", spec.Service, "container", spec.ContainerID, "existing_container", existing.ContainerID)
-		notify(notifier, courier.LevelError, "Ballast: duplicate service name",
+		notify(log, notifier, courier.LevelError, "Ballast: duplicate service name",
 			fmt.Sprintf("service %q on container %s conflicts with existing container %s; the new registration was skipped",
 				spec.Service, spec.ContainerID, existing.ContainerID))
 		return
@@ -65,20 +163,31 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 	r.byContainer[spec.ContainerID] = spec.Service
 	r.mu.Unlock()
 
-	cronExpr := spec.Schedule
-	if cronExpr == "" {
-		cronExpr = deps.Config.Schedule
-	}
-
-	err := sched.Add(schedule.Job{
+	job := schedule.Job{
 		Name:     spec.Service,
-		Schedule: cronExpr,
+		Schedule: spec.Schedule,
 		Run: func(ctx context.Context) {
+			if spec.Stop {
+				defer r.hold(spec.ContainerID)()
+			}
 			if err := orchestrator.RunBackup(ctx, spec, deps); err != nil {
 				log.Error("daemon: backup run failed", "service", spec.Service, "error", err)
 			}
 		},
-	})
+	}
+	if job.Schedule == "" {
+		job.Schedule = deps.Config.Schedule
+	}
+	err := sched.Add(job)
+	if err != nil && spec.Schedule != "" {
+		log.Error("daemon: the service's schedule does not work, using the global one",
+			"service", spec.Service, "schedule", spec.Schedule, "using", deps.Config.Schedule, "error", err)
+		notify(log, notifier, courier.LevelError, "Ballast: bad schedule",
+			fmt.Sprintf("service %s: ballast.schedule %q %s. The service is backed up on the global schedule %q until the label is fixed.",
+				spec.Service, spec.Schedule, scheduleProblem(err), deps.Config.Schedule))
+		job.Schedule = deps.Config.Schedule
+		err = sched.Add(job)
+	}
 	if err != nil {
 		log.Error("daemon: schedule job failed", "service", spec.Service, "error", err)
 	}
@@ -86,7 +195,7 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 	// A service may also carry an optional local verify.schedule, registered as
 	// its own lower-priority job. Billet drives verify fleet-wide instead, so
 	// this is only ever added when the operator explicitly asked for it.
-	r.scheduleVerify(sched, deps, spec, log)
+	r.scheduleVerify(sched, deps, spec, log, notifier)
 }
 
 // unregisterContainer removes whatever service containerID owns, if any,
@@ -100,9 +209,12 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 // The caller logs on a non-empty result: a service dropping out of the
 // schedule is exactly the kind of state change an operator watching the
 // daemon's logs needs to see, matching register's own logging on the way
-// in.
+// in. Either way, what was said about the container is forgotten, so its next
+// start says it again.
 func (r *registry) unregisterContainer(sched *schedule.Scheduler, containerID string) string {
 	r.mu.Lock()
+	delete(r.said, containerID)
+	delete(r.down, containerID)
 	service, ok := r.byContainer[containerID]
 	if ok {
 		delete(r.byContainer, containerID)
@@ -123,15 +235,10 @@ func (r *registry) unregisterContainer(sched *schedule.Scheduler, containerID st
 	return service
 }
 
-// notify sends a Notification through notifier, tolerating a nil notifier
-// (a no-op) since not every daemon deployment configures alerting.
-func notify(notifier *courier.Beacon, level courier.Level, title, body string) {
-	if notifier == nil {
-		return
+// scheduleProblem says in plain words why the scheduler refused a schedule.
+func scheduleProblem(err error) string {
+	if errors.Is(err, schedule.ErrNeverFires) {
+		return "matches no date"
 	}
-	_ = notifier.Notify(context.Background(), courier.Notification{
-		Title: title,
-		Body:  body,
-		Level: level,
-	})
+	return "is not a valid schedule"
 }

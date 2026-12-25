@@ -6,12 +6,20 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/tagwright/core/runtime"
+	"github.com/tagwright/core/runtime/runtimetest"
 	"github.com/tagwright/courier"
 
 	"github.com/tagwright/ballast/internal/config"
@@ -34,11 +42,19 @@ import (
 type maintCapture struct {
 	mu   sync.Mutex
 	sent []courier.Notification
+	hold chan struct{} // when set, a send waits until it is closed or given up on
 }
 
 func (c *maintCapture) Name() string { return "ballast-maint-capture" }
 
-func (c *maintCapture) Send(_ context.Context, n courier.Notification) error {
+func (c *maintCapture) Send(ctx context.Context, n courier.Notification) error {
+	if c.hold != nil {
+		select {
+		case <-c.hold:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.sent = append(c.sent, n)
@@ -49,6 +65,45 @@ func (c *maintCapture) notifications() []courier.Notification {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]courier.Notification(nil), c.sent...)
+}
+
+// alerts returns what the daemon itself raised, without the outcome reports of
+// the backups.
+func (c *maintCapture) alerts() []courier.Notification {
+	var out []courier.Notification
+	for _, n := range c.notifications() {
+		if strings.HasPrefix(n.Title, "Ballast:") {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// alert is one expected notification: its level, and text its title or body has
+// to hold.
+type alert struct {
+	level courier.Level
+	texts []string
+}
+
+// checkAlerts compares every alert so far with want, in order.
+func checkAlerts(t *testing.T, c *maintCapture, want ...alert) {
+	t.Helper()
+	got := c.alerts()
+	if len(got) != len(want) {
+		t.Errorf("%d alerts, want %d: %+v", len(got), len(want), got)
+		return
+	}
+	for i, w := range want {
+		if got[i].Level != w.level {
+			t.Errorf("alert %d is at level %v, want %v: %+v", i, got[i].Level, w.level, got[i])
+		}
+		for _, text := range w.texts {
+			if !strings.Contains(got[i].Title+"\n"+got[i].Body, text) {
+				t.Errorf("alert %d does not say %q: %+v", i, text, got[i])
+			}
+		}
+	}
 }
 
 // maintCaptures lets the globally registered backend factory hand the right
@@ -176,3 +231,404 @@ func TestScheduledCheckFailure_SurfacesToNotifier(t *testing.T) {
 		t.Errorf("check-failure notification (%q / %q) should name the check action", n.Title, n.Body)
 	}
 }
+
+// TestRun_BadScheduleFallsBack drives the daemon with each schedule that can be
+// wrong. The work it belongs to goes on, on the fallback, and one Error names
+// the value and the fallback. A bad verify schedule has no fallback.
+func TestRun_BadScheduleFallsBack(t *testing.T) {
+	enabled := map[string]string{"ballast.enable": "true"}
+	for _, tc := range []struct {
+		name    string
+		labels  map[string]string
+		set     func(*config.Config)
+		run     time.Duration
+		backups int
+		prunes  int
+		checks  int
+		want    []alert
+	}{
+		{
+			name:   "a mistyped label",
+			labels: map[string]string{"ballast.enable": "true", "ballast.schedule": "@dialy"},
+			run:    time.Hour, backups: 6,
+			want: []alert{{courier.LevelError, []string{"service app", `"@dialy" is not a valid schedule`, `"@every 10m"`}}},
+		},
+		{
+			name:   "a label that matches no date",
+			labels: map[string]string{"ballast.enable": "true", "ballast.schedule": "0 3 31 4 *"},
+			run:    time.Hour, backups: 6,
+			want: []alert{{courier.LevelError, []string{"service app", `"0 3 31 4 *" matches no date`, `"@every 10m"`}}},
+		},
+		{
+			name:   "a global schedule with the quotes left in",
+			labels: enabled,
+			set:    func(c *config.Config) { c.Schedule = `"@hourly"` },
+			run:    25 * time.Hour, backups: 1, prunes: 1,
+			want: []alert{{courier.LevelError, []string{`"\"@hourly\"" is not a valid schedule`, `"@daily"`, "BALLAST_SCHEDULE"}}},
+		},
+		{
+			name:   "both the label and the global schedule",
+			labels: map[string]string{"ballast.enable": "true", "ballast.schedule": "@dialy"},
+			set:    func(c *config.Config) { c.Schedule = "0 0 30 2 *" },
+			run:    25 * time.Hour, backups: 1, prunes: 1,
+			want: []alert{
+				{courier.LevelError, []string{`"0 0 30 2 *" matches no date`, `"@daily"`}},
+				{courier.LevelError, []string{"service app", `"@dialy"`, `"@daily"`}},
+			},
+		},
+		{
+			name:   "prune",
+			labels: enabled,
+			set:    func(c *config.Config) { c.Schedule = "@every 900h"; c.PruneSchedule = "weekly" },
+			run:    8 * 24 * time.Hour, prunes: 2, // Sundays, from Saturday January 1
+			want: []alert{{courier.LevelError, []string{`"weekly" is not a valid schedule`, `"@weekly"`, "BALLAST_PRUNE_SCHEDULE"}}},
+		},
+		{
+			name:   "check",
+			labels: enabled,
+			set:    func(c *config.Config) { c.Schedule = "@every 900h"; c.CheckSchedule = "monthly" },
+			run:    32 * 24 * time.Hour, prunes: 5, checks: 1,
+			want: []alert{{courier.LevelError, []string{`"monthly" is not a valid schedule`, `"@monthly"`, "BALLAST_CHECK_SCHEDULE"}}},
+		},
+		{
+			name: "verify",
+			labels: map[string]string{"ballast.enable": "true", "ballast.verify.probe": "true",
+				"ballast.verify.schedule": "@nightly"},
+			run: time.Hour, backups: 6,
+			want: []alert{{courier.LevelError, []string{"service app", `ballast.verify.schedule "@nightly" is not a valid schedule`, "No scheduled verify runs"}}},
+		},
+		{
+			name:   "nothing wrong",
+			labels: map[string]string{"ballast.enable": "true", "ballast.schedule": "@every 20m"},
+			run:    time.Hour, backups: 3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				cfg := volumeConfig(stateDir, "@every 10m")
+				if tc.set != nil {
+					tc.set(cfg)
+				}
+				rt := runtimetest.New()
+				// The second service has no schedule of its own.
+				rt.Containers = []runtime.Container{volumeContainer("app", tc.labels), volumeContainer("plain", enabled)}
+				eng := &backupEngine{}
+				stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: discardLog(), Config: cfg})
+				time.Sleep(tc.run + time.Second)
+				synctest.Wait()
+
+				if n := eng.count("app"); n != tc.backups {
+					t.Errorf("app was backed up %d times, want %d", n, tc.backups)
+				}
+				// Both services, so two repositories, each time.
+				if _, prunes, checks := eng.totals(); prunes != 2*tc.prunes || checks != 2*tc.checks {
+					t.Errorf("%d prunes and %d checks, want %d and %d", prunes, checks, 2*tc.prunes, 2*tc.checks)
+				}
+				checkAlerts(t, sent, tc.want...)
+				if err := stop(); err != nil {
+					t.Error(err)
+				}
+			})
+		})
+	}
+}
+
+// TestRun_ScheduledVerifyAlerts runs a scheduled verify through the daemon for
+// every way it can end. Anything but a pass is one Error with the result, the
+// reason code and the reason, or with what kept it from running.
+func TestRun_ScheduledVerifyAlerts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		labels map[string]string // over a probe that fails
+		eng    *backupEngine
+		before func(t *testing.T, rt *scriptedRuntime, stateDir string)
+		run    time.Duration
+		want   []alert
+		never  string
+	}{
+		{
+			name: "fail",
+			want: []alert{{courier.LevelError, []string{"restore test failed", "app", "fail", "probe_failed", "probe exited 1"}}},
+		},
+		{
+			name: "inconclusive",
+			eng:  &backupEngine{snapshots: func() ([]engine.Snapshot, error) { return nil, nil }},
+			want: []alert{{courier.LevelError, []string{"restore test inconclusive", "app", "snapshot_missing", "no snapshots"}}},
+		},
+		{
+			name: "an engine error with credentials in it",
+			eng: &backupEngine{snapshots: func() ([]engine.Snapshot, error) {
+				return nil, errors.New(`Fatal: parse "https://backup:hun/ter2@rest.example.invalid:8000/": invalid port`)
+			}},
+			want:  []alert{{courier.LevelError, []string{"inconclusive", "other", "list snapshots", "rest.example.invalid", "invalid port"}}},
+			never: "ter2",
+		},
+		{
+			name: "a reason longer than a channel takes",
+			eng: &backupEngine{snapshots: func() ([]engine.Snapshot, error) {
+				return nil, errors.New("start " + strings.Repeat("é", 4000) + " END")
+			}},
+			want:  []alert{{courier.LevelError, []string{"inconclusive", "start", "cut short"}}},
+			never: "END",
+		},
+		{
+			name:   "its own timeout",
+			labels: map[string]string{"ballast.verify.timeout": "5m"},
+			eng:    &backupEngine{restore: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }},
+			run:    10 * time.Minute,
+			want:   []alert{{courier.LevelError, []string{"inconclusive", "restore_timeout", "deadline exceeded"}}},
+		},
+		{
+			name: "no container to look at",
+			before: func(t *testing.T, rt *scriptedRuntime, _ string) {
+				rt.inspect = func(string) error { return errors.New("engine is away") }
+			},
+			want: []alert{{courier.LevelError, []string{"did not run", "app", "engine is away"}}},
+		},
+		{
+			name:   "no repository to read",
+			labels: map[string]string{"ballast.repo": "gone"},
+			want:   []alert{{courier.LevelError, []string{"did not run", "app", `unknown destination "gone"`}}},
+		},
+		{
+			name:   "a record that cannot be written",
+			labels: map[string]string{"ballast.verify.probe": "true"},
+			before: func(t *testing.T, _ *scriptedRuntime, stateDir string) {
+				if err := os.WriteFile(filepath.Join(stateDir, "verifies"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: []alert{{courier.LevelError, []string{"app", "pass", "record could not be written", "not a directory"}}},
+		},
+		{name: "pass", labels: map[string]string{"ballast.verify.probe": "true"}},
+		{name: "muted", labels: map[string]string{"ballast.notify.suppress": "true"}},
+		{
+			name: "the daemon stops in the middle of it",
+			eng:  &backupEngine{restore: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				labels := map[string]string{"ballast.enable": "true", "ballast.schedule": "@every 900h",
+					"ballast.verify.probe": "exit 1", "ballast.verify.schedule": "@every 1h"}
+				maps.Copy(labels, tc.labels)
+				rt := newScriptedRuntime(volumeContainer("app", labels))
+				if tc.before != nil {
+					tc.before(t, rt, stateDir)
+				}
+				eng := tc.eng
+				if eng == nil {
+					eng = &backupEngine{}
+				}
+				stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: discardLog(),
+					Config: volumeConfig(stateDir, "@daily")})
+				time.Sleep(time.Hour + time.Second + tc.run)
+				synctest.Wait()
+				if err := stop(); err != nil {
+					t.Error(err)
+				}
+				checkAlerts(t, sent, tc.want...)
+				if tc.never != "" && strings.Contains(fmt.Sprint(sent.notifications()), tc.never) {
+					t.Errorf("a notification holds %q: %+v", tc.never, sent.notifications())
+				}
+				if records, _ := filepath.Glob(filepath.Join(stateDir, "verifies", "app", "*.json")); tc.want == nil && len(records) != 1 {
+					t.Errorf("%d verify records, want 1: no alert proves nothing if no verify ran", len(records))
+				}
+			})
+		})
+	}
+}
+
+// TestRun_LabelAlerts starts the daemon over one container for each thing that
+// can be wrong with its labels and mounts. Each is told once, at Error when the
+// service is not backed up and at Warning when it is.
+func TestRun_LabelAlerts(t *testing.T) {
+	outside := volumeContainer("app", map[string]string{"ballast.enable": "true"})
+	outside.Mounts = append(outside.Mounts, runtime.Mount{Type: runtime.MountBind, Source: "/srv/media", Destination: "/media"})
+
+	for _, tc := range []struct {
+		name   string
+		c      runtime.Container
+		labels map[string]string
+		backed bool
+		want   []alert
+	}{
+		{
+			name:   "enable is mistyped",
+			labels: map[string]string{"ballast.enabled": "true", "ballast.stop": "true"},
+			want:   []alert{{courier.LevelError, []string{"container app is not backed up", "ballast.enable is not set", `"enabled"`}}},
+		},
+		{
+			name:   "enable is empty beside an unknown label",
+			labels: map[string]string{"tagwright.backup.enable": "", "tagwright.backup.retenton.last": "7"},
+			want:   []alert{{courier.LevelError, []string{"container app is not backed up", `"retenton.last"`}}},
+		},
+		{name: "enable is false beside an unknown label", labels: map[string]string{"ballast.enable": "false", "ballast.enabled": "true"}},
+		{name: "known labels without enable", labels: map[string]string{"ballast.repo": "local", "ballast.stream.db.command": "dump"}},
+		{name: "no ballast label", labels: map[string]string{"backup.enable": "true"}},
+		{
+			name:   "a value that does not parse",
+			labels: map[string]string{"ballast.enable": "true", "ballast.stop": "sometimes"},
+			want:   []alert{{courier.LevelError, []string{"container app is not backed up", `"stop"`, `"sometimes"`}}},
+		},
+		{
+			name: "a mount outside host_roots", c: outside, backed: true,
+			want: []alert{{courier.LevelWarning, []string{"app is backed up", "/media", "/srv/media", "skipped"}}},
+		},
+		{
+			name:   "a volumes token that matches nothing",
+			labels: map[string]string{"ballast.enable": "true", "ballast.volumes": "app-data,app-dta"}, backed: true,
+			want: []alert{{courier.LevelWarning, []string{"app is backed up", `"app-dta"`, "matches no eligible mount"}}},
+		},
+		{
+			name:   "an unknown label",
+			labels: map[string]string{"ballast.enable": "true", "ballast.retenton.last": "7"}, backed: true,
+			want: []alert{{courier.LevelWarning, []string{"service app", `"retenton.last"`, "still being backed up"}}},
+		},
+		{name: "nothing wrong", labels: map[string]string{"ballast.enable": "true"}, backed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				if tc.c.ID == "" {
+					tc.c = volumeContainer("app", tc.labels)
+				}
+				rt := newScriptedRuntime(tc.c)
+				eng := &backupEngine{}
+				stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: discardLog(),
+					Config: volumeConfig(stateDir, "@every 1m")})
+				time.Sleep(time.Minute + time.Second)
+				synctest.Wait()
+				if got := eng.count("app") > 0; got != tc.backed {
+					t.Errorf("backed up: %v, want %v", got, tc.backed)
+				}
+				if err := stop(); err != nil {
+					t.Error(err)
+				}
+				checkAlerts(t, sent, tc.want...)
+			})
+		})
+	}
+}
+
+// TestRun_ScheduleWithNoNextRun lets a schedule run dry: the February 29 after
+// the one in 2096 is in 2104, further ahead than cron looks. The scheduler drops
+// the job, and somebody has to hear of it.
+func TestRun_ScheduleWithNoNextRun(t *testing.T) {
+	stateDir := t.TempDir()
+	notifier, sent := captureNotifier(t)
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		rt := newScriptedRuntime(volumeContainer("app", map[string]string{
+			"ballast.enable": "true", "ballast.schedule": "0 0 29 2 *"}))
+		eng := &backupEngine{}
+		stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: discardLog(),
+			Config: volumeConfig(stateDir, "@daily"),
+			Clock: func() time.Time {
+				return time.Date(2096, 2, 28, 12, 0, 0, 0, time.UTC).Add(time.Since(start))
+			}})
+		time.Sleep(11 * time.Hour)
+		synctest.Wait()
+		checkAlerts(t, sent)
+		time.Sleep(2 * time.Hour)
+		synctest.Wait()
+		if n := eng.count("app"); n != 1 {
+			t.Errorf("app was backed up %d times, want the one on February 29", n)
+		}
+		checkAlerts(t, sent, alert{courier.LevelError, []string{"scheduled backup of app no longer runs", `"0 0 29 2 *"`}})
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// TestRun_SlowChannelDoesNotHoldTheWatch has a channel that does not answer. The
+// daemon still starts, and still backs up a container that starts later.
+func TestRun_SlowChannelDoesNotHoldTheWatch(t *testing.T) {
+	stateDir := t.TempDir()
+	notifier, sent := captureNotifier(t)
+	synctest.Test(t, func(t *testing.T) {
+		sent.hold = make(chan struct{})
+		typo := map[string]string{"ballast.enable": "true", "ballast.stop": "sometimes"}
+		rt := newScriptedRuntime(volumeContainer("one", typo), volumeContainer("two", typo))
+		eng := &backupEngine{}
+		stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: discardLog(),
+			Config: volumeConfig(stateDir, "@every 5s")})
+		time.Sleep(time.Second)
+		rt.start(volumeContainer("three", typo))
+		rt.start(volumeContainer("app", map[string]string{"ballast.enable": "true"}))
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		if eng.count("app") == 0 {
+			t.Error("a notification that was not delivered yet kept a new container from its backup")
+		}
+		close(sent.hold)
+		synctest.Wait()
+		checkAlerts(t, sent, alert{courier.LevelError, []string{"container one"}},
+			alert{courier.LevelError, []string{"container two"}}, alert{courier.LevelError, []string{"container three"}})
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// TestRun_StopWithAlertsStillQueued stops the daemon before its alerts are out.
+// It delivers what it can in a few seconds, and logs the rest.
+func TestRun_StopWithAlertsStillQueued(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		frees time.Duration // after the stop, 0 for never
+		sent  int
+	}{
+		{"the channel answers in time", 5 * time.Second, 2},
+		{"the channel never answers", 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				hold := make(chan struct{})
+				sent.hold = hold
+				typo := map[string]string{"ballast.enable": "true", "ballast.stop": "sometimes"}
+				var logs syncBuffer
+				stop := startDeps(Deps{Runtime: newScriptedRuntime(volumeContainer("one", typo), volumeContainer("two", typo)),
+					Engine: &backupEngine{}, Notifier: notifier, Logger: slog.New(slog.NewJSONHandler(&logs, nil)),
+					Config: volumeConfig(stateDir, "@daily")})
+				synctest.Wait()
+
+				stopped := make(chan error, 1)
+				go func() { stopped <- stop() }()
+				release := time.AfterFunc(max(tc.frees, time.Nanosecond), func() { close(hold) })
+				if tc.frees == 0 {
+					release.Stop()
+				}
+				select {
+				case err := <-stopped:
+					if err != nil {
+						t.Error(err)
+					}
+				case <-time.After(20 * time.Second):
+					t.Error("the daemon does not stop while a channel does not answer")
+					close(hold)
+					<-stopped
+				}
+				if n := len(sent.alerts()); n != tc.sent {
+					t.Errorf("%d alerts delivered, want %d", n, tc.sent)
+				}
+				undelivered := strings.Count(logs.String(), "before this notification was delivered")
+				if undelivered != 2-tc.sent {
+					t.Errorf("the log names %d undelivered alerts, want %d:\n%s", undelivered, 2-tc.sent, logs.String())
+				}
+				time.Sleep(2 * notifyGiveUp) // the last send gives up, so the bubble can end
+			})
+		})
+	}
+}
+
+// notifyGiveUp is the longest one send may take.
+const notifyGiveUp = 30 * time.Second

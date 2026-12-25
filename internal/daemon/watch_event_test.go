@@ -8,8 +8,16 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"github.com/tagwright/courier"
 
 	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/discovery"
@@ -156,8 +164,8 @@ func TestHandleEvent_StopIsNotActedOn(t *testing.T) {
 
 // TestWatchLoop_DrivesStartDieAndError exercises the loop itself: it pumps a
 // start (register), a die (unregister), a mid-stream error (which must reach the
-// log, not be swallowed), then a clean stream close, and asserts the loop
-// returns on the close.
+// log, not be swallowed), then a clean stream close. The loop outlives both ends
+// of its stream and returns when its context is cancelled.
 func TestWatchLoop_DrivesStartDieAndError(t *testing.T) {
 	rt := runtimetest.New()
 	rt.Containers = []runtime.Container{{
@@ -201,10 +209,18 @@ func TestWatchLoop_DrivesStartDieAndError(t *testing.T) {
 		"a mid-stream watch error was swallowed instead of logged")
 
 	rt.CloseWatch()
+	waitUntil(t, 5*time.Second, func() bool { return contains(logBuf.String(), "the stream ended") },
+		"a stream that closed without an error was not logged")
+	select {
+	case <-done:
+		t.Fatal("watchLoop gave up when its event stream closed")
+	default:
+	}
+	cancel()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("watchLoop did not return after the event stream closed")
+		t.Fatal("watchLoop did not return after its context was cancelled")
 	}
 }
 
@@ -224,4 +240,658 @@ func waitUntil(t *testing.T, timeout time.Duration, cond func() bool, msg string
 // contains is a tiny readability wrapper so the assertions above read as intent.
 func contains(haystack, needle string) bool {
 	return bytes.Contains([]byte(haystack), []byte(needle))
+}
+
+// scriptedRuntime is the canonical fake with an event stream that a test can
+// break, and containers it can start and take away while the daemon runs. As on
+// a real engine every Watch opens a new stream, a broken stream sends its error
+// and closes both channels, and Stop and Start raise events.
+type scriptedRuntime struct {
+	*runtimetest.Runtime
+
+	// The hooks stand in for an engine that is away. Each may be nil.
+	watch   func(n int) error                                                 // the nth Watch, from 1: an error ends that stream at once
+	list    func(n int, all []runtime.Container) ([]runtime.Container, error) // the nth List, from 1
+	inspect func(id string) error
+	hang    bool // Watch does not return until its context ends
+
+	mu            sync.Mutex
+	containers    []runtime.Container
+	events        chan runtime.Event // nil while no stream is open
+	errs          chan error
+	watches       []time.Time
+	lists         int
+	stops, starts int
+}
+
+func newScriptedRuntime(containers ...runtime.Container) *scriptedRuntime {
+	return &scriptedRuntime{Runtime: runtimetest.New(), containers: containers}
+}
+
+func (r *scriptedRuntime) List(context.Context) ([]runtime.Container, error) {
+	r.mu.Lock()
+	r.lists++
+	n, all := r.lists, slices.Clone(r.containers)
+	r.mu.Unlock()
+	if r.list != nil {
+		return r.list(n, all)
+	}
+	return all, nil
+}
+
+func (r *scriptedRuntime) Inspect(ctx context.Context, id string) (runtime.Container, error) {
+	if r.inspect != nil {
+		if err := r.inspect(id); err != nil {
+			return runtime.Container{}, err
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.containers {
+		if c.ID == id {
+			return c, nil
+		}
+	}
+	return r.Runtime.Inspect(ctx, id) // the fake's own "no such container"
+}
+
+func (r *scriptedRuntime) Watch(ctx context.Context) (<-chan runtime.Event, <-chan error) {
+	if r.hang {
+		<-ctx.Done()
+		events, errs := make(chan runtime.Event), make(chan error)
+		close(errs)
+		close(events)
+		return events, errs
+	}
+	r.mu.Lock()
+	r.watches = append(r.watches, time.Now())
+	n := len(r.watches)
+	r.mu.Unlock()
+	var err error
+	if r.watch != nil {
+		err = r.watch(n)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	events, errs := make(chan runtime.Event, 16), make(chan error, 1)
+	r.events, r.errs = events, errs
+	if err != nil {
+		r.breakLocked(err)
+	}
+	return events, errs
+}
+
+// breakStream ends the open stream with err, as when the engine goes away.
+func (r *scriptedRuntime) breakStream(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.breakLocked(err)
+}
+
+func (r *scriptedRuntime) breakLocked(err error) {
+	if r.events == nil {
+		return
+	}
+	r.errs <- err
+	close(r.errs)
+	close(r.events)
+	r.events, r.errs = nil, nil
+}
+
+func (r *scriptedRuntime) emitLocked(typ runtime.EventType, id string) {
+	if r.events != nil { // what happens while no stream is open, nobody hears of
+		r.events <- runtime.Event{Type: typ, ID: id}
+	}
+}
+
+// start brings up a container, a new one or one there is already.
+func (r *scriptedRuntime) start(c runtime.Container) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c.State = "running"
+	if i := slices.IndexFunc(r.containers, func(o runtime.Container) bool { return o.ID == c.ID }); i >= 0 {
+		r.containers[i] = c
+	} else {
+		r.containers = append(r.containers, c)
+	}
+	r.emitLocked(runtime.EventStart, c.ID)
+}
+
+// die stops a container and leaves it in the list.
+func (r *scriptedRuntime) die(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.containers {
+		if r.containers[i].ID == id {
+			r.containers[i].State = "exited"
+		}
+	}
+	r.emitLocked(runtime.EventDie, id)
+}
+
+// remove takes a container away, as "docker rm -f" does.
+func (r *scriptedRuntime) remove(id string) {
+	r.die(id)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.containers = slices.DeleteFunc(r.containers, func(c runtime.Container) bool { return c.ID == id })
+	r.emitLocked(runtime.EventDestroy, id)
+}
+
+func (r *scriptedRuntime) Stop(_ context.Context, id string, _ int) error {
+	r.die(id)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stops++
+	return nil
+}
+
+func (r *scriptedRuntime) Start(ctx context.Context, id string) error {
+	c, err := r.Inspect(ctx, id)
+	if err != nil {
+		return err
+	}
+	r.start(c)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.starts++
+	return nil
+}
+
+func (r *scriptedRuntime) stopsAndStarts() (stops, starts int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stops, r.starts
+}
+
+// watchTimes lists when the daemon subscribed, in seconds since start.
+func (r *scriptedRuntime) watchTimes(start time.Time) []float64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []float64
+	for _, at := range r.watches {
+		out = append(out, at.Sub(start).Seconds())
+	}
+	return out
+}
+
+// watched runs the daemon over rt in a synctest bubble, with each service on the
+// global schedule expr, for as long as drive takes, and stops it.
+func watched(t *testing.T, rt func() *scriptedRuntime, expr string, drive func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture)) (logs string) {
+	t.Helper()
+	stateDir := t.TempDir()
+	notifier, sent := captureNotifier(t)
+	var buf syncBuffer
+	synctest.Test(t, func(t *testing.T) {
+		rt, eng := rt(), &backupEngine{}
+		stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier,
+			Logger: slog.New(slog.NewJSONHandler(&buf, nil)), Config: volumeConfig(stateDir, expr)})
+		drive(t, rt, eng, sent)
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	return buf.String()
+}
+
+var (
+	optedIn    = map[string]string{"ballast.enable": "true"}
+	errAway    = errors.New("engine is away")
+	streamLost = alert{courier.LevelWarning, []string{"container events lost", "engine is away"}}
+	streamDown = alert{courier.LevelError, []string{"container events still down", "5 minutes", "engine is away"}}
+)
+
+// after waits d and then for the daemon to have dealt with what is due.
+func after(d time.Duration) {
+	time.Sleep(d)
+	synctest.Wait()
+}
+
+// TestRun_WatchComesBack breaks the first event stream. What happened to the
+// containers while no stream was open is made up for: a new one is backed up, a
+// removed one is not, and one that was replaced under its name is followed.
+func TestRun_WatchComesBack(t *testing.T) {
+	fake := func() *scriptedRuntime {
+		return newScriptedRuntime(volumeContainer("kept", optedIn), volumeContainer("removed", optedIn), volumeContainer("replaced", optedIn))
+	}
+	watched(t, fake, "@every 1m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+		after(time.Second)
+		rt.breakStream(errAway)
+		rt.start(volumeContainer("added", optedIn))
+		rt.remove("c-removed")
+		rt.remove("c-replaced")
+		successor := volumeContainer("replaced", optedIn)
+		successor.ID, successor.Mounts[0].Source = "c-successor", "/var/lib/docker/volumes/successor/_data"
+		rt.start(successor)
+		after(2 * time.Minute)
+
+		for service, want := range map[string]int{"kept": 2, "added": 1, "removed": 0, "replaced": 1} {
+			if got := eng.count(service); got != want {
+				t.Errorf("%s was backed up %d times, want %d", service, got, want)
+			}
+		}
+		if got := eng.read("replaced"); !slices.Equal(got, []string{"/var/lib/docker/volumes/successor/_data"}) {
+			t.Errorf("the backup of the replaced container read %v, want its successor's volume", got)
+		}
+
+		// The new stream works too.
+		rt.start(volumeContainer("later", optedIn))
+		after(time.Minute)
+		if eng.count("later") != 1 {
+			t.Errorf("a container that started on the new stream was backed up %d times, want 1", eng.count("later"))
+		}
+		checkAlerts(t, sent, streamLost)
+	})
+}
+
+// TestRun_EveryDropIsLogged breaks 200 streams. A stream sends its error and
+// closes at the same moment, and the error has to be logged each time.
+func TestRun_EveryDropIsLogged(t *testing.T) {
+	logged := 0
+	for range 200 {
+		fake := func() *scriptedRuntime {
+			rt := newScriptedRuntime()
+			rt.watch = func(n int) error {
+				if n == 1 {
+					return errAway
+				}
+				return nil
+			}
+			return rt
+		}
+		logs := watched(t, fake, "@daily", func(t *testing.T, _ *scriptedRuntime, _ *backupEngine, _ *maintCapture) {
+			after(time.Second)
+		})
+		if strings.Contains(logs, errAway.Error()) {
+			logged++
+		}
+	}
+	if logged != 200 {
+		t.Errorf("%d of 200 dropped streams left their error in the log", logged)
+	}
+}
+
+// TestRun_StartBetweenListAndWatch starts a container after the daemon has
+// listed them and before its event stream is open.
+func TestRun_StartBetweenListAndWatch(t *testing.T) {
+	fake := func() *scriptedRuntime {
+		rt := newScriptedRuntime(volumeContainer("app", optedIn))
+		rt.watch = func(n int) error {
+			if n == 1 {
+				rt.start(volumeContainer("early", optedIn))
+			}
+			return nil
+		}
+		return rt
+	}
+	watched(t, fake, "@every 1m", func(t *testing.T, _ *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+		after(time.Minute + time.Second)
+		if eng.count("app") != 1 || eng.count("early") != 1 {
+			t.Errorf("app was backed up %d times and early %d times, want 1 and 1", eng.count("app"), eng.count("early"))
+		}
+		checkAlerts(t, sent)
+	})
+}
+
+// TestRun_WatchRetriesAndAlerts checks when the daemon subscribes again to a
+// stream that is lost, and when it says so.
+func TestRun_WatchRetriesAndAlerts(t *testing.T) {
+	t.Run("the engine stays away", func(t *testing.T) {
+		fake := func() *scriptedRuntime {
+			rt := newScriptedRuntime(volumeContainer("app", optedIn))
+			rt.watch = func(int) error { return errAway }
+			return rt
+		}
+		watched(t, fake, "@every 1h", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+			start := time.Now()
+			after(5*time.Minute - time.Second)
+			checkAlerts(t, sent, streamLost)
+			after(2 * time.Second)
+			checkAlerts(t, sent, streamLost, streamDown)
+			want := []float64{0, 1, 3, 7, 15, 31, 63, 123, 183, 243}
+			if got := rt.watchTimes(start); !reflect.DeepEqual(got, want) {
+				t.Errorf("subscribed at seconds %v, want %v", got, want)
+			}
+			after(3 * time.Hour)
+			checkAlerts(t, sent, streamLost, streamDown)
+			if n := eng.count("app"); n != 3 {
+				t.Errorf("app was backed up %d times in three hours without a stream, want 3", n)
+			}
+		})
+	})
+
+	t.Run("back within the limit, and lost again later", func(t *testing.T) {
+		fake := func() *scriptedRuntime {
+			rt := newScriptedRuntime()
+			rt.watch = func(n int) error {
+				if n <= 8 { // up to second 123
+					return errAway
+				}
+				return nil
+			}
+			return rt
+		}
+		logs := watched(t, fake, "@daily", func(t *testing.T, rt *scriptedRuntime, _ *backupEngine, sent *maintCapture) {
+			start := time.Now()
+			after(time.Hour)
+			checkAlerts(t, sent, streamLost)
+			rt.breakStream(errAway)
+			after(time.Hour)
+			checkAlerts(t, sent, streamLost, streamLost)
+			got := rt.watchTimes(start)
+			got = got[min(8, len(got)):]
+			if want := []float64{183, 3601}; !reflect.DeepEqual(got, want) {
+				t.Errorf("subscribed at seconds %v after the first eight, want %v: the pause starts over once a stream has held", got, want)
+			}
+		})
+		if n := strings.Count(logs, "event stream is back"); n != 2 {
+			t.Errorf("the log says %d times that the stream is back, want 2", n)
+		}
+	})
+
+	t.Run("a stream that never holds", func(t *testing.T) {
+		watched(t, func() *scriptedRuntime { return newScriptedRuntime() }, "@daily", func(t *testing.T, rt *scriptedRuntime, _ *backupEngine, sent *maintCapture) {
+			for range 120 { // an hour, and up for most of it
+				after(30 * time.Second)
+				rt.breakStream(errAway)
+			}
+			synctest.Wait()
+			checkAlerts(t, sent, streamLost, streamDown)
+		})
+	})
+
+	t.Run("an engine that takes the request and never answers", func(t *testing.T) {
+		fake := func() *scriptedRuntime {
+			rt := newScriptedRuntime()
+			rt.hang = true
+			return rt
+		}
+		watched(t, fake, "@daily", func(t *testing.T, _ *scriptedRuntime, _ *backupEngine, sent *maintCapture) {
+			after(8 * time.Minute)
+			checkAlerts(t, sent, alert{courier.LevelWarning, []string{"container events lost"}},
+				alert{courier.LevelError, []string{"container events still down"}})
+		})
+	})
+}
+
+// TestRun_FailedInspectIsMadeUpFor has the engine fail the one lookup that
+// follows a start event.
+func TestRun_FailedInspectIsMadeUpFor(t *testing.T) {
+	watched(t, func() *scriptedRuntime {
+		rt := newScriptedRuntime()
+		failed := false
+		rt.inspect = func(string) error {
+			if !failed {
+				failed = true
+				return errAway
+			}
+			return nil
+		}
+		return rt
+	}, "@every 1m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+		after(time.Second)
+		rt.start(volumeContainer("app", optedIn))
+		after(time.Minute)
+		if n := eng.count("app"); n != 1 {
+			t.Errorf("app was backed up %d times, want 1", n)
+		}
+		checkAlerts(t, sent)
+	})
+}
+
+// TestRun_BadListDropsNothing gives the daemon lists it cannot trust after a
+// lost stream. No service loses its backup over one, and a good list later
+// brings in what started while no stream was open. The daemon asks for that list
+// itself when it knows that the last one was no good.
+func TestRun_BadListDropsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		list    func(n int, all []runtime.Container) ([]runtime.Container, error)
+		inspect func(id string) error
+		silent  bool // nothing shows that the list is wrong
+	}{
+		{name: "an error", list: func(n int, all []runtime.Container) ([]runtime.Container, error) {
+			return nil, errAway
+		}},
+		{name: "an error beside a part of the list", list: func(n int, all []runtime.Container) ([]runtime.Container, error) {
+			return all[:1], errAway
+		}},
+		{name: "a part of the list", silent: true, list: func(n int, all []runtime.Container) ([]runtime.Container, error) {
+			return all[:1], nil
+		}},
+		{name: "an empty list and no lookup", list: func(n int, all []runtime.Container) ([]runtime.Container, error) {
+			return nil, nil
+		}, inspect: func(string) error { return errAway }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var bad atomic.Bool
+			fake := func() *scriptedRuntime {
+				rt := newScriptedRuntime(volumeContainer("one", optedIn), volumeContainer("two", optedIn), volumeContainer("gone", optedIn))
+				rt.list = func(n int, all []runtime.Container) ([]runtime.Container, error) {
+					if bad.Load() {
+						return tc.list(n, all)
+					}
+					return all, nil
+				}
+				rt.inspect = func(id string) error {
+					if bad.Load() && tc.inspect != nil {
+						return tc.inspect(id)
+					}
+					return nil
+				}
+				return rt
+			}
+			watched(t, fake, "@every 10m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+				start := time.Now()
+				after(time.Minute)
+				bad.Store(true)
+				rt.breakStream(errAway)
+				rt.start(volumeContainer("new", optedIn))
+				after(20 * time.Minute)
+				for _, service := range []string{"one", "two", "gone"} {
+					if got := eng.minutes(service, start); !reflect.DeepEqual(got, []float64{10, 20}) {
+						t.Errorf("%s was backed up at minutes %v, want 10 and 20", service, got)
+					}
+				}
+
+				bad.Store(false)
+				if tc.silent {
+					rt.breakStream(errAway)
+				}
+				rt.remove("c-gone")
+				after(12 * time.Minute)
+				if got := eng.minutes("two", start); !reflect.DeepEqual(got, []float64{10, 20, 30}) {
+					t.Errorf("two was backed up at minutes %v, want 10, 20 and 30", got)
+				}
+				if eng.count("gone") != 2 || eng.count("new") != 1 {
+					t.Errorf("after a good list, gone was backed up %d times and new %d times, want 2 and 1", eng.count("gone"), eng.count("new"))
+				}
+			})
+		})
+	}
+}
+
+// TestRun_OwnStopKeepsTheService backs up a service whose container ballast
+// stops for five minutes. Neither its die and start events nor a list that shows
+// it exited may touch its registration: the backup ends, the container is
+// started, and the next runs come when they were due.
+func TestRun_OwnStopKeepsTheService(t *testing.T) {
+	stopping := map[string]string{"ballast.enable": "true", "ballast.stop": "true", "ballast.retenton.last": "7"}
+	unknown := alert{courier.LevelWarning, []string{"retenton.last"}}
+	for _, tc := range []struct {
+		name   string
+		breaks time.Duration // when the stream breaks, 0 for never
+		want   []alert
+	}{
+		{"the stream holds", 0, []alert{unknown}},
+		{"the stream breaks while the container is down", 12 * time.Minute, []alert{unknown, streamLost}},
+		{"the stream breaks just before the container is started", 15*time.Minute - 500*time.Millisecond, []alert{unknown, streamLost}},
+		{"the stream breaks just before the container is stopped", 10*time.Minute - 500*time.Millisecond, []alert{unknown, streamLost}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := func() *scriptedRuntime { return newScriptedRuntime(volumeContainer("app", stopping)) }
+			watched(t, fake, "@every 10m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+				start := time.Now()
+				eng.mu.Lock()
+				eng.during = func(string) { time.Sleep(5 * time.Minute) }
+				eng.mu.Unlock()
+				if tc.breaks > 0 {
+					after(tc.breaks)
+					rt.breakStream(errAway)
+				}
+				after(36*time.Minute - time.Since(start))
+				if got := eng.minutes("app", start); !reflect.DeepEqual(got, []float64{10, 20, 30}) {
+					t.Errorf("app was backed up at minutes %v, want 10, 20 and 30", got)
+				}
+				ended, _, _ := eng.totals()
+				if stops, starts := rt.stopsAndStarts(); ended != 3 || stops != 3 || starts != 3 {
+					t.Errorf("%d backups ended, %d stops and %d starts, want 3 of each", ended, stops, starts)
+				}
+				checkAlerts(t, sent, tc.want...)
+
+				// A container somebody else stops is still dropped.
+				rt.die("c-app")
+				after(time.Hour)
+				if n := eng.count("app"); n != 3 {
+					t.Errorf("app was backed up %d times after its container was stopped by hand, want still 3", n)
+				}
+			})
+		})
+	}
+}
+
+// TestRun_ReconcileKeepsTheSchedule loses the stream every four minutes. The
+// count of an "@every" schedule goes on, and no alert is repeated until the
+// container itself is started again.
+func TestRun_ReconcileKeepsTheSchedule(t *testing.T) {
+	labels := map[string]string{"ballast.enable": "true", "ballast.schedule": "@dialy", "ballast.volumes": "app-data,app-dta"}
+	fake := func() *scriptedRuntime {
+		return newScriptedRuntime(
+			volumeContainer("app", labels),
+			volumeContainer("typo", map[string]string{"ballast.enabled": "true"}),
+			containerNamed("other", "app"))
+	}
+	watched(t, fake, "@every 10m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+		start := time.Now()
+		for range 10 {
+			after(4 * time.Minute)
+			rt.breakStream(errAway)
+		}
+		after(time.Minute)
+		if got := eng.minutes("app", start); !reflect.DeepEqual(got, []float64{10, 20, 30, 40}) {
+			t.Errorf("app was backed up at minutes %v, want every tenth", got)
+		}
+		var about []string
+		for _, n := range sent.alerts() {
+			if !strings.Contains(n.Title, "container events") {
+				about = append(about, n.Title)
+			}
+		}
+		want := []string{"Ballast: discovery warning", "Ballast: bad schedule", "Ballast: discovery error", "Ballast: duplicate service name"}
+		if !reflect.DeepEqual(about, want) {
+			t.Errorf("alerts about containers: %q, want %q", about, want)
+		}
+
+		after(2 * time.Minute)
+		before := len(sent.alerts())
+		rt.die("c-typo")
+		rt.start(volumeContainer("typo", map[string]string{"ballast.enabled": "true"}))
+		synctest.Wait()
+		if n := len(sent.alerts()) - before; n != 1 {
+			t.Errorf("%d alerts when the container was started again, want 1", n)
+		}
+	})
+}
+
+// containerNamed is a running container that claims another's service
+// name.
+func containerNamed(name, service string) runtime.Container {
+	return volumeContainer(name, map[string]string{"ballast.enable": "true", "ballast.name": service})
+}
+
+// TestRun_RunningContainerHasTheName gives two containers one service name. The
+// one that runs is backed up under it, whatever the order they are listed in,
+// and the one that is left out is told of.
+func TestRun_RunningContainerHasTheName(t *testing.T) {
+	const live, stale = "/var/lib/docker/volumes/live-data/_data", "/var/lib/docker/volumes/stale-data/_data"
+	oneOff := func(c runtime.Container) runtime.Container {
+		c.Labels["com.docker.compose.oneoff"] = "True"
+		return c
+	}
+	exited := func(c runtime.Container) runtime.Container {
+		c.State = "exited"
+		return c
+	}
+	duplicate := alert{courier.LevelError, []string{"duplicate service name", `"db"`}}
+	takeover := alert{courier.LevelError, []string{"duplicate service name", `"db"`, "live, is backed up now", "stale, is no longer"}}
+	for _, tc := range []struct {
+		name       string
+		containers func() []runtime.Container
+		then       func(rt *scriptedRuntime)
+		reads      []string
+		want       []alert
+	}{
+		{
+			name: "an exited one is listed first",
+			containers: func() []runtime.Container {
+				return []runtime.Container{exited(containerNamed("stale", "db")), containerNamed("live", "db")}
+			},
+			reads: []string{live}, want: []alert{duplicate},
+		},
+		{
+			name: "an exited one-off is listed first",
+			containers: func() []runtime.Container {
+				return []runtime.Container{oneOff(exited(containerNamed("stale", "db"))), containerNamed("live", "db")}
+			},
+			reads: []string{live},
+		},
+		{
+			name: "a one-off runs",
+			containers: func() []runtime.Container {
+				return []runtime.Container{oneOff(containerNamed("stale", "db")), containerNamed("live", "db")}
+			},
+			then: func(rt *scriptedRuntime) {
+				c := oneOff(containerNamed("later", "db"))
+				rt.start(c)
+			},
+			reads: []string{live},
+		},
+		{
+			name: "neither is up yet when the daemon starts",
+			containers: func() []runtime.Container {
+				return []runtime.Container{exited(containerNamed("stale", "db")), exited(containerNamed("live", "db"))}
+			},
+			then:  func(rt *scriptedRuntime) { rt.start(containerNamed("live", "db")) },
+			reads: []string{live}, want: []alert{duplicate, takeover},
+		},
+		{
+			name: "an exited one alone is still backed up",
+			containers: func() []runtime.Container {
+				return []runtime.Container{exited(containerNamed("stale", "db"))}
+			},
+			reads: []string{stale},
+		},
+		{
+			name: "both run",
+			containers: func() []runtime.Container {
+				return []runtime.Container{containerNamed("live", "db"), containerNamed("stale", "db")}
+			},
+			reads: []string{live}, want: []alert{duplicate},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := func() *scriptedRuntime { return newScriptedRuntime(tc.containers()...) }
+			watched(t, fake, "@every 1m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+				after(time.Second)
+				if tc.then != nil {
+					tc.then(rt)
+				}
+				after(2 * time.Minute)
+				if got := eng.read("db"); !slices.Equal(got, tc.reads) {
+					t.Errorf("the last backup of db read %v, want %v", got, tc.reads)
+				}
+				checkAlerts(t, sent, tc.want...)
+			})
+		})
+	}
 }

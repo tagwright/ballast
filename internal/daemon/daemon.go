@@ -151,16 +151,26 @@ func run(ctx context.Context, d Deps) error {
 		return fmt.Errorf("daemon: %w", err)
 	}
 	schedCfg.Logger = logger
+
+	out := newOutbox(d.Notifier, logger)
+	defer out.close()
+	schedCfg.OnDrop = func(job schedule.Job) {
+		notify(logger, out, courier.LevelError, "Ballast: a scheduled job has ended",
+			fmt.Sprintf("%s no longer runs, because its schedule %q has no next run. Change the schedule to bring it back.",
+				describeJob(job.Name), job.Schedule))
+	}
+
 	sched, err := schedule.New(schedCfg)
 	if err != nil {
 		return fmt.Errorf("daemon: build scheduler: %w", err)
 	}
 	sched.SetClock(clock)
 
+	cfg := workingSchedules(d.Config, sched, logger, out)
 	deps := orchestrator.Deps{
 		Runtime:  d.Runtime,
 		Engine:   d.Engine,
-		Config:   d.Config,
+		Config:   cfg,
 		Resolver: d.Resolver,
 		Notifier: d.Notifier,
 		Logger:   logger,
@@ -172,7 +182,7 @@ func run(ctx context.Context, d Deps) error {
 
 	reg := newRegistry()
 
-	if err := discoverAll(ctx, d.Runtime, d.Config, reg, sched, deps, logger, d.Notifier); err != nil {
+	if err := discoverAll(ctx, d.Runtime, cfg, reg, sched, deps, logger, out); err != nil {
 		return fmt.Errorf("daemon: initial discovery: %w", err)
 	}
 
@@ -181,13 +191,27 @@ func run(ctx context.Context, d Deps) error {
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
-		watchLoop(ctx, d.Runtime, d.Config, reg, sched, deps, logger, d.Notifier)
+		watchLoop(ctx, d.Runtime, cfg, reg, sched, deps, logger, out)
 	}()
 
 	sched.Run(ctx)
 	<-watchDone
 
 	return nil
+}
+
+// describeJob names a scheduler job for a notification.
+func describeJob(name string) string {
+	switch name {
+	case pruneJob:
+		return "The scheduled prune"
+	case checkJob:
+		return "The scheduled integrity check"
+	}
+	if service, ok := strings.CutSuffix(name, verifyJobSuffix); ok {
+		return "The scheduled verify of " + service
+	}
+	return "The scheduled backup of " + name
 }
 
 // buildRuntime constructs the Runtime adapter cfg.Runtime selects: Docker

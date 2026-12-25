@@ -355,6 +355,126 @@ func (e *countingEngine) count(service string) int {
 	return e.runs[service]
 }
 
+// backupEngine makes a snapshot of every backup, and notes when each one began
+// and what it read. The hooks, where set, stand in for a slow or failing restic.
+type backupEngine struct {
+	benignEngine
+	during    func(service string) // runs while a backup does
+	snapshots func() ([]engine.Snapshot, error)
+	restore   func(context.Context) error
+
+	mu             sync.Mutex
+	began          map[string][]time.Time
+	paths          map[string][]string
+	ended          int
+	prunes, checks int
+}
+
+func (e *backupEngine) Backup(_ context.Context, req engine.BackupRequest) (engine.BackupResult, error) {
+	service := filepath.Base(req.Repo.URL)
+	e.mu.Lock()
+	if e.began == nil {
+		e.began, e.paths = map[string][]time.Time{}, map[string][]string{}
+	}
+	e.began[service] = append(e.began[service], time.Now())
+	e.paths[service] = req.Paths
+	during := e.during
+	e.mu.Unlock()
+	if during != nil {
+		during(service)
+	}
+	e.mu.Lock()
+	e.ended++
+	e.mu.Unlock()
+	return engine.BackupResult{SnapshotID: "0123abcd"}, nil
+}
+
+func (e *backupEngine) Prune(context.Context, engine.Repo) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.prunes++
+	return nil
+}
+
+func (e *backupEngine) Check(context.Context, engine.Repo, bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.checks++
+	return nil
+}
+
+func (e *backupEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot, error) {
+	if e.snapshots != nil {
+		return e.snapshots()
+	}
+	return []engine.Snapshot{{ID: "0123abcd", Time: time.Now()}}, nil
+}
+
+func (e *backupEngine) Restore(ctx context.Context, _ engine.RestoreRequest) error {
+	if e.restore != nil {
+		return e.restore(ctx)
+	}
+	return nil
+}
+
+// count is how many backups of service have begun.
+func (e *backupEngine) count(service string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return len(e.began[service])
+}
+
+// read is what the last backup of service read.
+func (e *backupEngine) read(service string) []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.paths[service]
+}
+
+// totals counts the backups that have ended, the prunes and the checks.
+func (e *backupEngine) totals() (ended, prunes, checks int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.ended, e.prunes, e.checks
+}
+
+// minutes lists when the backups of service began, in minutes since start.
+func (e *backupEngine) minutes(service string, start time.Time) []float64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out []float64
+	for _, at := range e.began[service] {
+		out = append(out, at.Sub(start).Minutes())
+	}
+	return out
+}
+
+// volumeContainer is a running container with one named volume and the given
+// labels.
+func volumeContainer(name string, labels map[string]string) runtime.Container {
+	return runtime.Container{
+		ID:     "c-" + name,
+		Name:   name,
+		State:  "running",
+		Image:  "busybox",
+		Labels: labels,
+		Mounts: []runtime.Mount{{
+			Type: runtime.MountVolume, Name: name + "-data",
+			Source: "/var/lib/docker/volumes/" + name + "-data/_data", Destination: "/data",
+		}},
+	}
+}
+
+// volumeConfig is baseConfig for containers with a named volume, with the
+// global schedule set and ballast.stop allowed.
+func volumeConfig(stateDir, expr string) *config.Config {
+	cfg := baseConfig(stateDir)
+	cfg.HostRoots = map[string]string{"/var/lib/docker/volumes": "/var/lib/docker/volumes"}
+	cfg.EnableStop = true
+	cfg.Schedule = expr
+	return cfg
+}
+
 // runaway is a log handler that ends the goroutine that writes a thousand
 // records to it, so a loop that never stops logging fails its test instead of
 // hanging it.
@@ -385,27 +505,36 @@ func catchDefaultLog(t *testing.T) *runaway {
 	return caught
 }
 
-// startDaemon runs the daemon in a synctest bubble, on the bubble's clock. stop
-// cancels it and returns run's error, or an error if run never got to return.
+// startDaemon runs the daemon in a synctest bubble, on the bubble's clock, over
+// the given containers.
 func startDaemon(eng engine.Engine, notifier *courier.Beacon, logs io.Writer, stateDir string, containers ...runtime.Container) (stop func() error) {
 	rt := runtimetest.New()
 	rt.Containers = containers
+	return startDeps(Deps{
+		Runtime:  rt,
+		Engine:   eng,
+		Notifier: notifier,
+		Logger:   slog.New(slog.NewJSONHandler(logs, nil)),
+		Config:   baseConfig(stateDir),
+	})
+}
+
+// startDeps runs the daemon in a synctest bubble over d, on the bubble's clock
+// unless d has one. stop cancels it and returns run's error, or an error if run
+// never got to return.
+func startDeps(d Deps) (stop func() error) {
+	if d.Clock == nil {
+		d.Clock = time.Now
+	}
+	d.Version = "test"
+	d.HostID = "h_0000000000000000"
+	d.StateDir = d.Config.StateDir
 	ctx, cancel := context.WithCancel(context.Background())
 	err := errors.New("run did not return: the scheduler was stuck in a loop")
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		err = run(ctx, Deps{
-			Runtime:  rt,
-			Engine:   eng,
-			Notifier: notifier,
-			Logger:   slog.New(slog.NewJSONHandler(logs, nil)),
-			Clock:    time.Now,
-			Config:   baseConfig(stateDir),
-			Version:  "test",
-			HostID:   "h_0000000000000000",
-			StateDir: stateDir,
-		})
+		err = run(ctx, d)
 	}()
 	return func() error {
 		cancel()

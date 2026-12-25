@@ -5,7 +5,10 @@ package daemon
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+
+	"github.com/tagwright/courier"
 
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/orchestrator"
@@ -16,7 +19,9 @@ import (
 // verifyJobName is the scheduler job key for a service's local verify schedule,
 // distinct from its backup job so both can be registered and removed
 // independently.
-func verifyJobName(service string) string { return service + " (verify)" }
+func verifyJobName(service string) string { return service + verifyJobSuffix }
+
+const verifyJobSuffix = " (verify)"
 
 // scheduleVerify registers a service's optional local verify.schedule as its own
 // scheduler job, lower priority than the backup itself in that it is only added
@@ -24,7 +29,7 @@ func verifyJobName(service string) string { return service + " (verify)" }
 // exists for single-host operators. It is a no-op unless a verify schedule is
 // set and a stable host identity is available (a verify record must carry a
 // valid host_id).
-func (r *registry) scheduleVerify(sched *schedule.Scheduler, deps orchestrator.Deps, spec *discovery.BackupSpec, log *slog.Logger) {
+func (r *registry) scheduleVerify(sched *schedule.Scheduler, deps orchestrator.Deps, spec *discovery.BackupSpec, log *slog.Logger, notifier sender) {
 	if !spec.Verify.Configured || spec.Verify.Schedule == "" {
 		return
 	}
@@ -42,24 +47,39 @@ func (r *registry) scheduleVerify(sched *schedule.Scheduler, deps orchestrator.D
 	})
 	if err != nil {
 		log.Error("daemon: schedule verify job failed", "service", spec.Service, "error", err)
+		notify(log, notifier, courier.LevelError, "Ballast: bad schedule",
+			fmt.Sprintf("service %s: ballast.verify.schedule %q %s. No scheduled verify runs for the service until the label is fixed. Its backups go on.",
+				spec.Service, spec.Verify.Schedule, scheduleProblem(err)))
 	}
 }
 
 // runScheduledVerify runs one scheduled verify for spec. It re-inspects the
 // container for its current image and volume layout, builds the repo, and drives
-// internal/verify with a schedule trigger. Its failure only logs: a verify is
-// evidence-gathering, and a failed verify run (as opposed to a fail verdict) must
-// not take the daemon down.
+// internal/verify with a schedule trigger.
+//
+// Anything but a pass is an Error notification: nobody sees a scheduled verify
+// run, so an unread log line is all that would tell of a backup that does not
+// restore. ballast.notify.suppress mutes it. So does the daemon's own stop,
+// which cuts a verify off with an outcome that says nothing about the backup.
 func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *discovery.BackupSpec, log *slog.Logger) {
+	alert := func(title, body string) {
+		if ctx.Err() == nil && !spec.NotifySuppress {
+			notify(log, deps.Notifier, courier.LevelError, title, body)
+		}
+	}
+	const notRun = "Ballast: restore test did not run"
+
 	container, err := deps.Runtime.Inspect(ctx, spec.ContainerID)
 	if err != nil {
 		log.Error("daemon: verify inspect container", "service", spec.Service, "error", err)
+		alert(notRun, fmt.Sprintf("Scheduled verify of %s did not run: inspect container: %v", spec.Service, err))
 		return
 	}
 
 	repo, err := orchestrator.BuildRepo(spec, deps.Config, deps.Resolver)
 	if err != nil {
 		log.Error("daemon: verify build repo", "service", spec.Service, "error", err)
+		alert(notRun, fmt.Sprintf("Scheduled verify of %s did not run: %v", spec.Service, err))
 		return
 	}
 
@@ -79,9 +99,25 @@ func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *disco
 		RuntimeName: runtimeName,
 		Trigger:     "schedule",
 	})
+	outcome := v.Result
+	if v.ReasonCode != nil && v.Reason != nil {
+		outcome = fmt.Sprintf("%s (%s): %s", v.Result, *v.ReasonCode, *v.Reason)
+	}
 	if err != nil {
-		log.Error("daemon: scheduled verify failed to run", "service", spec.Service, "error", err)
+		// The verify itself ran. What failed is keeping its record.
+		log.Error("daemon: scheduled verify record not written", "service", spec.Service, "result", outcome, "error", err)
+		alert("Ballast: restore test has no record",
+			fmt.Sprintf("Scheduled verify of %s: the record could not be written: %v. The result was %s", spec.Service, err, outcome))
 		return
 	}
-	log.Info("daemon: scheduled verify complete", "service", spec.Service, "result", v.Result, "verify_id", v.VerifyID)
+	if v.Result == "pass" {
+		log.Info("daemon: scheduled verify complete", "service", spec.Service, "result", v.Result, "verify_id", v.VerifyID)
+		return
+	}
+	log.Error("daemon: scheduled verify complete", "service", spec.Service, "result", outcome, "verify_id", v.VerifyID)
+	title := "Ballast: restore test failed"
+	if v.Result != "fail" {
+		title = "Ballast: restore test " + v.Result
+	}
+	alert(title, fmt.Sprintf("Scheduled verify of %s: %s", spec.Service, outcome))
 }

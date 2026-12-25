@@ -23,6 +23,10 @@ import (
 // stream produced a snapshot. The run record carries the same text.
 var errNoSnapshot = errors.New("orchestrator: run produced no snapshot")
 
+// Running reports whether a container in state, as Inspect or List gives it,
+// counts as running.
+func Running(state string) bool { return !notRunningStates[state] }
+
 // notRunningStates are the container states, in Docker's and Podman's words, in
 // which a container's processes are not running. Any other state, paused,
 // restarting and an unknown one included, counts as running: stopping such a
@@ -50,7 +54,7 @@ func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine
 			if err != nil {
 				return fmt.Errorf("inspect container before stopping it: %w", err)
 			}
-			if notRunningStates[c.State] {
+			if !Running(c.State) {
 				// Neither stopped nor started: a service its operator took
 				// down stays down. A warning, because an earlier run that was
 				// killed can be what left it down.

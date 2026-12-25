@@ -11,6 +11,7 @@ import (
 	"github.com/tagwright/courier"
 
 	"github.com/tagwright/ballast/internal/check"
+	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/orchestrator"
@@ -18,12 +19,54 @@ import (
 	"github.com/tagwright/ballast/internal/schedule"
 )
 
-// Default global maintenance schedules, applied when Config leaves
-// PruneSchedule/CheckSchedule empty.
+// Default global schedules, applied when Config leaves one empty or gives one
+// that does not work.
 const (
+	defaultSchedule      = "@daily"
 	defaultPruneSchedule = "@weekly"
 	defaultCheckSchedule = "@monthly"
 )
+
+// The scheduler job names of the two maintenance jobs. Each one seeds its
+// schedule's splay, so it stays as it is.
+const (
+	pruneJob = "ballast:prune"
+	checkJob = "ballast:check"
+)
+
+// workingSchedules returns a copy of cfg in which the three global schedules are
+// ones sched accepts. One that is not is replaced by its default, with an
+// alert, because the backups that depend on it must go on.
+func workingSchedules(cfg *config.Config, sched *schedule.Scheduler, log *slog.Logger, notifier sender) *config.Config {
+	working := *cfg
+	for _, s := range []struct {
+		value                       *string
+		fallback, key, env, instead string
+	}{
+		{&working.Schedule, defaultSchedule, "schedule", "BALLAST_SCHEDULE",
+			"Services without a working schedule of their own are backed up on"},
+		{&working.PruneSchedule, defaultPruneSchedule, "prune_schedule", "BALLAST_PRUNE_SCHEDULE",
+			"Prune runs on"},
+		{&working.CheckSchedule, defaultCheckSchedule, "check_schedule", "BALLAST_CHECK_SCHEDULE",
+			"The integrity check runs on"},
+	} {
+		if *s.value == "" {
+			*s.value = s.fallback
+			continue
+		}
+		err := sched.Check(*s.value)
+		if err == nil {
+			continue
+		}
+		log.Error("daemon: a global schedule does not work, using the default",
+			"setting", s.key, "schedule", *s.value, "using", s.fallback, "error", err)
+		notify(log, notifier, courier.LevelError, "Ballast: bad schedule",
+			fmt.Sprintf("%s %q %s. %s %q until it is fixed. Set it with %s in ballast.yml, or with %s.",
+				s.key, *s.value, scheduleProblem(err), s.instead, s.fallback, s.key, s.env))
+		*s.value = s.fallback
+	}
+	return &working
+}
 
 // scheduleMaintenance registers the two global maintenance jobs: prune and
 // check. Both iterate the distinct repositories of every currently known
@@ -32,18 +75,9 @@ const (
 // distination/path pair should still only be pruned or checked once per
 // tick) and run the corresponding engine operation on each.
 func scheduleMaintenance(sched *schedule.Scheduler, reg *registry, deps orchestrator.Deps, log *slog.Logger) {
-	pruneSchedule := deps.Config.PruneSchedule
-	if pruneSchedule == "" {
-		pruneSchedule = defaultPruneSchedule
-	}
-	checkSchedule := deps.Config.CheckSchedule
-	if checkSchedule == "" {
-		checkSchedule = defaultCheckSchedule
-	}
-
 	if err := sched.Add(schedule.Job{
-		Name:     "ballast:prune",
-		Schedule: pruneSchedule,
+		Name:     pruneJob,
+		Schedule: deps.Config.PruneSchedule,
 		Run: func(ctx context.Context) {
 			runMaintenance(ctx, "prune", reg, deps, log, deps.Engine.Prune)
 		},
@@ -52,8 +86,8 @@ func scheduleMaintenance(sched *schedule.Scheduler, reg *registry, deps orchestr
 	}
 
 	if err := sched.Add(schedule.Job{
-		Name:     "ballast:check",
-		Schedule: checkSchedule,
+		Name:     checkJob,
+		Schedule: deps.Config.CheckSchedule,
 		Run: func(ctx context.Context) {
 			runCheckMaintenance(ctx, reg, deps, log)
 		},
@@ -89,7 +123,7 @@ func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestra
 	repo, err := orchestrator.BuildRepo(spec, deps.Config, deps.Resolver)
 	if err != nil {
 		log.Error("daemon: maintenance failed", "action", "check", "service", spec.Service, "error", err)
-		notify(deps.Notifier, courier.LevelError, "Ballast: integrity check failed",
+		notify(log, deps.Notifier, courier.LevelError, "Ballast: integrity check failed",
 			fmt.Sprintf("scheduled check for %s failed: %v", spec.Service, err))
 		return
 	}
@@ -119,7 +153,7 @@ func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestra
 			reason = *c.Reason
 		}
 		log.Error("daemon: maintenance failed", "action", "check", "service", spec.Service, "error", reason)
-		notify(deps.Notifier, courier.LevelError, "Ballast: integrity check failed",
+		notify(log, deps.Notifier, courier.LevelError, "Ballast: integrity check failed",
 			fmt.Sprintf("scheduled check for %s failed: %s", spec.Service, reason))
 	}
 
@@ -149,7 +183,7 @@ func runMaintenance(ctx context.Context, action string, reg *registry, deps orch
 
 		if err := runMaintenanceOne(ctx, action, spec, deps, log, do); err != nil {
 			log.Error("daemon: maintenance failed", "action", action, "service", spec.Service, "error", err)
-			notify(deps.Notifier, courier.LevelError, "Ballast: maintenance failed",
+			notify(log, deps.Notifier, courier.LevelError, "Ballast: maintenance failed",
 				fmt.Sprintf("scheduled %s for %s failed: %v", action, spec.Service, err))
 		} else {
 			log.Info("daemon: maintenance completed", "action", action, "service", spec.Service)
