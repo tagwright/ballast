@@ -346,7 +346,8 @@ func TestRun_ScheduledVerifyAlerts(t *testing.T) {
 		before func(t *testing.T, rt *scriptedRuntime, stateDir string)
 		run    time.Duration
 		want   []alert
-		never  string
+		never  string // text no notification may hold
+		output bool   // never is what the probe printed, so the log may not hold it either
 		record string // text the verify record has to hold
 	}{
 		{
@@ -370,7 +371,7 @@ func TestRun_ScheduledVerifyAlerts(t *testing.T) {
 			name:   "output that does not match",
 			labels: map[string]string{"ballast.verify.probe": "echo ada''@example.invalid", "ballast.verify.expect": "417 rows"},
 			want:   []alert{{courier.LevelError, []string{"restore test failed", "app", "fail", "expect_mismatch", "did not match", `"417 rows"`, "The verify record "}}},
-			never:  "ada@", record: "ada@example.invalid",
+			never:  "ada@", output: true, record: "ada@example.invalid",
 		},
 		{
 			name:   "output that does not match, and no record",
@@ -381,7 +382,7 @@ func TestRun_ScheduledVerifyAlerts(t *testing.T) {
 				}
 			},
 			want:  []alert{{courier.LevelError, []string{"app", "expect_mismatch", "record could not be written"}}},
-			never: "ada@",
+			never: "ada@", output: true,
 		},
 		{
 			name: "a reason longer than a channel takes",
@@ -442,7 +443,8 @@ func TestRun_ScheduledVerifyAlerts(t *testing.T) {
 				if eng == nil {
 					eng = &backupEngine{}
 				}
-				stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: discardLog(),
+				var logs syncBuffer
+				stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 					Config: volumeConfig(stateDir, "@daily")})
 				time.Sleep(time.Hour + time.Second + tc.run)
 				synctest.Wait()
@@ -453,6 +455,9 @@ func TestRun_ScheduledVerifyAlerts(t *testing.T) {
 				if tc.never != "" && strings.Contains(fmt.Sprint(sent.notifications()), tc.never) {
 					t.Errorf("a notification holds %q: %+v", tc.never, sent.notifications())
 				}
+				if text := logs.String(); tc.output && (strings.Contains(text, tc.never) || !strings.Contains(text, "expect_mismatch")) {
+					t.Errorf("the log has to name the mismatch and not hold %q: %s", tc.never, text)
+				}
 				records, _ := filepath.Glob(filepath.Join(stateDir, "verifies", "app", "*.json"))
 				if (tc.want == nil || tc.record != "") && len(records) != 1 {
 					t.Fatalf("%d verify records, want 1: no alert proves nothing if no verify ran", len(records))
@@ -461,6 +466,64 @@ func TestRun_ScheduledVerifyAlerts(t *testing.T) {
 					if kept, err := os.ReadFile(records[0]); err != nil || strings.Count(string(kept), tc.record) != 2 {
 						t.Errorf("the record does not hold %q in its reason and in the probe's output: %s (%v)", tc.record, kept, err)
 					}
+				}
+			})
+		})
+	}
+}
+
+// dumpEngine restores a snapshot of one dump.
+type dumpEngine struct{ backupEngine }
+
+func (*dumpEngine) Restore(_ context.Context, req engine.RestoreRequest) error {
+	return os.WriteFile(filepath.Join(req.Target, "db.sql"), []byte("dump"), 0o600)
+}
+
+// slowRemoval holds the removal of a container until it is told to go on.
+type slowRemoval struct {
+	*scriptedRuntime
+	began, goOn chan struct{}
+}
+
+func (r *slowRemoval) RemoveContainer(ctx context.Context, id string, force bool) error {
+	close(r.began)
+	<-r.goOn
+	return r.scriptedRuntime.RemoveContainer(ctx, id, force)
+}
+
+// TestRun_StopDuringTheTeardown stops the daemon after a scheduled verify has
+// its verdict and before it has cleaned up. The stop did not make the verdict, so
+// a verdict that is bad is still an Error.
+func TestRun_StopDuringTheTeardown(t *testing.T) {
+	for name, tc := range map[string]struct {
+		exit int
+		want []alert
+	}{
+		"fail": {exit: 1, want: []alert{{courier.LevelError, []string{"restore test failed", "app", "probe_failed", "probe exited 1"}}}},
+		"pass": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				rt := &slowRemoval{scriptedRuntime: newScriptedRuntime(volumeContainer("app", map[string]string{
+					"ballast.enable": "true", "ballast.schedule": "@every 900h", "ballast.verify.schedule": "@every 1h",
+					"ballast.verify.mode": "stream-restore", "ballast.verify.restore": "import", "ballast.verify.probe": "count"})),
+					began: make(chan struct{}), goOn: make(chan struct{})}
+				rt.ExecResults = []runtimetest.ExecResult{{Match: "count", Exit: tc.exit}}
+				stop := startDeps(Deps{Runtime: rt, Engine: &dumpEngine{}, Notifier: notifier, Logger: discardLog(),
+					Config: volumeConfig(stateDir, "@daily")})
+				<-rt.began
+				stopped := make(chan error)
+				go func() { stopped <- stop() }()
+				synctest.Wait()
+				close(rt.goOn)
+				if err := <-stopped; err != nil {
+					t.Error(err)
+				}
+				checkAlerts(t, sent, tc.want...)
+				if records, _ := filepath.Glob(filepath.Join(stateDir, "verifies", "app", "*.json")); len(records) != 1 {
+					t.Errorf("%d verify records, want 1", len(records))
 				}
 			})
 		})

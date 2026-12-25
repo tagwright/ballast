@@ -59,11 +59,13 @@ func (r *registry) scheduleVerify(sched *schedule.Scheduler, deps orchestrator.D
 //
 // Anything but a pass is an Error notification: nobody sees a scheduled verify
 // run, so an unread log line is all that would tell of a backup that does not
-// restore. ballast.notify.suppress mutes it. So does the daemon's own stop,
-// which cuts a verify off with an outcome that says nothing about the backup.
+// restore. ballast.notify.suppress mutes it. A verify that the daemon's own stop
+// cut off sends nothing either, since its outcome says nothing about the backup.
+// One that had its verdict before the stop does, even when the stop came while it
+// cleaned up.
 func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *discovery.BackupSpec, log *slog.Logger) {
 	alert := func(title, body string) {
-		if ctx.Err() == nil && !spec.NotifySuppress {
+		if !spec.NotifySuppress {
 			notify(log, deps.Notifier, courier.LevelError, title, body)
 		}
 	}
@@ -72,7 +74,9 @@ func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *disco
 	container, err := deps.Runtime.Inspect(ctx, spec.ContainerID)
 	if err != nil {
 		log.Error("daemon: verify inspect container", "service", spec.Service, "error", err)
-		alert(notRun, fmt.Sprintf("Scheduled verify of %s did not run: inspect container: %v", spec.Service, err))
+		if ctx.Err() == nil {
+			alert(notRun, fmt.Sprintf("Scheduled verify of %s did not run: inspect container: %v", spec.Service, err))
+		}
 		return
 	}
 
@@ -104,17 +108,20 @@ func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *disco
 	if v.ReasonCode != nil && v.Reason != nil {
 		outcome = fmt.Sprintf("%s (%s): %s", v.Result, *v.ReasonCode, *v.Reason)
 	}
+	if v.ReasonCode != nil && *v.ReasonCode == "cancelled" {
+		alert = func(string, string) {}
+	}
 	// The reason of a mismatch quotes what the probe printed, which can be
-	// production data. That stays out of an alert.
-	told, mismatch := outcome, v.ReasonCode != nil && *v.ReasonCode == "expect_mismatch"
+	// production data. That stays in the record, out of the log and the alert.
+	mismatch := v.ReasonCode != nil && *v.ReasonCode == "expect_mismatch"
 	if mismatch {
-		told = fmt.Sprintf("%s (%s): the output of the probe did not match ballast.verify.expect %q.", v.Result, *v.ReasonCode, spec.Verify.Expect)
+		outcome = fmt.Sprintf("%s (%s): the output of the probe did not match ballast.verify.expect %q.", v.Result, *v.ReasonCode, spec.Verify.Expect)
 	}
 	if err != nil {
 		// The verify itself ran. What failed is keeping its record.
 		log.Error("daemon: scheduled verify record not written", "service", spec.Service, "result", outcome, "error", err)
 		alert("Ballast: restore test has no record",
-			fmt.Sprintf("Scheduled verify of %s: the record could not be written: %v. The result was %s", spec.Service, err, told))
+			fmt.Sprintf("Scheduled verify of %s: the record could not be written: %v. The result was %s", spec.Service, err, outcome))
 		return
 	}
 	if v.Result == "pass" {
@@ -127,7 +134,7 @@ func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *disco
 		title = "Ballast: restore test " + v.Result
 	}
 	if mismatch {
-		told += fmt.Sprintf(" The verify record %s has the output.", v.VerifyID)
+		outcome += fmt.Sprintf(" The verify record %s has the output.", v.VerifyID)
 	}
-	alert(title, fmt.Sprintf("Scheduled verify of %s: %s", spec.Service, told))
+	alert(title, fmt.Sprintf("Scheduled verify of %s: %s", spec.Service, outcome))
 }
