@@ -102,7 +102,26 @@ quiesced so it reflects exactly what the snapshot captured. The record's
 manifest file, and its `location` under the state directory. A later
 files-mode verify diffs a restored snapshot against this manifest.
 
-The manifest costs a full hash pass over the volume, so it is deliberately
+A file that `ballast.exclude` or `ballast.exclude-caches` kept out of the
+snapshot is not in the manifest. For each file an exclude covers, Ballast looks
+in the new snapshot, and leaves the file out only when it is not there. A file
+that is missing from the snapshot for any other reason stays in the manifest,
+and the verify of that snapshot fails. That includes a file that was created
+after the snapshot and before the manifest. `ballast.stop` prevents that. When
+the snapshot cannot be listed, no manifest is recorded. The same happens when
+two file names differ only in bytes that are not valid UTF-8 and the snapshot
+has just one of them.
+
+The manifest file is Ballast's own format and can change between releases. An
+entry whose path is not valid UTF-8 has the exact path in `path_base64`. `links`
+says where the data of a symlinked mount was when the backup ran.
+
+A manifest from a release before 00.07.01 still loads. It lists excluded files
+too, and has a wrong name for a file whose name is not valid UTF-8, so a verify
+of such a snapshot fails with `manifest_mismatch`. The next backup records a
+right one.
+
+The manifest costs a full hash pass over the files in it, so it is deliberately
 opt-in by the presence of verify configuration. A service with no verify
 config records `manifest: null` and runs no hash pass.
 
@@ -187,13 +206,22 @@ Field by field (see the schema for exact types and the null rules):
   `restore_failed`, `restore_timeout`, `snapshot_missing`, `image_unavailable`,
   `scratch_unavailable`, `runtime_unavailable`, `cancelled`, `other`) is never
   a pass anywhere downstream.
+- `expect` is matched against the first 1 MiB of the probe's stdout. When the
+  probe printed more and nothing in that part matched, the verify is
+  `inconclusive` with `other`, because the match can be in the rest. A regular
+  expression has to match before the end of that part. The same holds for a
+  files-mode probe that ended while a process it had started kept its output
+  open: the output is read for 5 more seconds.
 - `checked` is an open integer map; `files`, `bytes`, `rows` are documented
-  keys, and any other (`documents`, `objects`, ...) is permitted.
+  keys, and any other (`documents`, `objects`, ...) is permitted. `rows` is set
+  when the probe printed one whole number and nothing else.
 - `manifest_compare` is the files-mode diff against the backup-time manifest
   (`entries_expected`, `entries_matched`, `mismatched`, `missing`, `extra`),
   `null` in the other modes.
 - `probe_output` is a bounded excerpt of the probe's stdout (4096 bytes) plus a
-  SHA-256 over the full stdout, `null` when no probe ran.
+  SHA-256 over the full stdout, `null` when no probe ran. In files mode, `exit`
+  is `null` for a probe that was cut off by the timeout or a cancel, and the
+  excerpt has what it printed until then.
 - `scratch_destroyed` and `scratch_destroy_error` report the teardown: a leaked
   scratch copy of production data is a finding in its own right, so cleanup is
   part of the evidence.
@@ -211,17 +239,26 @@ selection as the snapshot holds it, the host path Ballast backed up from after
 narrowed to the selection on a `/` boundary (`/backups/2026-12-2` takes in
 nothing under `/backups/2026-12-24`). So `checked.files` and `checked.bytes`
 are that set's count and size, and `extra` counts files restored beyond it. A service with neither label gets the record it always did, a `dataset` of
-`<service> (files: N paths)` and `items` naming every backed-up path.
+`<service> (files: N paths)` and `items` naming every path in the snapshot.
+
+**A mount that is a symlink.** The paths are those of the snapshot, and not where
+the link leads when the verify runs. The manifest says where the data was. Without
+a manifest that says so, the path is used as it is when the snapshot has it, and
+otherwise the link as it is now, if the snapshot has what it leads to. A snapshot
+from a release before 00.07.01 has the link itself and none of the data, so its
+verify is `inconclusive`.
+
+A files-mode verify without a probe is `inconclusive` with `other` when the
+snapshot has no linked manifest, and when the manifest has no entry. There is
+nothing to assert against, and a pass on an empty set would prove nothing.
 
 A partial verify is `inconclusive` with `reason_code` `other`, and nothing
 restored, when the selection finds nothing to check. Four things cause it. The
 `verify.include-newest` pattern matches no entry. A `verify.include` path is
 not in the snapshot. The path lies under no backed-up mount. The snapshot's
 listing fails. A listing that times out is `restore_timeout`. One cut off by
-cancellation is `cancelled`. With no probe, two more cases are `inconclusive`
-`other`: a snapshot with no linked manifest, and a manifest with no entry under
-the selection. There is nothing to assert against, and a pass on an
-empty set would prove nothing. When a verify ends before it makes its
+cancellation is `cancelled`. With no probe, so is a manifest with no entry under
+the selection, with `other`. When a verify ends before it makes its
 environment, `environment` still names the one planned for the mode. Files mode
 names the scratch directory path. Container and stream-restore modes name the
 throwaway container, with its image and network when the image is known.
