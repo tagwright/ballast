@@ -347,6 +347,7 @@ func TestRun_ScheduledVerifyAlerts(t *testing.T) {
 		run    time.Duration
 		want   []alert
 		never  string
+		record string // text the verify record has to hold
 	}{
 		{
 			name: "fail",
@@ -364,6 +365,23 @@ func TestRun_ScheduledVerifyAlerts(t *testing.T) {
 			}},
 			want:  []alert{{courier.LevelError, []string{"Scheduled verify of app", "inconclusive", "other", "list snapshots", "URL is not valid", "Percent-encode"}}},
 			never: "hun",
+		},
+		{
+			name:   "output that does not match",
+			labels: map[string]string{"ballast.verify.probe": "echo ada''@example.invalid", "ballast.verify.expect": "417 rows"},
+			want:   []alert{{courier.LevelError, []string{"restore test failed", "app", "fail", "expect_mismatch", "did not match", `"417 rows"`, "The verify record "}}},
+			never:  "ada@", record: "ada@example.invalid",
+		},
+		{
+			name:   "output that does not match, and no record",
+			labels: map[string]string{"ballast.verify.probe": "echo ada''@example.invalid", "ballast.verify.expect": "417 rows"},
+			before: func(t *testing.T, _ *scriptedRuntime, stateDir string) {
+				if err := os.WriteFile(filepath.Join(stateDir, "verifies"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want:  []alert{{courier.LevelError, []string{"app", "expect_mismatch", "record could not be written"}}},
+			never: "ada@",
 		},
 		{
 			name: "a reason longer than a channel takes",
@@ -435,12 +453,42 @@ func TestRun_ScheduledVerifyAlerts(t *testing.T) {
 				if tc.never != "" && strings.Contains(fmt.Sprint(sent.notifications()), tc.never) {
 					t.Errorf("a notification holds %q: %+v", tc.never, sent.notifications())
 				}
-				if records, _ := filepath.Glob(filepath.Join(stateDir, "verifies", "app", "*.json")); tc.want == nil && len(records) != 1 {
-					t.Errorf("%d verify records, want 1: no alert proves nothing if no verify ran", len(records))
+				records, _ := filepath.Glob(filepath.Join(stateDir, "verifies", "app", "*.json"))
+				if (tc.want == nil || tc.record != "") && len(records) != 1 {
+					t.Fatalf("%d verify records, want 1: no alert proves nothing if no verify ran", len(records))
+				}
+				if tc.record != "" {
+					if kept, err := os.ReadFile(records[0]); err != nil || strings.Count(string(kept), tc.record) != 2 {
+						t.Errorf("the record does not hold %q in its reason and in the probe's output: %s (%v)", tc.record, kept, err)
+					}
 				}
 			})
 		})
 	}
+}
+
+// TestRun_NoHostIdentity runs the daemon for a day without a host identity. No
+// scheduled verify can run then, for want of a record, and one Error says so.
+func TestRun_NoHostIdentity(t *testing.T) {
+	stateDir := t.TempDir()
+	notifier, sent := captureNotifier(t)
+	synctest.Test(t, func(t *testing.T) {
+		labels := func() map[string]string {
+			return map[string]string{"ballast.enable": "true", "ballast.verify.probe": "true", "ballast.verify.schedule": "@every 1h"}
+		}
+		eng := &backupEngine{}
+		ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
+		defer cancel()
+		if err := run(ctx, Deps{Runtime: newScriptedRuntime(volumeContainer("one", labels()), volumeContainer("two", labels())),
+			Engine: eng, Notifier: notifier, Logger: discardLog(), Config: volumeConfig(stateDir, "@every 7h"),
+			Clock: time.Now, Version: "test"}); err != nil {
+			t.Error(err)
+		}
+		if n := eng.count("one"); n != 3 {
+			t.Errorf("one was backed up %d times, want 3", n)
+		}
+		checkAlerts(t, sent, alert{courier.LevelError, []string{"no scheduled restore tests", stateDir, "no scheduled verify runs", "Backups go on"}})
+	})
 }
 
 // TestRun_LabelAlerts starts the daemon over one container for each thing that

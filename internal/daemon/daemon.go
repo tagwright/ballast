@@ -180,6 +180,13 @@ func run(ctx context.Context, d Deps) error {
 		Trigger:  "schedule",
 	}
 
+	if d.HostID == "" {
+		logger.Error("daemon: no host identity, so no scheduled verify runs", "state_dir", cfg.StateDir)
+		notify(logger, out, courier.LevelError, "Ballast: no scheduled restore tests",
+			fmt.Sprintf("ballast could not read or create the identity of this host in state_dir %q, so no scheduled verify runs and no records are written. Backups go on. Check that ballast can write to that folder and that its host_id file is not damaged, then restart ballast. The log has the error.",
+				cfg.StateDir))
+	}
+
 	reg := newRegistry()
 
 	if err := discoverAll(ctx, d.Runtime, cfg, reg, sched, deps, logger, out); err != nil {
