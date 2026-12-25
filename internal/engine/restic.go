@@ -164,9 +164,9 @@ func (r *Restic) Backup(ctx context.Context, req BackupRequest) (BackupResult, e
 	// plain close indistinguishable from a clean end of input (see
 	// runStreamBackup's doc comment in the orchestrator package for the
 	// full mechanics). So restic itself can complete and exit 0, printing a
-	// real "summary" message with a real snapshot ID, while cmd.Wait()
-	// still surfaces a non-nil error here because Go's own stdin-copy
-	// goroutine failed. Returning that summary's SnapshotID alongside the
+	// real "summary" message with a real snapshot ID, while run still
+	// surfaces a non-nil error here because the copy into its stdin
+	// failed. Returning that summary's SnapshotID alongside the
 	// error (instead of discarding it as BackupResult{}) is what lets a
 	// caller find and delete the snapshot restic wrote despite the failure,
 	// rather than losing track of it.
@@ -502,6 +502,12 @@ func (r *Restic) run(ctx context.Context, repo Repo, stdin io.Reader, args ...st
 // runOnce starts one restic child and waits for it. A cancelled context sends
 // the child SIGTERM, so restic removes its own lock, and kills it only after
 // termGrace.
+//
+// The copy into the child's stdin is runOnce's own. Given as cmd.Stdin, a dump
+// that is silent would hold a call whose child has long failed: os/exec waits
+// for its copy to come back from Read, WaitDelay or not. So runOnce returns
+// once the child has exited, and stdin can still be in Read then. The caller
+// ends that Read.
 func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, args []string) (runResult, error) {
 	env, cleanup, err := r.childEnv(repo)
 	if err != nil {
@@ -513,15 +519,37 @@ func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, args [
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = termGrace
 	cmd.Env = env
-	if stdin != nil {
-		cmd.Stdin = stdin
-	}
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 
-	runErr := cmd.Run()
+	var stdinPipe io.WriteCloser
+	if stdin != nil {
+		if stdinPipe, err = cmd.StdinPipe(); err != nil {
+			return runResult{}, fmt.Errorf("engine: restic stdin: %w", err)
+		}
+	}
+	copied := make(chan error, 1)
+	runErr := cmd.Start()
+	if runErr == nil {
+		if stdin != nil {
+			go func() {
+				_, cerr := io.Copy(stdinPipe, stdin)
+				copied <- cerr // before the close, so it is there once the child sees the end
+				_ = stdinPipe.Close()
+			}()
+		}
+		runErr = cmd.Wait()
+	}
+	if runErr == nil && stdin != nil {
+		// Exit 0 is a success only when the child had all of its input.
+		select {
+		case runErr = <-copied:
+		default:
+			runErr = errors.New("exited before it had read its input to the end")
+		}
+	}
 
 	res := runResult{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
 	if runErr == nil {

@@ -44,7 +44,9 @@ type Engine interface {
 	EnsureRepo(ctx context.Context, repo Repo) error
 
 	// Backup writes one snapshot. Exactly one source is set on the request:
-	// Paths for a filesystem backup, or Stdin for a streamed dump.
+	// Paths for a filesystem backup, or Stdin for a streamed dump. Backup
+	// returns once the engine has ended, and a Read of Stdin can then still be
+	// in progress. The caller ends it, by closing what it reads from.
 	Backup(ctx context.Context, req BackupRequest) (BackupResult, error)
 
 	// Forget applies a retention policy, deleting snapshots the policy does not
@@ -134,7 +136,7 @@ type BackupRequest struct {
 
 	// Source: exactly one of Paths or Stdin is set.
 	Paths         []string  // filesystem backup
-	Stdin         io.Reader // streamed dump (piped from an exec)
+	Stdin         io.Reader // streamed dump (piped from an exec), see Engine.Backup
 	StdinFilename string    // stable filename for a streamed snapshot
 }
 

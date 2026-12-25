@@ -6,11 +6,13 @@ package engine
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -120,6 +122,61 @@ exit 11`)
 	want := []string{"backup --retry-lock 2m --json --host svc --stdin --stdin-filename db.sql"}
 	if got := calls(); !equalLines(got, want) {
 		t.Fatalf("calls = %q, want %q", got, want)
+	}
+}
+
+// A restic that fails while its dump sits silent ends the backup at once, with
+// restic's own error. The dump's Read is still blocked at that point.
+func TestStdinBackupEndsWithItsChild(t *testing.T) {
+	bin, _ := scriptRestic(t, `echo "Fatal: no space left on device" >&2
+exit 1`)
+	silent, stop := io.Pipe()
+	defer stop.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewRestic(bin).Backup(context.Background(), BackupRequest{Repo: testRepo(), Stdin: silent})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "no space left on device") {
+			t.Fatalf("Backup error = %v, want restic's text", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Backup had not returned 5s after restic exited")
+	}
+}
+
+// restic's exit 0 is a good backup only when restic had the whole dump: one
+// that failed on the way, or that restic did not read to its end, is an error,
+// and the snapshot id still comes back so the caller can delete it.
+func TestStdinBackupNeedsTheWholeDump(t *testing.T) {
+	const summary = `echo '{"message_type":"summary","snapshot_id":"abc123"}'`
+	broken := errors.New("dump failed")
+	silent, stop := io.Pipe()
+	defer stop.Close()
+	for name, tc := range map[string]struct {
+		body  string
+		stdin io.Reader
+		ok    bool
+	}{
+		"whole dump":           {"cat >/dev/null; " + summary, strings.NewReader("dump"), true},
+		"the dump failed":      {"cat >/dev/null; " + summary, io.MultiReader(strings.NewReader("du"), iotest.ErrReader(broken)), false},
+		"restic stopped early": {summary, silent, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			bin, _ := scriptRestic(t, tc.body)
+			res, err := NewRestic(bin).Backup(context.Background(), BackupRequest{Repo: testRepo(), Stdin: tc.stdin})
+			if (err == nil) != tc.ok {
+				t.Errorf("Backup error = %v, want success: %v", err, tc.ok)
+			}
+			if name == "the dump failed" && !errors.Is(err, broken) {
+				t.Errorf("Backup error = %v, want one that wraps the dump's", err)
+			}
+			if res.SnapshotID != "abc123" {
+				t.Errorf("snapshot id = %q, want abc123", res.SnapshotID)
+			}
+		})
 	}
 }
 
