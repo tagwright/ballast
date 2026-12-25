@@ -22,6 +22,35 @@ recognized labels. The alert exists so an operator who believes they set a
 policy never learns, months later, that the mistyped label did nothing; the
 backup keeps running so a typo never silently costs a working backup.
 
+A mistyped `ballast.enable` is the one typo that does cost the backup. So a
+container that has no `ballast.enable` value, but does have an unrecognized
+label (`ballast.enabled`), gets an Error-level alert that says it is not backed
+up. Set `ballast.enable` to `"false"` to say that is intended. Recognized labels
+without `ballast.enable` raise nothing, so a template can carry them.
+
+## Alerts about labels
+
+The daemon says what is wrong with a container's labels once each time the
+container starts, and once when the daemon itself starts:
+
+- **Error**, when the service is not backed up: a value that does not parse, a
+  combination that is not allowed, a mistyped `ballast.enable`, or a service
+  name another container already has.
+- **Error**, when a schedule does not work. The service is still backed up, on
+  the global schedule. A global schedule that does not work falls back to
+  `@daily`, and `prune_schedule` and `check_schedule` to `@weekly` and
+  `@monthly`.
+- **Warning**, when the service is backed up without all of what the labels or
+  mounts ask for: an unrecognized label, a mount no `host_roots` entry covers,
+  or a `ballast.volumes` token that matches nothing.
+
+`ballast.notify.suppress` does not mute these. Use `ballast.volumes.exclude` to
+leave out a mount on purpose, and the alert about it goes too.
+
+If two containers have the same service name, the one that is running is backed
+up. Containers made by `docker compose run` carry the labels of their service
+and are always left out.
+
 You can mix the two prefixes on the same service, but not on the same key:
 setting both `ballast.repo` and `tagwright.backup.repo` to the *same* value
 is fine, and setting them to *different* values is a validation error (the
@@ -32,7 +61,7 @@ precedence between the two.
 
 | Label | Type | Default | Description |
 |---|---|---|---|
-| `enable` | bool | `false` | Opts the service in. Every other label is ignored unless this is `true`. |
+| `enable` | bool | `false` | Opts the service in. Every other label is ignored unless this is `true`, except that an unrecognized one raises an alert when this is not set. |
 | `name` | string | compose service name, else container name | Pins the identity used for service naming, repository path, and the master-key-derived repo password. Set this before renaming a service if you want to keep its backup history; see [docs/RECOVERY.md](RECOVERY.md). A single name: it may not contain `/` or `\`, and may not be `.` or `..`. |
 | `repo` | string | `default_destination` from `ballast.yml` | Selects a destination by name from the `destinations` map in `ballast.yml`. |
 | `repo.path` | string | resolved service name | Sub-path within the destination's repository namespace. `/` is allowed inside it, but a `..` segment is rejected. |
@@ -61,9 +90,9 @@ precedence between the two.
 | `exec.post.timeout` | Go duration | `5m` | How long ballast waits for `exec.post`. Past that it logs a warning, and the run does not fail for it. The command itself may keep running in the container. `0` means `5m` here, not "no limit". |
 | `exec.post.user` | string | container's default user | User `exec.post` runs as. |
 | `stop` | bool | `false` | Stops the container for the duration of the filesystem backup, restarting it afterward. A container that is not running is backed up as it is and not started, and the run says so with a warning in the log and a Warning notification. Requires `enable_stop: true` (or `BALLAST_ENABLE_STOP=true`). Incompatible with any `stream.<id>.*` label on the same service (a stopped container can't run a stream command). |
-| `schedule` | cron expression or alias (e.g. `@daily`) | global `schedule` from `ballast.yml` (itself defaulting to `@daily`) | This service's own backup schedule. |
+| `schedule` | cron expression or alias (e.g. `@daily`) | global `schedule` from `ballast.yml` (itself defaulting to `@daily`) | This service's own backup schedule. One that is not valid, or matches no date, raises an Error alert, and the service is backed up on the global schedule instead. |
 | `tags` | CSV | none | Extra tags appended to Ballast's own automatic tags on every snapshot for this service. |
-| `notify.suppress` | bool | `false` | Mutes this service's alert-channel notifications (both success and failure). The Gatus-style telemetry/health push still runs, since it isn't an alert. |
+| `notify.suppress` | bool | `false` | Mutes this service's alert-channel notifications: its backups, both success and failure, and its scheduled verifies. [Alerts about its labels](#alerts-about-labels) still come through. The Gatus-style telemetry/health push still runs, since it isn't an alert. |
 | `notify.on-success` | bool | `false` | Notifies this service's successful backups at Warning level instead of Info, so successes surface on channels configured to only forward warnings and errors. Failures already notify at Error and are unaffected. |
 | `verify` | bool | `false` | Bare opt-in: a service carrying any `verify.*` label (or a bare `verify`) has a backup-time manifest built for it, and can be checked with `ballast verify`. |
 | `verify.mode` | `files`, `container`, `stream-restore` | `files` | The restore mechanism. `files` restores to a scratch directory and diffs the restored tree against the backup-time manifest. `container` restores volume data into fresh scratch volumes, boots a throwaway copy of the service image with them attached on an isolated network, and runs the probe inside it. `stream-restore` restores a streamed dump to scratch, boots a throwaway container of the declared image on an isolated network, pipes the dump into the restore client on its stdin, and runs the probe there. |
@@ -76,7 +105,7 @@ precedence between the two.
 | `verify.env.<KEY>` | string | none | Environment entry for the throwaway container, most commonly the bootstrap credentials a database image needs (e.g. `verify.env.POSTGRES_PASSWORD`). These are throwaway-copy bootstrap values, not secrets resolved from a store. |
 | `verify.user` | string | image's default user | User the probe, restore, and ready commands run as inside the throwaway container. |
 | `verify.data-engine` | string | unset | Informational free-string hint recorded as the record's `data_engine` (`postgres`, `mariadb`, `mongo`, `files`, ...). Never validated against a list, never load-bearing; it only spares a consumer from parsing the dataset text. |
-| `verify.schedule` | cron expression or alias | unset | Optional local schedule for single-host operators; the daemon runs the verify on this cadence. Billet drives verify fleet-wide instead, so most deployments leave it unset. |
+| `verify.schedule` | cron expression or alias | unset | Optional local schedule for single-host operators; the daemon runs the verify on this cadence, and raises an Error alert with the result and the reason for any verify that is not a pass or could not run. A schedule that is not valid raises an Error alert, and no scheduled verify runs. Billet drives verify fleet-wide instead, so most deployments leave it unset. |
 | `verify.include` | absolute container path | unset | Files mode only. Restore and check only this path (a file, or a directory and everything under it) instead of the whole snapshot. The path is clean (no trailing `/`, no `.` or `..` segment) and lies under a backed-up mount, named by its container-side destination like `ballast.volumes`. A path under no backed-up mount is a discovery warning and the verify is `inconclusive`. So is a path the snapshot does not hold, and a failed listing of the snapshot. Nothing is restored in any of these. Exclusive with `verify.include-newest`. Either label with `container` or `stream-restore` mode is a discovery error. A declared `verify.probe` runs from the scratch directory. It sees only the selection, which keeps its full path there. A probe that counts nights or names another night's folder will not find them. |
 | `verify.include-newest` | absolute container path ending in a pattern | unset | Files mode only. Restore and check only the newest entry directly under a parent directory. The value is the parent, then `/`, then a pattern: the parent is literal, and the pattern is Go `path.Match` syntax on the last segment only (`/backups/20??-??-??`). Ballast takes the entries directly under the parent, of any type, whose name matches the pattern. It picks the highest name by byte order. Names must therefore sort in time order as text (ISO dates, zero-padded counters). Modification time is not used. Pick a pattern that excludes other entries: `/backups/*` picks `pull.log` when it sorts highest. No match is `inconclusive`, never a pass. A value with no pattern segment (`/`) is a discovery error. Same path, mode, exclusivity and probe rules as `verify.include`. |
 

@@ -77,10 +77,13 @@ state_dir: /var/lib/ballast
 # as the recommended deploy mounts that same path read-only into the
 # Ballast container (see README.md), named volumes just work. host_roots
 # is only needed for extra bind-mount roots outside that standard layout,
-# merged on top of the automatic default rather than replacing it.
+# merged on top of the automatic default rather than replacing it. An entry
+# for /var/lib/docker/volumes itself is used in place of the default. To cover
+# the whole host with one mount, map "/".
 #
 # host_roots:
 #   /srv/binds: /srv/binds
+#   /: /host
 
 # Alert channels. Each fires on the orchestrator's outcome per its
 # min_level. Settings that are credentials are secret names, never literal
