@@ -546,7 +546,7 @@ func TestRun_LabelAlerts(t *testing.T) {
 			name: "one file name on two streams",
 			labels: map[string]string{"ballast.enable": "true", "ballast.stream.db.command": "dump", "ballast.stream.db.filename": "dump.sql",
 				"ballast.stream.wiki.command": "dump", "ballast.stream.wiki.filename": "dump.sql"}, backed: true,
-			want: []alert{{courier.LevelError, []string{"service app is backed up", "no old snapshots", `"db" and "wiki"`, "ballast.stream.wiki.filename"}}},
+			want: []alert{{courier.LevelError, []string{"service app is backed up", "no old snapshots", `"db" and "wiki"`, "copy the dumps you still need", "ballast.stream.wiki.filename"}}},
 		},
 		{name: "nothing wrong", labels: map[string]string{"ballast.enable": "true"}, backed: true},
 	} {

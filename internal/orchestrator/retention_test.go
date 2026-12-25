@@ -420,7 +420,7 @@ func TestLabelsThatHoldRetention(t *testing.T) {
 		{"a negative value beside a good one", map[string]string{"ballast.retention.daily": "-1", "ballast.retention.last": "3"}, []string{`ballast.retention.daily is "-1"`}},
 		{"a negative value under the alias", map[string]string{"tagwright.backup.retention.yearly": "-20"}, []string{`retention.yearly is "-20"`}},
 		{"two negative values", map[string]string{"ballast.retention.hourly": "-1", "ballast.retention.weekly": "-2"}, []string{"retention.hourly", "retention.weekly"}},
-		{"one file name on two streams", streams("app.filename", "dump.sql", "wiki.filename", "dump.sql"), []string{`"app" and "wiki"`, `"dump.sql"`}},
+		{"one file name on two streams", streams("app.filename", "dump.sql", "wiki.filename", "dump.sql"), []string{`"app" and "wiki"`, `"dump.sql"`, "copy the dumps you still need"}},
 		{"a file name that is the other stream's id", streams("app.filename", "wiki"), []string{`"app" and "wiki"`}},
 		{"two spellings of one file name", streams("app.filename", "dump.sql", "wiki.filename", "/./dump.sql"), []string{`"app" and "wiki"`}},
 		{"two file names", streams("app.filename", "app.sql", "wiki.filename", "wiki.sql"), nil},

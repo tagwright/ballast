@@ -187,7 +187,7 @@ func sharedFilenames(streams []StreamSpec) (held []string) {
 			first[stored] = s.ID
 			continue
 		}
-		held = append(held, fmt.Sprintf("Streams %q and %q both save their dump as %q, so restic cannot tell the dumps apart. Give one of them another name with ballast.stream.%s.filename.",
+		held = append(held, fmt.Sprintf("Streams %q and %q both save their dump as %q, so restic cannot tell the dumps apart. First copy the dumps you still need to another place, because old ones are deleted again from the next run after the change. Then give one of the streams another name with ballast.stream.%s.filename.",
 			other, s.ID, s.Filename, s.ID))
 	}
 	return held
