@@ -17,6 +17,8 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -415,10 +417,25 @@ func applyDefaults(cfg *Config) {
 // empty by default. Any host_roots entries the user configures in
 // ballast.yml are merged on top of (never replace) this baseline, so a user
 // who adds a bind-mount root does not lose named-volume discovery.
+//
+// The host side of each entry is cleaned, so an entry for the baseline root
+// replaces it however it is spelled. Of two entries for one root, the one
+// spelled in the clean form wins, and otherwise the first in sorted order.
 func withDefaultHostRoots(existing map[string]string) map[string]string {
 	merged := map[string]string{defaultDockerVolumesRoot: defaultDockerVolumesRoot}
-	for k, v := range existing {
-		merged[k] = v
+	keys := make([]string, 0, len(existing))
+	for k := range existing {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	configured := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		root := filepath.Clean(k)
+		if configured[root] && k != root {
+			continue
+		}
+		configured[root] = true
+		merged[root] = existing[k]
 	}
 	return merged
 }

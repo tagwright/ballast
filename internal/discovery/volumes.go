@@ -128,7 +128,8 @@ func translateHostPath(source string, hostRoots map[string]string) (string, bool
 	bestPrefix, bestTarget := "", ""
 	for prefix, target := range hostRoots {
 		cp := filepath.Clean(prefix)
-		if clean != cp && !strings.HasPrefix(clean, cp+string(filepath.Separator)) {
+		// The root prefix already ends in the separator.
+		if clean != cp && !strings.HasPrefix(clean, strings.TrimSuffix(cp, "/")+"/") {
 			continue
 		}
 		if len(cp) > len(bestPrefix) {

@@ -187,3 +187,61 @@ func TestDiscoverRejectsUnsafePathLabels(t *testing.T) {
 		}
 	}
 }
+
+// TestDiscoverRootHostRoot mounts the whole host, the way host_roots says it.
+func TestDiscoverRootHostRoot(t *testing.T) {
+	hostRoots := map[string]string{"/": "/host", "/srv/binds": "/binds"}
+	for source, want := range map[string]string{
+		"/srv/x":       "/host/srv/x",
+		"/":            "/host",
+		"/srv/binds/x": "/binds/x", // the longest prefix still wins
+		"/srv/bindsx":  "/host/srv/bindsx",
+	} {
+		c := runtime.Container{
+			ID: "c1", Name: "app",
+			Labels: map[string]string{"ballast.enable": "true"},
+			Mounts: []runtime.Mount{{Type: runtime.MountBind, Source: source, Destination: "/data"}},
+		}
+		spec, warnings, err := Discover(c, &config.Config{HostRoots: hostRoots})
+		if err != nil || len(warnings) != 0 {
+			t.Errorf("%s: error %v and warnings %q, want none", source, err, warnings)
+			continue
+		}
+		if len(spec.Paths) != 1 || spec.Paths[0] != want {
+			t.Errorf("%s is backed up as %v, want %s", source, spec.Paths, want)
+		}
+	}
+}
+
+// TestDiscoverConfiguredRootBeatsBuiltIn sets the Docker volumes root in
+// host_roots with a trailing slash. It is the same root as the built-in one, and
+// the configured entry is used, every time.
+func TestDiscoverConfiguredRootBeatsBuiltIn(t *testing.T) {
+	for _, tc := range []struct{ env, want string }{
+		{"/var/lib/docker/volumes/=/mnt/volumes", "/mnt/volumes/db/_data"},
+		{"/var/lib/docker/volumes=/mnt/volumes", "/mnt/volumes/db/_data"},
+		{"/var/lib/docker/volumes/=/slash,/var/lib/docker/volumes=/plain,/var/lib/docker//volumes=/double", "/plain/db/_data"},
+		{"/srv=/host/srv", "/var/lib/docker/volumes/db/_data"},
+	} {
+		t.Setenv("BALLAST_HOST_ROOTS", tc.env)
+		got := map[string]int{}
+		for range 200 {
+			cfg, err := config.Load("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec, _, err := Discover(runtime.Container{
+				ID: "c1", Name: "db",
+				Labels: map[string]string{"ballast.enable": "true"},
+				Mounts: []runtime.Mount{{Type: runtime.MountVolume, Name: "db", Source: "/var/lib/docker/volumes/db/_data", Destination: "/data"}},
+			}, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got[strings.Join(spec.Paths, " ")]++
+		}
+		if got[tc.want] != 200 {
+			t.Errorf("BALLAST_HOST_ROOTS=%s: 200 lookups gave %v, want %s each time", tc.env, got, tc.want)
+		}
+	}
+}
