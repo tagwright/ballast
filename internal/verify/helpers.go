@@ -29,13 +29,17 @@ const labelKey = "ballast-verify"
 // contract's command_output.stdout_excerpt maxLength.
 const maxExcerpt = 4096
 
-// captureWriter hashes and counts an unbounded stdout stream in O(1) memory
-// while retaining only the first maxExcerpt bytes for the record's excerpt. It
-// is the sink execCapture copies a command's stdout into.
+// maxMatched bounds the probe stdout that verify.expect is matched against.
+const maxMatched = 1 << 20
+
+// captureWriter hashes and counts an unbounded stdout stream while keeping only
+// its first maxMatched bytes, which verify.expect is matched against and the
+// record's excerpt is cut from. It is the sink a command's stdout is copied into.
 type captureWriter struct {
-	h       hash.Hash
-	n       uint64
-	excerpt []byte
+	h    hash.Hash
+	n    uint64
+	kept []byte
+	held bool // a process the command left behind kept stdout open, so it was closed before its end
 }
 
 func newCapture() *captureWriter { return &captureWriter{h: sha256.New()} }
@@ -43,13 +47,7 @@ func newCapture() *captureWriter { return &captureWriter{h: sha256.New()} }
 func (w *captureWriter) Write(p []byte) (int, error) {
 	w.h.Write(p)
 	w.n += uint64(len(p))
-	if len(w.excerpt) < maxExcerpt {
-		room := maxExcerpt - len(w.excerpt)
-		if room > len(p) {
-			room = len(p)
-		}
-		w.excerpt = append(w.excerpt, p[:room]...)
-	}
+	w.kept = append(w.kept, p[:min(len(p), maxMatched-len(w.kept))]...)
 	return len(p), nil
 }
 
@@ -58,8 +56,21 @@ func (w *captureWriter) sha() string {
 	return "sha256:" + hex.EncodeToString(w.h.Sum(nil))
 }
 
-// text returns the retained excerpt as a string.
-func (w *captureWriter) text() string { return string(w.excerpt) }
+// excerpt returns the start of the output, for the record.
+func (w *captureWriter) excerpt() string {
+	return string(w.kept[:min(len(w.kept), maxExcerpt)])
+}
+
+// unread says why kept is not the whole output, or "" when it is.
+func (w *captureWriter) unread() string {
+	switch {
+	case w.n > uint64(len(w.kept)):
+		return fmt.Sprintf("the probe printed more than the %d bytes that are searched", maxMatched)
+	case w.held:
+		return "a process the probe left running kept its output open"
+	}
+	return ""
+}
 
 // execCapture runs shellCmd through "sh -c" inside container id, streaming the
 // command's stdout into a captureWriter, then waits for its exit.
@@ -138,7 +149,11 @@ func remainingTimeout(ctx context.Context) time.Duration {
 // A bare expect is a literal substring. An expect with the "re:" prefix is a
 // regular expression (e.g. "re:^[1-9][0-9]*$"); one that does not compile
 // matches nothing.
-func expectMatches(expect, stdout string) bool {
+//
+// With cut set, stdout is only the start of the output. A literal in it is in the
+// whole output too. An expression has to match before the last character of it,
+// or it could be the cut that satisfies a "$" or a "\b".
+func expectMatches(expect, stdout string, cut bool) bool {
 	s := strings.TrimSpace(stdout)
 	// #519: regex is opt-in via a "re:" prefix; a bare expect is a LITERAL
 	// substring. The old "try to compile expect as a regex, else substring"
@@ -150,10 +165,10 @@ func expectMatches(expect, stdout string) bool {
 	// back to a substring that could accidentally match.
 	if pattern, ok := strings.CutPrefix(expect, "re:"); ok {
 		re, err := regexp.Compile(pattern)
-		if err != nil {
-			return false
+		if err == nil && cut {
+			re, err = regexp.Compile("(?:" + pattern + ")(?s:.)")
 		}
-		return re.MatchString(s)
+		return err == nil && re.MatchString(s)
 	}
 	return strings.Contains(s, expect)
 }

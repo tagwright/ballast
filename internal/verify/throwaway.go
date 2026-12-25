@@ -150,8 +150,8 @@ func (r *run) assertContainerProbe(containerID string) {
 		r.inconclusive(code, fmt.Sprintf("probe could not run: %v", transportErr))
 		return
 	}
-	r.v.ProbeOutput = probeOutput(exit, cw)
-	r.decideProbe(exit, cw.text())
+	r.v.ProbeOutput = probeOutput(&exit, cw)
+	r.decideProbe(exit, cw)
 }
 
 // findDumpFile locates the single dump file a restored stream snapshot produced

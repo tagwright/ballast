@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,6 +16,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
@@ -113,43 +116,66 @@ func (r *run) runFiles() {
 	r.pass()
 }
 
+// probeWaitDelay is how long a probe's output is still read after the probe has
+// ended or was killed. A process it left behind can hold the output open.
+const probeWaitDelay = 5 * time.Second
+
 // assertHostProbe runs the declared probe against the scratch directory on the
 // ballast host (its working directory is the scratch dir) and decides the
 // outcome. This executes an operator-declared shell command on the host, so it
 // is only ever the operator's own verify.probe, run against a copy of their own
 // data.
+//
+// The probe gets a process group of its own, so that whatever it started ends
+// with it when its time is up.
 func (r *run) assertHostProbe() {
-	vspec := r.spec.Verify
 	start := r.d.Now()
 
-	cmd := exec.CommandContext(r.vctx, "sh", "-c", vspec.Probe)
+	cmd := exec.CommandContext(r.vctx, "sh", "-c", r.spec.Verify.Probe)
 	cmd.Dir = r.scratchDir
 	cw := newCapture()
 	cmd.Stdout = cw
 	cmd.Stderr = io.Discard
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = probeWaitDelay
+	killGroup := func() error {
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return os.ErrProcessDone
+		}
+		return err
+	}
+	cmd.Cancel = killGroup
 
 	runErr := cmd.Run()
+	if cmd.Process != nil {
+		_ = killGroup() // what the probe left running reads a copy that is about to go
+	}
 	r.v.ProbeDurationMs = durMs(r.d.Now().Sub(start))
 
-	exit := 0
-	var transportErr error
-	if runErr != nil {
-		var exitErr *exec.ExitError
-		if ok := asExitError(runErr, &exitErr); ok {
-			exit = clamp255(exitErr.ExitCode())
-		} else {
-			transportErr = runErr
+	// The context first: a probe that was killed has an exit code too, and it
+	// says nothing about the backup.
+	if err := r.vctx.Err(); err != nil && runErr != nil {
+		if cmd.Process != nil {
+			r.v.ProbeOutput = probeOutput(nil, cw)
 		}
-	}
-
-	r.v.ProbeOutput = probeOutput(exit, cw)
-
-	if transportErr != nil {
-		code := r.ctxReasonCode(transportErr, "probe_timeout", "other")
-		r.inconclusive(code, fmt.Sprintf("probe could not run: %v", transportErr))
+		r.inconclusive(r.ctxReasonCode(err, "probe_timeout", "other"), fmt.Sprintf("the probe was cut off: %v", err))
 		return
 	}
-	r.decideProbe(exit, cw.text())
+
+	exit := 0
+	var exitErr *exec.ExitError
+	switch {
+	case errors.Is(runErr, exec.ErrWaitDelay):
+		cw.held = true // and the probe itself ended well
+	case errors.As(runErr, &exitErr):
+		exit = clamp255(exitErr.ExitCode())
+	case runErr != nil:
+		r.inconclusive("other", fmt.Sprintf("probe could not run: %v", runErr))
+		return
+	}
+	r.v.ProbeOutput = probeOutput(&exit, cw)
+	r.decideProbe(exit, cw)
 }
 
 // compareManifest diffs the restored scratch tree against entries, the

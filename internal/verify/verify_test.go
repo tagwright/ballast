@@ -187,6 +187,134 @@ func TestFilesModeManifestMismatch(t *testing.T) {
 	}
 }
 
+// filesFixture is a files-mode service with one file, its snapshot and the
+// manifest of it.
+func filesFixture(t *testing.T, v discovery.VerifySpec) (*discovery.BackupSpec, Deps) {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "srv", "a")
+	files := map[string][]byte{file: []byte("a")}
+	stateDir := t.TempDir()
+	stageManifest(t, stateDir, "svc", "6ddbafdc", files)
+	v.Mode = discovery.VerifyModeFiles
+	spec := baseSpec("svc", v)
+	spec.Paths = []string{filepath.Dir(file)}
+	eng := &fakeEngine{snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}}, files: files}
+	return spec, baseDeps(eng, &fakeRuntime{}, stateDir)
+}
+
+// A probe on the host that did not get to its end has no verdict, and nothing it
+// started goes on. One that ended by itself keeps its verdict.
+func TestHostProbeThatIsCutOff(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		probe   string // $F is a file outside the scratch directory
+		cancel  bool
+		expect  string
+		result  string
+		code    string
+		exit    int // -1 for none
+		stdout  string
+		atLeast time.Duration
+		atMost  time.Duration
+	}{
+		{name: "the shell itself", probe: "echo began; exec sleep 30", result: "inconclusive", code: "probe_timeout", exit: -1, stdout: "began\n", atMost: 4 * time.Second},
+		{name: "a child in a pipe", probe: "sleep 30 | cat", result: "inconclusive", code: "probe_timeout", exit: -1, atMost: 4 * time.Second},
+		{name: "a shell that waits for its child", probe: "(sleep 3; echo late >$F) & wait", result: "inconclusive", code: "probe_timeout", exit: -1, atMost: 4 * time.Second},
+		{name: "a child in a group of its own", probe: "setsid sleep 30 | cat", result: "inconclusive", code: "probe_timeout", exit: -1, atMost: 8 * time.Second},
+		{name: "cancelled", probe: "exec sleep 30", cancel: true, result: "inconclusive", code: "cancelled", exit: -1, atMost: 4 * time.Second},
+		{name: "an exit code of its own", probe: "exit 3", result: "fail", code: "probe_failed", exit: 3, atMost: 4 * time.Second},
+		{name: "done, and a process goes on", probe: "(sleep 7; echo late >$F) & echo ALLGOOD", expect: "ALLGOOD",
+			result: "pass", stdout: "ALLGOOD\n", atLeast: 5 * time.Second, atMost: 6900 * time.Millisecond},
+		{name: "done, a process goes on, and no match", probe: "(sleep 7; echo late >$F) & echo nothing", expect: "ALLGOOD",
+			result: "inconclusive", code: "other", stdout: "nothing\n", atLeast: 5 * time.Second, atMost: 6900 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			late := filepath.Join(t.TempDir(), "late")
+			timeout := 2 * time.Second
+			if tc.atLeast > 0 || tc.cancel {
+				timeout = time.Minute
+			}
+			spec, d := filesFixture(t, discovery.VerifySpec{Probe: "F=" + late + "; " + tc.probe, Expect: tc.expect, Timeout: timeout})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.cancel {
+				time.AfterFunc(time.Second, cancel)
+			}
+			start := time.Now()
+			v, err := Run(ctx, spec, runtime.Container{}, "latest", d)
+			took := time.Since(start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v.Result != tc.result || v.ReasonCode == nil != (tc.code == "") || tc.code != "" && *v.ReasonCode != tc.code {
+				t.Errorf("result=%s code=%s reason=%q, want %s %s", v.Result, deref(v.ReasonCode), deref(v.Reason), tc.result, tc.code)
+			}
+			if took < tc.atLeast || took > tc.atMost {
+				t.Errorf("it took %v, want %v to %v", took, tc.atLeast, tc.atMost)
+			}
+			if o := v.ProbeOutput; o == nil || (o.Exit == nil) != (tc.exit == -1) || o.Exit != nil && *o.Exit != tc.exit || *o.StdoutExcerpt != tc.stdout {
+				t.Errorf("probe_output = %+v, want exit %d and stdout %q", o, tc.exit, tc.stdout)
+			}
+			if !strings.Contains(tc.probe, "$F") {
+				return
+			}
+			time.Sleep(time.Until(start.Add(8 * time.Second)))
+			if _, err := os.Stat(late); err == nil {
+				t.Error("a process of the probe went on after the verify")
+			}
+		})
+	}
+}
+
+// verify.expect is matched against the first MiB of what the probe prints, and
+// the record keeps the first 4096 bytes. No match in output that is longer
+// proves nothing either way.
+func TestProbeOutputLongerThanTheExcerpt(t *testing.T) {
+	const x = "head -c %d /dev/zero | tr '\\0' x; "
+	for _, tc := range []struct {
+		name   string
+		probe  string
+		expect string
+		result string
+		code   string
+		rows   bool
+	}{
+		{name: "a match after 5000 bytes", probe: fmt.Sprintf(x, 5000) + "echo ALLGOOD", expect: "ALLGOOD", result: "pass"},
+		{name: "a match at the end of the first MiB", probe: fmt.Sprintf(x, 1<<20-2) + "echo OK", expect: "OK", result: "pass"},
+		{name: "a match behind it", probe: fmt.Sprintf(x, 2<<20) + "echo ALLGOOD", expect: "ALLGOOD", result: "inconclusive", code: "other"},
+		{name: "no match in 2 MiB", probe: fmt.Sprintf(x, 2<<20), expect: "ALLGOOD", result: "inconclusive", code: "other"},
+		{name: "the end of the MiB is not the end", probe: fmt.Sprintf(x, 1<<20-2) + "echo OK; echo FAILED", expect: "re:OK$", result: "inconclusive", code: "other"},
+		{name: "2 MiB and a bad exit", probe: fmt.Sprintf(x, 2<<20) + "exit 1", expect: "x", result: "fail", code: "probe_failed"},
+		{name: "no match in 5000 bytes", probe: fmt.Sprintf(x, 5000), expect: "ALLGOOD", result: "fail", code: "expect_mismatch"},
+		{name: "no match in a line", probe: "echo wrong", expect: "ALLGOOD", result: "fail", code: "expect_mismatch"},
+		{name: "a count after 5000 spaces", probe: "printf '%5000s' 42", result: "pass", rows: true},
+		{name: "a count, and more behind the MiB", probe: "echo 4; " + strings.Replace(fmt.Sprintf(x, 1<<20), " x;", " ' ';", 1) + "echo 2", result: "pass"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, d := filesFixture(t, discovery.VerifySpec{Probe: tc.probe, Expect: tc.expect})
+			v := mustRun(t, spec, runtime.Container{}, d)
+			if v.Result != tc.result || tc.code != "" && deref(v.ReasonCode) != tc.code {
+				t.Errorf("result=%s code=%s reason=%.300q, want %s %s", v.Result, deref(v.ReasonCode), deref(v.Reason), tc.result, tc.code)
+			}
+			if n := len(*v.ProbeOutput.StdoutExcerpt); n > 4096 {
+				t.Errorf("the excerpt has %d bytes", n)
+			}
+			if _, ok := v.Checked["rows"]; ok != tc.rows {
+				t.Errorf("checked = %v, want rows: %v", v.Checked, tc.rows)
+			}
+		})
+	}
+
+	// The probe of a throwaway container is read the same way.
+	rt := &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "app-db"}, execs: streamExecs(strings.Repeat("x", 2<<20), 0)}
+	spec := streamSpec("app-db")
+	spec.Verify.Expect = "ALLGOOD"
+	if v := mustRun(t, spec, rt.container, baseDeps(streamEngine(), rt, t.TempDir())); v.Result != "inconclusive" || deref(v.ReasonCode) != "other" {
+		t.Errorf("container: result=%s code=%s, want inconclusive, other", v.Result, deref(v.ReasonCode))
+	}
+}
+
 // --- stream-restore mode --------------------------------------------------
 
 func streamSpec(service string) *discovery.BackupSpec {
@@ -480,7 +608,9 @@ func TestProvisionerAbsentIsRuntimeUnavailable(t *testing.T) {
 // Snapshots when the repo was never created (the #896 shape).
 type errRepoMissing struct{}
 
-func (errRepoMissing) Error() string { return "Fatal: unable to open config file: repository does not exist" }
+func (errRepoMissing) Error() string {
+	return "Fatal: unable to open config file: repository does not exist"
+}
 
 func deref(s *string) string {
 	if s == nil {
