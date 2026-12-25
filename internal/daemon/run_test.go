@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,7 +25,9 @@ import (
 	"github.com/tagwright/courier"
 
 	"github.com/tagwright/ballast/internal/config"
+	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
+	"github.com/tagwright/ballast/internal/orchestrator"
 	"github.com/tagwright/core/runtime"
 	"github.com/tagwright/core/runtime/runtimetest"
 )
@@ -50,7 +53,7 @@ func (benignEngine) List(context.Context, engine.Repo, string, string) ([]engine
 	return nil, nil
 }
 func (benignEngine) Restore(context.Context, engine.RestoreRequest) error { return nil }
-func (benignEngine) Name() string                                        { return "benign" }
+func (benignEngine) Name() string                                         { return "benign" }
 
 // TestRun_InjectedDumpFailureSurfaces is the exemplar Level 2 wiring test for
 // the Testing Standard (#549/#550): it drives ballast through its real
@@ -429,6 +432,47 @@ func (e *backupEngine) read(service string) []string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.paths[service]
+}
+
+// listingEngine notes the folders a verify asks a snapshot for.
+type listingEngine struct {
+	backupEngine
+	listed []string
+}
+
+func (e *listingEngine) List(_ context.Context, _ engine.Repo, _, dir string) ([]engine.Node, error) {
+	e.listed = append(e.listed, dir)
+	return nil, nil
+}
+
+// The snapshot of a service whose mount is a symlink holds the folder behind
+// it, so that is where a scheduled verify has to look for verify.include.
+func TestScheduledVerifyLooksBehindASymlinkedMount(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"srv", "disk/photos"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("/mnt/disk/photos", filepath.Join(dir, "srv/photos")); err != nil {
+		t.Fatal(err)
+	}
+	cfg := baseConfig(filepath.Join(dir, "state"))
+	cfg.HostRoots = map[string]string{"/srv": filepath.Join(dir, "srv"), "/mnt/disk": filepath.Join(dir, "disk")}
+	c := runtime.Container{ID: "c1", Name: "app", State: "running",
+		Labels: map[string]string{"ballast.enable": "true", "ballast.password-secret": "pw", "ballast.verify.include": "/photos/2026"},
+		Mounts: []runtime.Mount{{Type: runtime.MountBind, Source: "/srv/photos", Destination: "/photos"}}}
+	spec, _, err := discovery.Discover(c, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, eng := runtimetest.New(), &listingEngine{}
+	rt.Containers = []runtime.Container{c}
+	runScheduledVerify(context.Background(), orchestrator.Deps{Runtime: rt, Engine: eng, Config: cfg, StateDir: cfg.StateDir,
+		HostID: "h_0000000000000000", Resolver: func(string) (string, error) { return "synthetic-password", nil }}, spec, discardLog())
+	if want := []string{filepath.Join(dir, "disk/photos")}; !slices.Equal(eng.listed, want) {
+		t.Errorf("the verify listed %v, want %v", eng.listed, want)
+	}
 }
 
 // totals counts the backups that have ended, the prunes and the checks.

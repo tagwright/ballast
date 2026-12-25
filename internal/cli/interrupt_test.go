@@ -23,6 +23,8 @@ import (
 // fakeEngineAPI serves one running container, app, with ballast.stop=true, and
 // records the calls that stop and start it.
 type fakeEngineAPI struct {
+	labels, mounts string // of the container, in JSON, when set
+
 	mu       sync.Mutex
 	calls    []string
 	watching bool // the daemon has asked for the event stream
@@ -41,8 +43,13 @@ func (f *fakeEngineAPI) seen() []string {
 }
 
 func (f *fakeEngineAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	const labels = `{"ballast.enable":"true","ballast.name":"app","ballast.stop":"true"}`
-	const mounts = `[{"Type":"volume","Name":"appdata","Source":"/var/lib/docker/volumes/appdata/_data","Destination":"/data","RW":true}]`
+	labels, mounts := f.labels, f.mounts
+	if labels == "" {
+		labels = `{"ballast.enable":"true","ballast.name":"app","ballast.stop":"true"}`
+	}
+	if mounts == "" {
+		mounts = `[{"Type":"volume","Name":"appdata","Source":"/var/lib/docker/volumes/appdata/_data","Destination":"/data","RW":true}]`
+	}
 	w.Header().Set("Api-Version", "1.47")
 	w.Header().Set("Content-Type", "application/json")
 	switch p := r.URL.Path; {

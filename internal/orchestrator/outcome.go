@@ -42,6 +42,10 @@ type runOutcome struct {
 	pre  *hookOutcome
 	post *hookOutcome
 
+	// linkErr names the mounts that lie behind a symlink ballast could not
+	// follow. The snapshot does not have their data.
+	linkErr error
+
 	// retention is the forget pass outcome, non-nil only when forget ran.
 	retention *retentionOutcome
 

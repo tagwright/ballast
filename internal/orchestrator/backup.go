@@ -108,6 +108,7 @@ func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine
 				// the snapshot captured.
 				recordManifest(ctx, spec, d, log, out)
 			}
+			err = combine(err, out.linkErr)
 		}
 		for _, stream := range spec.Streams {
 			so, serr := runStreamBackup(ctx, spec, stream, repo, d)

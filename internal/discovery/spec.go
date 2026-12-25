@@ -25,6 +25,7 @@ type BackupSpec struct {
 	PasswordSecret string // ballast.password-secret, empty means derive from the master key
 
 	Paths   []string     // resolved host-visible paths for filesystem backup
+	Sources []string     // what the host calls each of Paths, in the same order, see ResolveLinks
 	Streams []StreamSpec // exec-stdout-to-stdin dumps
 
 	ExecPre  *HookSpec // ballast.exec.pre, nil if unset

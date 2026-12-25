@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 techgaud
+
+package cli
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// The snapshot of a service whose mount is a symlink holds the folder behind
+// it, so that is where "ballast verify" has to look for verify.include.
+func TestVerifyLooksBehindASymlinkedMount(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"srv", "disk/photos", "bin"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink("/mnt/disk/photos", filepath.Join(dir, "srv/photos")); err != nil {
+		t.Fatal(err)
+	}
+	argv := filepath.Join(dir, "argv")
+	script := "#!/bin/sh\necho \"$*\" >> '" + argv + "'\n" +
+		`case "$1" in snapshots) echo '[{"id":"0123abcd","time":"2026-01-01T00:00:00Z"}]';; esac` + "\n"
+	config := fmt.Sprintf("destinations:\n  local: {url: /repos}\ndefault_destination: local\nstate_dir: %s\nhost_roots:\n  /srv: %s\n  /mnt/disk: %s\n",
+		filepath.Join(dir, "state"), filepath.Join(dir, "srv"), filepath.Join(dir, "disk"))
+	for name, body := range map[string]string{"bin/restic": script, "ballast.yml": config} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sockDir, err := os.MkdirTemp("", "api") // a socket path is limited to about 100 bytes
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	l, err := net.Listen("unix", filepath.Join(sockDir, "d.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() {
+		_ = http.Serve(l, &fakeEngineAPI{
+			labels: `{"ballast.enable":"true","ballast.password-secret":"pw","ballast.verify.include":"/photos/2026"}`,
+			mounts: `[{"Type":"bind","Source":"/srv/photos","Destination":"/photos","RW":true}]`,
+		})
+	}()
+	t.Setenv("PATH", filepath.Join(dir, "bin")+":"+os.Getenv("PATH"))
+	t.Setenv("BALLAST_SOCKET", filepath.Join(sockDir, "d.sock"))
+	t.Setenv("BALLAST_SECRET_PW", "synthetic-password")
+	previous := cfgFile
+	t.Cleanup(func() { cfgFile = previous })
+
+	cmd := newRootCmd("test")
+	cmd.SetArgs([]string{"verify", "app", "--config", filepath.Join(dir, "ballast.yml")})
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	runErr := cmd.Execute() // the stand-in restic lists nothing, so this is no pass
+	b, err := os.ReadFile(argv)
+	if err != nil {
+		t.Fatalf("no restic command ran, and the verify ended with %v", runErr)
+	}
+	if want := "ls --json 0123abcd " + filepath.Join(dir, "disk/photos") + "\n"; !strings.Contains(string(b), want) {
+		t.Errorf("restic ran\n%swant %s", b, want)
+	}
+}

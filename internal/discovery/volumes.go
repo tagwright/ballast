@@ -4,8 +4,11 @@
 package discovery
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/tagwright/ballast/internal/config"
@@ -153,24 +156,140 @@ func mountLabel(m runtime.Mount) string {
 	return m.Destination
 }
 
-// hostPaths lists the host-visible path of each backed-up mount. It returns nil
-// for no mounts at all (volumes=none) and an empty non-nil slice otherwise.
-func hostPaths(backed []backedMount) []string {
+// hostPaths lists the host-visible path of each backed-up mount, and what the
+// host itself calls it. It returns nil for no mounts at all (volumes=none) and
+// empty non-nil slices otherwise.
+func hostPaths(backed []backedMount) (paths, sources []string) {
 	if backed == nil {
-		return nil
+		return nil, nil
 	}
-	paths := make([]string, 0, len(backed))
+	paths, sources = make([]string, 0, len(backed)), make([]string, 0, len(backed))
 	for _, b := range backed {
-		paths = append(paths, b.Host)
+		paths, sources = append(paths, b.Host), append(sources, b.Source)
 	}
-	return paths
+	return paths, sources
 }
 
-// backedMount is one mount that is backed up: its container-side destination
-// and the ballast-visible host path it translates to.
+// backedMount is one mount that is backed up: its container-side destination,
+// its source as the host names it, and the ballast-visible host path that
+// translates to.
 type backedMount struct {
-	Dest string
-	Host string
+	Dest   string
+	Source string
+	Host   string
+}
+
+// maxLinks is how many symlinks one path may lead through, the kernel's limit.
+const maxLinks = 40
+
+// ResolveLinks returns spec with every path that is, or lies behind, a symlink
+// replaced by the path of the data itself. restic saves a symlink it is given as
+// a link, without the files behind it. Verify reads the snapshot, so its include
+// path moves along.
+//
+// A link is the host's, so its target is a path of the host too. It is followed
+// one step at a time through hostRoots and never as it stands, since inside
+// ballast the same path can be a folder of ballast's own, its secrets included.
+// A path that cannot be followed stays what it was, and the error names the link
+// and the host_roots entry it needs. A path that needs no change keeps its exact
+// spelling, because restic counts another path as another series of snapshots.
+func ResolveLinks(spec *BackupSpec, hostRoots map[string]string) (*BackupSpec, error) {
+	out := *spec
+	out.Paths = slices.Clone(spec.Paths)
+	var problems []error
+	for i, source := range spec.Sources {
+		data, err := followLinks(source, spec.Paths[i], hostRoots)
+		if err != nil {
+			problems = append(problems, err)
+			continue
+		}
+		out.Paths[i] = data
+	}
+
+	if spec.Verify.IncludeSnapshotPath != "" {
+		moved := make([]backedMount, len(spec.Paths))
+		for i, p := range spec.Paths {
+			moved[i] = backedMount{Dest: p, Host: out.Paths[i]}
+		}
+		if p, ok := mapContainerPath(spec.Verify.IncludeSnapshotPath, moved); ok {
+			out.Verify.IncludeSnapshotPath = p
+		}
+	}
+	return &out, errors.Join(problems...)
+}
+
+// followLinks returns the ballast-visible path of the data at source, a path of
+// the host that ballast sees as seen.
+func followLinks(source, seen string, hostRoots map[string]string) (string, error) {
+	var (
+		host  = "/" // how far the path is resolved
+		rest  = strings.Split(source, "/")
+		link  string // the first one met
+		links int
+	)
+	for len(rest) > 0 {
+		name := rest[0]
+		rest = rest[1:]
+		switch name {
+		case "", ".":
+			continue
+		case "..":
+			host = filepath.Dir(host)
+			continue
+		}
+		at := filepath.Join(host, name)
+		local, ok := translateHostPath(at, hostRoots)
+		if !ok {
+			// Above every host root, or outside them all. Ballast cannot look,
+			// and the end of the path decides whether that matters.
+			host = at
+			continue
+		}
+		info, err := os.Lstat(local)
+		if err != nil {
+			if links == 0 {
+				return seen, nil // no link in the way, restic says what is wrong
+			}
+			return "", fmt.Errorf("mount source %s: the symlink %s leads to %s, which ballast cannot read (%w). Check that the host_roots entry for it points at the folder that holds it",
+				source, link, filepath.Join(at, filepath.Join(rest...)), err)
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			host = at
+			continue
+		}
+		if links++; links > maxLinks {
+			return "", fmt.Errorf("mount source %s leads through more than %d symlinks", source, maxLinks)
+		}
+		if link == "" {
+			link = at
+		}
+		target, err := os.Readlink(local)
+		if err != nil {
+			return "", fmt.Errorf("mount source %s: read the symlink %s: %w", source, link, err)
+		}
+		if filepath.IsAbs(target) {
+			host = "/"
+		}
+		rest = append(strings.Split(target, "/"), rest...)
+	}
+	if links == 0 {
+		return seen, nil
+	}
+
+	data, ok := translateHostPath(host, hostRoots)
+	if !ok {
+		return "", fmt.Errorf("mount source %s: the symlink %s leads to %s, which no host_roots entry covers. Mount %s into the ballast container and add it to host_roots",
+			source, link, host, host)
+	}
+	// Links above the mount that already lead ballast to the data, as relative
+	// ones do, need nothing. Lstat, so a mount that is a link itself is never
+	// the same as the data.
+	before, _ := os.Lstat(seen)
+	after, _ := os.Lstat(data)
+	if os.SameFile(before, after) {
+		return seen, nil
+	}
+	return data, nil
 }
 
 // resolveMounts turns a container's mounts into the backed-up mounts Ballast
@@ -215,7 +334,7 @@ func resolveMounts(c runtime.Container, norm map[string]string, cfg *config.Conf
 				mountLabel(m), m.Source))
 			continue
 		}
-		backed = append(backed, backedMount{Dest: m.Destination, Host: target})
+		backed = append(backed, backedMount{Dest: m.Destination, Source: m.Source, Host: target})
 	}
 	return backed, warnings
 }

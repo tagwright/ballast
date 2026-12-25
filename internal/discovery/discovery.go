@@ -7,11 +7,12 @@
 //
 // It recognizes two label prefixes, "ballast." (primary) and
 // "tagwright.backup." (org-namespaced alias), holding one internal grammar
-// with two accepted spellings on the outside. It reads no state, executes no
-// commands, and touches no repository: it is pure translation from a
+// with two accepted spellings on the outside. Discover reads no state, executes
+// no commands, and touches no repository: it is pure translation from a
 // runtime.Container plus a config.Config into a BackupSpec (or a reason the
-// service was skipped). See the Ballast Label Grammar for the full contract
-// this package implements.
+// service was skipped). ResolveLinks, which runs right before a backup or a
+// verify, is the one part that looks at the disk. See the Ballast Label Grammar
+// for the full contract this package implements.
 package discovery
 
 import (
@@ -132,7 +133,7 @@ func Discover(c runtime.Container, cfg *config.Config) (*BackupSpec, []string, e
 	}
 
 	backed, volWarnings := resolveMounts(c, norm, cfg)
-	spec.Paths = hostPaths(backed)
+	spec.Paths, spec.Sources = hostPaths(backed)
 	if spec.Verify.Include != "" || spec.Verify.IncludeNewest != "" {
 		if w := mapInclude(&spec.Verify, backed); w != "" {
 			volWarnings = append(volWarnings, w)

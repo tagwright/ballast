@@ -121,7 +121,8 @@ func (d Deps) logger() *slog.Logger {
 //  2. EnsureRepo
 //  3. exec.pre (a non-zero exit aborts the run, but exec.post still runs)
 //  4. stop the container, if spec.Stop and it is running
-//  5. filesystem backup, if spec.Paths is non-empty
+//  5. filesystem backup, if spec.Paths is non-empty, of the data behind any
+//     path that is a symlink
 //  6. stream backups, one per spec.Streams
 //  7. start the container again, if it was stopped (before retention)
 //  8. retention (forget), spec.Retention or the global default, unless it could
@@ -174,6 +175,8 @@ func RunBackup(ctx context.Context, spec *discovery.BackupSpec, d Deps) error {
 	}
 
 	if runErr == nil {
+		// From here on spec has the paths that are backed up.
+		spec, out.linkErr = discovery.ResolveLinks(spec, d.Config.HostRoots)
 		runErr = runBackupSteps(ctx, spec, repo, d, log, out)
 	}
 

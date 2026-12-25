@@ -100,6 +100,11 @@ record it is today.`,
 				return fmt.Errorf("service %q not found: no running container currently discoverable with ballast.enable=true and this service name", service)
 			}
 
+			// The snapshot has the paths the backup used. A link that cannot be
+			// followed has failed that backup already, and its path stayed as it
+			// was.
+			spec, _ = discovery.ResolveLinks(spec, d.Config.HostRoots)
+
 			repo, err := orchestrator.BuildRepo(spec, d.Config, d.Resolver)
 			if err != nil {
 				return fmt.Errorf("build repo for %q: %w", service, err)
