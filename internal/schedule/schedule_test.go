@@ -608,6 +608,34 @@ func TestAutumnChangeDay(t *testing.T) {
 	}
 }
 
+// TestDailyRunSurvivesARestart: the next daily run is the same one from every
+// moment before it, so a daemon restarted between midnight and a slot past
+// midnight still runs that night. It covers an ordinary day and the days around
+// both clock changes.
+func TestDailyRunSurvivesARestart(t *testing.T) {
+	for _, zone := range splayZones {
+		loc := mustZone(t, zone)
+		for _, noon := range []time.Time{
+			time.Date(2026, 7, 7, 12, 0, 0, 0, loc),
+			time.Date(2026, 3, 7, 12, 0, 0, 0, loc), time.Date(2026, 3, 28, 12, 0, 0, 0, loc), time.Date(2026, 10, 3, 12, 0, 0, 0, loc),
+			time.Date(2026, 4, 4, 12, 0, 0, 0, loc), time.Date(2026, 10, 24, 12, 0, 0, 0, loc), time.Date(2026, 10, 31, 12, 0, 0, 0, loc),
+		} {
+			for _, w := range splayWindows {
+				for _, name := range splayNames() {
+					next := mustParse(t, name, "@daily", splayWindow(t, w))
+					run := next(noon)
+					for at := noon; at.Before(run); at = at.Add(29 * time.Minute) {
+						if got := next(at); !got.Equal(run) {
+							t.Errorf("%s, window %s: started at %v the next run is %v, want %v", name, w, at, got, run)
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
 // TestNextIsLaterFromAnyTime asks for the next run from every seventh minute
 // around each clock change, since a daemon can start at any of them. It covers
 // literal schedules too: the scheduler drops a job whose next run is not later,

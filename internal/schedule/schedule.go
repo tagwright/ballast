@@ -183,10 +183,14 @@ func slotOn(year int, month time.Month, day int, slot time.Duration, loc *time.L
 }
 
 // nextDaily fires once per date at the job's splayed slot.
+//
+// It looks from the date before: in a window that runs past midnight that
+// date's slot can be still to come, and a daemon that starts just after
+// midnight must not skip it.
 func nextDaily(name string, window Window) NextFunc {
 	slot := slotOffset(name, window)
 	return func(after time.Time) time.Time {
-		for n := 0; ; n++ {
+		for n := -1; ; n++ {
 			candidate := slotOn(after.Year(), after.Month(), after.Day()+n, slot, after.Location())
 			if candidate.After(after) {
 				return candidate
