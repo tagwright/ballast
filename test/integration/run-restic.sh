@@ -2,20 +2,30 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 techgaud
 #
-# Restic processes and locks against real restic: proves that a cancelled
-# ballast command leaves no lock (a paths backup, a stdin backup, a restore and
-# a prune), that a lock a killed prune left is cleared by the next commands,
-# that a command which runs into a live lock waits for it, and that a lock
-# another host made a moment ago is never taken.
+# Ballast against real restic, with nothing else live. Two packages have such
+# tests:
 #
-# Like run-verify-partial.sh this is deliberately NOT a Docker-container
-# itest: internal/engine/restic_lock_itest_test.go (build tag "integration")
-# holds the TestRealResticLock* tests, which need a restic binary and nothing
-# else, no Docker socket and no network beyond fetching restic. The script runs
-# them inside a throwaway container (golang:1.26.12 plus the same
-# checksum-pinned restic the Dockerfile ships), uses `go test -json`, and fails
-# unless every named test reports pass, so a test that was skipped or never ran
-# cannot read as green.
+#   internal/engine: a cancelled command leaves no lock (a paths backup, a stdin
+#   backup, a restore and a prune), a lock a killed prune left is cleared by the
+#   next commands, a command that runs into a live lock waits for it, a lock
+#   another host made a moment ago is never taken, and what restic answers when
+#   asked what a policy would delete, and when a snapshot to delete is gone.
+#
+#   internal/orchestrator: what ballast deletes and what it must not. Two streams
+#   with one filename keep every dump, a keep-tags label and a negative value
+#   delete nothing they should not, a mount that is or lies below a symlink is
+#   saved with its data, two hosts on one repository keep all of their snapshots,
+#   overlapping backups and a changed order included, a rebuilt host gets back to
+#   normal, and the first run on a repository from before snapshots named their
+#   host is a normal one.
+#
+# Like run-verify-partial.sh this is deliberately NOT a Docker-container itest:
+# restic_lock_itest_test.go and retention_itest_test.go (build tag "integration")
+# hold the TestRealRestic* tests, which need a restic binary and no Docker socket.
+# The script runs them inside a throwaway container (golang:1.26.12 plus the same
+# checksum-pinned restic the Dockerfile ships, the one thing it downloads), uses
+# `go test -json`, and fails unless every named test reports pass, so a test that
+# was skipped or never ran cannot read as green.
 #
 # The container gets CAP_SYS_ADMIN, in its own namespaces, for one reason: the
 # foreign-lock test starts a restic process under a different hostname (a
@@ -25,16 +35,16 @@
 # Test data lives on a tmpfs inside the container.
 #
 # The only Docker object it creates is the runner container
-# "ballast-itest-restic-locks-runner", removed whether the tests pass or not.
+# "ballast-itest-restic-runner", removed whether the tests pass or not.
 #
-# Usage: test/integration/run-restic-locks.sh
+# Usage: test/integration/run-restic.sh
 
 set -euo pipefail
 
 HARNESS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HARNESS_DIR/../.." && pwd)"
 
-RUNNER=ballast-itest-restic-locks-runner
+RUNNER=ballast-itest-restic-runner
 
 # The restic release and checksum the production Dockerfile pins, read from it
 # here so the two cannot drift apart. An empty read stops the run.
@@ -49,7 +59,8 @@ if [ -z "$RESTIC_VERSION" ] || [ -z "$RESTIC_SHA256" ]; then
 fi
 
 # Every test this scenario must see pass.
-REQUIRED_TESTS="TestRealResticLockCancelPathsBackup TestRealResticLockCancelStdinBackup TestRealResticLockCancelRestore TestRealResticLockCancelPrune TestRealResticLockKilledPruneIsCleared TestRealResticLockForeignFreshLockSurvives TestRealResticLockWaitsForLiveLock"
+REQUIRED_TESTS="TestRealResticLockCancelPathsBackup TestRealResticLockCancelStdinBackup TestRealResticLockCancelRestore TestRealResticLockCancelPrune TestRealResticLockKilledPruneIsCleared TestRealResticLockForeignFreshLockSurvives TestRealResticLockWaitsForLiveLock TestRealResticForgetPlanThenDelete
+TestRealResticSharedFilenameKeepsEveryDump TestRealResticKeepTagsAloneKeepsTheNewest TestRealResticKeepTagsOverAPolicyOfNothing TestRealResticNegativeValueDeletesNothing TestRealResticSymlinkedMountIsRestored TestRealResticVolumeBelowALinkedFolder TestRealResticUnreadableLinkSavesTheRest TestRealResticTwoHostsKeepEverySnapshot TestRealResticOverlappingBackupsKeepEverySnapshot TestRealResticSwappedOrderKeepsEverySnapshot TestRealResticRebuiltHost TestRealResticFirstRunAfterAnUpgrade"
 
 log() { printf '\n=== %s ===\n' "$1"; }
 
@@ -59,7 +70,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-log "running the TestRealResticLock* tests in a throwaway golang:1.26.12 + restic container"
+log "running the TestRealRestic* tests in a throwaway golang:1.26.12 + restic container"
 docker run --rm --name "$RUNNER" \
   --label autogatus.enable=false --memory 4g --memory-swap 4g \
   --label "org.techgaud.oc-hold=${OC_HOLD:-none}" \
@@ -87,9 +98,9 @@ docker run --rm --name "$RUNNER" \
 
     mkdir -p /build && cp -r /src /build/src
     cd /build/src
-    out=/scratch/restic-locks.json
+    out=/scratch/restic.json
     rc=0
-    go test -tags integration ./internal/engine/ -run "^TestRealResticLock" -count=1 -timeout 240s -json | tee "$out" >/dev/null || rc=$?
+    go test -tags integration ./internal/engine/ ./internal/orchestrator/ -run "^TestRealRestic" -count=1 -timeout 480s -json | tee "$out" >/dev/null || rc=$?
     # Human-readable view of the run.
     grep -o "\"Output\":\"[^\"]*\"" "$out" | sed "s/^\"Output\":\"//; s/\"$//" | sed "s/\\\\n/\n/g; s/\\\\t/\t/g" || true
     if [ "$rc" -ne 0 ]; then
@@ -105,6 +116,6 @@ docker run --rm --name "$RUNNER" \
     done
   '
 
-echo "PASS: restic processes and locks against real restic"
+echo "PASS: ballast against real restic"
 
 log "done"
