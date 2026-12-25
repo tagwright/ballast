@@ -1,0 +1,35 @@
+# no retention set anywhere
+backup --json --host app --tag ballast --tag service=app --tag fs --exclude-caches /var/lib/docker/volumes/app-data/_data
+forget --json --keep-daily 7 --keep-weekly 4 --keep-monthly 6
+# a global policy
+backup --json --host app --tag ballast --tag service=app --tag fs --exclude-caches /var/lib/docker/volumes/app-data/_data
+forget --json --keep-last 3 --keep-daily 7 --keep-within 30d
+# a global policy with tags
+backup --json --host app --tag ballast --tag service=app --tag fs --exclude-caches /var/lib/docker/volumes/app-data/_data
+forget --json --keep-daily 7 --keep-tag a --keep-tag b
+# one label
+backup --json --host app --tag ballast --tag service=app --tag fs --exclude-caches /var/lib/docker/volumes/app-data/_data
+forget --json --keep-last 3
+# every label
+backup --json --host app --tag ballast --tag service=app --tag fs --exclude-caches /var/lib/docker/volumes/app-data/_data
+forget --json --keep-last 1 --keep-hourly 2 --keep-daily 3 --keep-weekly 4 --keep-monthly 5 --keep-yearly 6 --keep-within 30d --keep-tag a --keep-tag b
+# the alias prefix
+backup --json --host app --tag ballast --tag service=app --tag fs --exclude-caches /var/lib/docker/volumes/app-data/_data
+forget --json --keep-weekly 2
+# a zero beside a rule
+backup --json --host app --tag ballast --tag service=app --tag fs --exclude-caches /var/lib/docker/volumes/app-data/_data
+forget --json --keep-within 7d
+# a policy of nothing
+backup --json --host app --tag ballast --tag service=app --tag fs --exclude-caches /var/lib/docker/volumes/app-data/_data
+forget --json
+# tags and excludes
+backup --json --host app --tag a --tag b --tag ballast --tag service=app --tag fs --exclude *.log --exclude-caches /var/lib/docker/volumes/app-data/_data
+forget --json --keep-daily 7 --keep-weekly 4 --keep-monthly 6
+# a dump
+backup --retry-lock 2m --json --host app --tag ballast --tag service=app --tag stream=db --exclude-caches --stdin --stdin-filename db
+forget --json --keep-daily 7 --keep-weekly 4 --keep-monthly 6
+# a dump beside a volume
+backup --json --host app --tag ballast --tag service=app --tag fs --exclude-caches /var/lib/docker/volumes/app-data/_data
+backup --retry-lock 2m --json --host app --tag ballast --tag service=app --tag stream=db --exclude-caches --stdin --stdin-filename db.sql
+backup --retry-lock 2m --json --host app --tag ballast --tag service=app --tag stream=log --exclude-caches --stdin --stdin-filename log
+forget --json --keep-daily 7 --keep-weekly 4 --keep-monthly 6

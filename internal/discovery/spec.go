@@ -41,6 +41,12 @@ type BackupSpec struct {
 	// it, so this package never mixes the two.
 	Retention engine.RetentionPolicy
 
+	// RetentionHeld says, one entry for each problem, what in the labels puts
+	// the service's old snapshots at risk. While there is any, the service is
+	// backed up and none of its old snapshots are deleted. Each entry is a full
+	// sentence for the operator, with the fix.
+	RetentionHeld []string
+
 	Tags          []string // ballast.tags, appended to Ballast's own auto tags by the caller
 	Excludes      []string // ballast.exclude / ballast.exclude.<n>
 	ExcludeCaches bool     // ballast.exclude-caches, defaults to true

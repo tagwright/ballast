@@ -489,6 +489,17 @@ func TestRun_LabelAlerts(t *testing.T) {
 			labels: map[string]string{"ballast.enable": "true", "ballast.retenton.last": "7"}, backed: true,
 			want: []alert{{courier.LevelWarning, []string{"service app", `"retenton.last"`, "still being backed up"}}},
 		},
+		{
+			name:   "a negative retention value",
+			labels: map[string]string{"ballast.enable": "true", "ballast.retention.last": "3", "ballast.retention.daily": "-1"}, backed: true,
+			want: []alert{{courier.LevelError, []string{"service app is backed up", "no old snapshots", `ballast.retention.daily is "-1"`}}},
+		},
+		{
+			name: "one file name on two streams",
+			labels: map[string]string{"ballast.enable": "true", "ballast.stream.db.command": "dump", "ballast.stream.db.filename": "dump.sql",
+				"ballast.stream.wiki.command": "dump", "ballast.stream.wiki.filename": "dump.sql"}, backed: true,
+			want: []alert{{courier.LevelError, []string{"service app is backed up", "no old snapshots", `"db" and "wiki"`, "ballast.stream.wiki.filename"}}},
+		},
 		{name: "nothing wrong", labels: map[string]string{"ballast.enable": "true"}, backed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -500,8 +511,9 @@ func TestRun_LabelAlerts(t *testing.T) {
 				}
 				rt := newScriptedRuntime(tc.c)
 				eng := &backupEngine{}
-				stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: discardLog(),
-					Config: volumeConfig(stateDir, "@every 1m")})
+				cfg := volumeConfig(stateDir, "@every 1m")
+				cfg.EnableExec = true
+				stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: discardLog(), Config: cfg})
 				time.Sleep(time.Minute + time.Second)
 				synctest.Wait()
 				if got := eng.count("app") > 0; got != tc.backed {

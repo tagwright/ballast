@@ -85,7 +85,7 @@ func Discover(c runtime.Container, cfg *config.Config) (*BackupSpec, []string, e
 		Schedule:       norm["schedule"],
 	}
 
-	if spec.Retention, err = parseRetention(norm); err != nil {
+	if spec.Retention, spec.RetentionHeld, err = parseRetention(norm); err != nil {
 		return nil, nil, err
 	}
 	labelExcludes, err := parseExcludes(norm)
@@ -123,6 +123,7 @@ func Discover(c runtime.Container, cfg *config.Config) (*BackupSpec, []string, e
 	if spec.Streams, err = parseStreams(norm); err != nil {
 		return nil, nil, err
 	}
+	spec.RetentionHeld = append(spec.RetentionHeld, sharedFilenames(spec.Streams)...)
 	if spec.ExecPre, err = parseHook(norm, "pre"); err != nil {
 		return nil, nil, err
 	}

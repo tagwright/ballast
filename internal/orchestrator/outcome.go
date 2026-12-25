@@ -4,6 +4,7 @@
 package orchestrator
 
 import (
+	"strings"
 	"time"
 
 	"github.com/tagwright/ballast/internal/engine"
@@ -44,9 +45,32 @@ type runOutcome struct {
 	// retention is the forget pass outcome, non-nil only when forget ran.
 	retention *retentionOutcome
 
+	// held says why forget did not run in a run that passed, in full sentences
+	// for the operator.
+	held []string
+
 	// manifest is the backup-time manifest handle, non-nil only when the
 	// service had verify configured and a manifest was built and written.
 	manifest *manifest.Handle
+}
+
+// made reports whether this run made the snapshot id.
+func (o *runOutcome) made(id string) bool {
+	if o.fsResult != nil && isSnapshot(id, o.fsResult.SnapshotID) {
+		return true
+	}
+	for _, s := range o.streams {
+		if s.produced && isSnapshot(id, s.result.SnapshotID) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSnapshot reports whether id is the snapshot an engine reported as reported,
+// which can be the short form of it.
+func isSnapshot(id, reported string) bool {
+	return reported != "" && strings.HasPrefix(id, reported)
 }
 
 // streamOutcome is one stream.<id> dump's result.

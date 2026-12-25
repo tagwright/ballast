@@ -81,8 +81,9 @@ type Deps struct {
 	// byte-for-byte unchanged.
 	StateDir string
 
-	// HostID is the stable host identity the run record keys its host on. It
-	// is only read when a run record is produced (StateDir set or JSON true).
+	// HostID is the stable host identity. Every snapshot is tagged with it, and
+	// the run record keys its host on it. Empty means there is none: no tag, and
+	// no check for another host before retention.
 	HostID string
 
 	// Version is the ballast build version stamped into the run record's
@@ -123,7 +124,8 @@ func (d Deps) logger() *slog.Logger {
 //  5. filesystem backup, if spec.Paths is non-empty
 //  6. stream backups, one per spec.Streams
 //  7. start the container again, if it was stopped (before retention)
-//  8. retention (forget), spec.Retention or the global default
+//  8. retention (forget), spec.Retention or the global default, unless it could
+//     delete what it should not, see checkHosts and BackupSpec.RetentionHeld
 //  9. exec.post, unconditionally, even when ctx has ended; its own failure
 //     only warns
 //  10. report the outcome to beacon, both Notify and Report
@@ -349,6 +351,8 @@ func failedExit(code int, err error) int {
 // notify at LevelError either way. A run that found its ballast.stop container
 // down says so, and is a LevelWarning when it succeeded: a ballast killed in the
 // middle of a backup leaves a service down, and a plain "Backup OK" hides that.
+// So is one that deleted no old snapshots, since they pile up until the reason
+// is gone.
 func reportOutcome(ctx context.Context, d Deps, spec *discovery.BackupSpec, out *runOutcome, runErr error, elapsed time.Duration, log *slog.Logger) {
 	if d.Notifier == nil {
 		return
@@ -381,12 +385,18 @@ func reportOutcome(ctx context.Context, d Deps, spec *discovery.BackupSpec, out 
 		n.Level = courier.LevelError
 		message = runErr.Error()
 	}
+	title := "Backup OK"
 	if out.downState != "" {
-		if ok {
-			n.Title = fmt.Sprintf("Backup OK, container not running: %s", spec.Service)
-			n.Level = courier.LevelWarning
-		}
+		title += ", container not running"
 		n.Body += fmt.Sprintf(" The container is not running (%s), and ballast did not start it. An interrupted backup can leave a container stopped. Start it if it should be running.", out.downState)
+	}
+	if len(out.held) > 0 {
+		title += ", no old snapshots deleted"
+		n.Body += " No old snapshots were deleted. " + strings.Join(out.held, " ")
+	}
+	if ok && title != "Backup OK" {
+		n.Title = title + ": " + spec.Service
+		n.Level = courier.LevelWarning
 	}
 
 	if !spec.NotifySuppress {

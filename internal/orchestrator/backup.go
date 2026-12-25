@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/tagwright/ballast/internal/discovery"
@@ -43,10 +44,10 @@ var notRunningStates = map[string]bool{
 
 // runBackupSteps runs the stop/backup/start portion of the lifecycle
 // (RunBackup's steps 4-7), then applies retention (step 8) if the backups
-// succeeded. The container, if stopped, is started again before retention
-// runs and before this function returns, regardless of whether the backups
-// themselves succeeded: the inner closure's defer is scoped tightly around
-// stop-and-backup for exactly that reason.
+// succeeded and no old snapshot is at risk. The container, if stopped, is
+// started again before retention runs and before this function returns,
+// regardless of whether the backups themselves succeeded: the inner closure's
+// defer is scoped tightly around stop-and-backup for exactly that reason.
 func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine.Repo, d Deps, log *slog.Logger, out *runOutcome) error {
 	backupErr := func() (stepErr error) {
 		if spec.Stop {
@@ -128,13 +129,23 @@ func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine
 		return backupErr
 	}
 
-	policy := spec.Retention
-	if isZeroRetention(policy) {
-		p, err := defaultRetentionPolicy(d.Config.Retention)
-		if err != nil {
-			return fmt.Errorf("parse retention: %w", err)
-		}
-		policy = p
+	// Forget deletes snapshots, so it runs only when nothing speaks against it.
+	held, err := checkHosts(ctx, repo, d, out)
+	if err != nil {
+		return err
+	}
+	if held != "" {
+		out.held = append(out.held, held)
+	}
+	out.held = append(out.held, spec.RetentionHeld...)
+	if len(out.held) > 0 {
+		log.Warn("orchestrator: no old snapshots deleted", "service", spec.Service, "reason", strings.Join(out.held, " "))
+		return nil
+	}
+
+	policy, err := retentionPolicy(spec.Retention, d.Config.Retention)
+	if err != nil {
+		return fmt.Errorf("parse retention: %w", err)
 	}
 	ferr := d.Engine.Forget(ctx, repo, policy)
 	out.retention = &retentionOutcome{applied: ferr == nil, err: ferr}
@@ -209,16 +220,19 @@ func recordManifest(ctx context.Context, spec *discovery.BackupSpec, d Deps, log
 // autoTags builds the automatic tag set Ballast applies to every snapshot on
 // top of the service's own ballast.tags: "ballast", "service=<name>",
 // "project=<project>" (only if the service belongs to a compose project),
-// and finally kind ("fs" for a filesystem backup, "stream=<id>" for a stream
-// dump).
-func autoTags(spec *discovery.BackupSpec, kind string) []string {
-	tags := make([]string, 0, len(spec.Tags)+4)
+// kind ("fs" for a filesystem backup, "stream=<id>" for a stream dump), and
+// "host_id=<id>" (only if this host has an identity), which checkHosts reads.
+func autoTags(spec *discovery.BackupSpec, kind, hostID string) []string {
+	tags := make([]string, 0, len(spec.Tags)+5)
 	tags = append(tags, spec.Tags...)
 	tags = append(tags, "ballast", "service="+spec.Service)
 	if spec.Project != "" {
 		tags = append(tags, "project="+spec.Project)
 	}
 	tags = append(tags, kind)
+	if hostID != "" {
+		tags = append(tags, hostTag+hostID)
+	}
 	return tags
 }
 
@@ -228,7 +242,7 @@ func runFilesystemBackup(ctx context.Context, spec *discovery.BackupSpec, repo e
 	req := engine.BackupRequest{
 		Repo:          repo,
 		Host:          spec.Service,
-		Tags:          autoTags(spec, "fs"),
+		Tags:          autoTags(spec, "fs", d.HostID),
 		Excludes:      spec.Excludes,
 		ExcludeCaches: spec.ExcludeCaches,
 		Paths:         spec.Paths,
@@ -289,7 +303,7 @@ func runStreamBackup(ctx context.Context, spec *discovery.BackupSpec, stream dis
 	req := engine.BackupRequest{
 		Repo:          repo,
 		Host:          spec.Service,
-		Tags:          autoTags(spec, "stream="+stream.ID),
+		Tags:          autoTags(spec, "stream="+stream.ID, d.HostID),
 		Excludes:      spec.Excludes,
 		ExcludeCaches: spec.ExcludeCaches,
 		Stdin:         dump,

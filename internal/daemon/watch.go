@@ -119,8 +119,9 @@ func isOneOff(c runtime.Container) bool {
 // discoverOne runs discovery against a single container and, if it opts in,
 // registers its scheduled job. What is wrong with its labels is logged and
 // alerted on, once for each start of the container: at Error when the service
-// is not backed up, at Warning when it is, but not with all the operator asked
-// for. A container that is registered already is left alone.
+// is not backed up, or none of its old snapshots can be deleted, and at Warning
+// when it is backed up, but not with all the operator asked for. A container that
+// is registered already is left alone.
 func discoverOne(c runtime.Container, cfg *config.Config, reg *registry, sched *schedule.Scheduler, deps orchestrator.Deps, log *slog.Logger, notifier sender) {
 	if reg.owns(c.ID) {
 		return
@@ -157,6 +158,12 @@ func discoverOne(c runtime.Container, cfg *config.Config, reg *registry, sched *
 	if len(warnings) > 0 {
 		notify(log, notifier, courier.LevelWarning, "Ballast: discovery warning",
 			fmt.Sprintf("service %s is backed up, but something in its labels or mounts does not work:\n%s", spec.Service, strings.Join(warnings, "\n")))
+	}
+
+	for _, why := range spec.RetentionHeld {
+		log.Error("daemon: no old snapshots of the service are deleted", "service", spec.Service, "reason", why)
+		notify(log, notifier, courier.LevelError, "Ballast: old snapshots are not deleted",
+			fmt.Sprintf("service %s is backed up, but no old snapshots of it are deleted until this is fixed. %s", spec.Service, why))
 	}
 
 	// An unrecognized label suffix (a typo, or a label from a newer ballast) is

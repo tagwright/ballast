@@ -5,6 +5,7 @@ package discovery
 
 import (
 	"fmt"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
@@ -149,13 +150,20 @@ var retentionFields = []struct {
 // value rather than inheriting a global default. Deciding whether to fall
 // back to the global policy at all (because no retention label was present)
 // is the caller's job, not this function's.
-func parseRetention(m map[string]string) (engine.RetentionPolicy, error) {
-	var pol engine.RetentionPolicy
+//
+// A negative value is no rule restic has, and leaving it out would let the other
+// labels delete what it was meant to keep. held names each one, see
+// BackupSpec.RetentionHeld.
+func parseRetention(m map[string]string) (pol engine.RetentionPolicy, held []string, err error) {
 
 	for _, f := range retentionFields {
 		n, err := parseInt(m, f.key)
 		if err != nil {
-			return engine.RetentionPolicy{}, err
+			return engine.RetentionPolicy{}, nil, err
+		}
+		if n < 0 {
+			held = append(held, fmt.Sprintf("The label ballast.%s is %q, which is not a number of snapshots to keep. Set 0 or more, or remove the label.", f.key, m[f.key]))
+			continue
 		}
 		*f.dst(&pol) = n
 	}
@@ -163,7 +171,26 @@ func parseRetention(m map[string]string) (engine.RetentionPolicy, error) {
 	pol.Within = m["retention.within"]
 	pol.KeepTags = splitCSV(m["retention.keep-tags"])
 
-	return pol, nil
+	return pol, held, nil
+}
+
+// sharedFilenames names the streams whose dumps restic would store under one
+// path. It takes such dumps for one series, so a policy that keeps one snapshot
+// a day deletes the first stream's new dump on every run. The names are compared
+// the way restic writes them, as a path under "/". See BackupSpec.RetentionHeld.
+func sharedFilenames(streams []StreamSpec) (held []string) {
+	first := make(map[string]string, len(streams))
+	for _, s := range streams {
+		stored := path.Join("/", s.Filename)
+		other, taken := first[stored]
+		if !taken {
+			first[stored] = s.ID
+			continue
+		}
+		held = append(held, fmt.Sprintf("Streams %q and %q both save their dump as %q, so restic cannot tell the dumps apart. Give one of them another name with ballast.stream.%s.filename.",
+			other, s.ID, s.Filename, s.ID))
+	}
+	return held
 }
 
 // parseStreams groups the stream.<id>.<field> labels by id and builds one

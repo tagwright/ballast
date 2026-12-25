@@ -218,7 +218,7 @@ func fakeRestic(t *testing.T, backup, forget string) (engine.Engine, func() []st
 	dir := t.TempDir()
 	bin, log := filepath.Join(dir, "restic"), filepath.Join(dir, "calls.txt")
 	script := "#!/bin/sh\ncase \"$1\" in backup) echo backup;; *) echo \"$*\";; esac >> '" + log + "'\n" +
-		"case \"$1\" in\nbackup)\n" + backup + "\n;;\nforget)\n" + forget + "\n;;\nversion) echo 'restic 0.20.0';;\nesac\n"
+		"case \"$1\" in\nbackup)\n" + backup + "\n;;\nforget)\n" + forget + "\n;;\nsnapshots) echo '[]';;\nversion) echo 'restic 0.20.0';;\nesac\n"
 	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -270,11 +270,18 @@ func runWithin(t *testing.T, max time.Duration, ctx context.Context, spec *disco
 
 // runRecordView is the part of a run record these tests read.
 type runRecordView struct {
-	Exit       int     `json:"exit"`
-	Error      *string `json:"error"`
-	SnapshotID *string `json:"snapshot_id"`
-	Stopped    bool    `json:"stopped_for_backup"`
-	Streams    []struct {
+	Exit       int      `json:"exit"`
+	Error      *string  `json:"error"`
+	SnapshotID *string  `json:"snapshot_id"`
+	Stopped    bool     `json:"stopped_for_backup"`
+	Paths      []string `json:"paths"`
+	Retention  *struct {
+		Applied bool `json:"applied"`
+	} `json:"retention"`
+	Manifest *struct {
+		Location string `json:"location"`
+	} `json:"manifest"`
+	Streams []struct {
 		Exit  int     `json:"exit"`
 		Error *string `json:"error"`
 	} `json:"streams"`
