@@ -37,7 +37,8 @@ across container recreation, which is what lets a fleet view join a host's
 records over time. `ballast identity` prints it (generating it on first run).
 A corrupt or unreadable `host_id` file is an error, never silently replaced,
 so a host's identity cannot drift out from under the records already keyed on
-it.
+it. Without an identity the daemon writes no records and runs no scheduled
+verifies. Backups go on, and an Error alert says so when the daemon starts.
 
 ## What a record contains
 
