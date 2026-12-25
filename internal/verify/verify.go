@@ -86,6 +86,10 @@ type Deps struct {
 	HostID   string
 	Version  string
 
+	// HostRoots is the host_roots of the config. A mount that is a symlink is
+	// looked up through it when nothing says where its data was at the backup.
+	HostRoots map[string]string
+
 	RuntimeName string  // "docker" or "podman", for the record's runtime discriminator
 	Trigger     string  // schedule, manual, event, remote
 	RequestedBy *string // remote requester identity, nil otherwise

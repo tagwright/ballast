@@ -234,10 +234,11 @@ func TestSymlinkedMount(t *testing.T) {
 			if rec.Manifest == nil {
 				t.Fatal("no manifest")
 			}
-			entries, err := manifest.Load(rec.Manifest.Location)
+			m, err := manifest.Load(rec.Manifest.Location)
 			if err != nil {
 				t.Fatal(err)
 			}
+			entries := m.Entries
 			if want := 2; len(tc.failed) == 0 && len(entries) != want {
 				t.Errorf("manifest = %+v, want %d files", entries, want)
 			}

@@ -76,10 +76,6 @@ func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *disco
 		return
 	}
 
-	// The snapshot has the paths the backup used. A link that cannot be followed
-	// has failed that backup already, and its path stayed as it was.
-	spec, _ = discovery.ResolveLinks(spec, deps.Config.HostRoots)
-
 	repo, err := orchestrator.BuildRepo(spec, deps.Config, deps.Resolver)
 	if err != nil {
 		log.Error("daemon: verify build repo", "service", spec.Service, "error", err)
@@ -101,6 +97,7 @@ func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *disco
 		HostID:      deps.HostID,
 		Version:     deps.Version,
 		RuntimeName: runtimeName,
+		HostRoots:   deps.Config.HostRoots,
 		Trigger:     "schedule",
 	})
 	outcome := v.Result

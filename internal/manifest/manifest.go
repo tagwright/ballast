@@ -22,24 +22,28 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"unicode/utf8"
 )
 
 // Record identifies the on-disk manifest format version.
 const Record = "ballast.manifest.v1"
 
-// Handle is the compact summary of a written manifest that the run record
-// embeds. Its fields match ballast.run.v1's manifest object exactly.
+// Handle is the compact summary of a written manifest. The run record embeds
+// all of it but LeftOut, in ballast.run.v1's manifest object.
 type Handle struct {
 	Entries  uint64
 	Bytes    uint64
 	Digest   string // "sha256:" plus 64 lowercase hex over the manifest file bytes
 	Location string
+	LeftOut  uint64 // excluded files the manifest does not have, because the snapshot does not
 }
 
 // Entry is one file in the manifest.
@@ -47,31 +51,86 @@ type Entry struct {
 	Path   string `json:"path"`
 	Size   uint64 `json:"size"`
 	SHA256 string `json:"sha256"` // "sha256:" plus 64 lowercase hex over the file contents
+
+	// PathBytes is the path of a file whose name is not valid UTF-8. JSON text
+	// cannot hold such a path, so "path" is only close to it. Load puts the
+	// right one in Path.
+	PathBytes []byte `json:"path_base64,omitempty"`
 }
 
-// document is the serialized manifest, written to Handle.Location.
-type document struct {
-	Record  string  `json:"record"`
+// Manifest is the document written to Handle.Location.
+type Manifest struct {
+	Record string `json:"record"`
+
+	// Links has the paths that lay behind a symlink when the backup ran: where
+	// the snapshot holds the data, by the path the mount gives it. The link can
+	// have moved since.
+	Links map[string]string `json:"links,omitempty"`
+
 	Entries []Entry `json:"entries"`
 }
 
-// Build walks each root in roots, hashing every regular file it finds, writes
-// the manifest as JSON to location (creating parent directories), and returns
-// the handle the run record embeds.
+// Backup is what Build has to know about the backup the manifest is for.
+type Backup struct {
+	Roots []string
+	Links map[string]string // see Manifest.Links
+
+	// Excludes and ExcludeCaches are what the engine was told to leave out.
+	Excludes      []string
+	ExcludeCaches bool
+
+	// Saved calls each with every path in the snapshot. Build asks only when an
+	// exclude covers one of the files. A path that is not valid UTF-8 has U+FFFD
+	// for each byte that is not, as in engine.Node.
+	Saved func(ctx context.Context, each func(path string)) error
+}
+
+// Build walks each root of b, hashing every regular file it finds, writes the
+// manifest as JSON to location (creating parent directories), and returns the
+// handle the run record embeds.
 //
 // Entries are sorted by path, so the manifest bytes (and therefore the
 // digest) are deterministic for a given tree regardless of directory
 // iteration order. Symlinks and non-regular files are skipped: only regular
 // file contents are what a restore reproduces and a files-mode verify checks.
 //
+// A file is left out for one reason only: an exclude covers it and the snapshot
+// does not have it. A file that is missing from the snapshot for any other
+// reason is in the manifest, and so is one an exclude covers that was saved all
+// the same.
+//
 // Build stops with ctx's error when ctx ends, in the middle of a file too, and
 // then writes no manifest.
-func Build(ctx context.Context, roots []string, location string) (Handle, error) {
+func Build(ctx context.Context, b Backup, location string) (Handle, error) {
 	var entries []Entry
-	var totalBytes uint64
+	add := func(path string) error {
+		sum, size, err := hashFile(ctx, path)
+		if err != nil {
+			return err
+		}
+		e := Entry{Path: path, Size: size, SHA256: "sha256:" + sum}
+		if !utf8.ValidString(path) {
+			e.PathBytes = []byte(path)
+		}
+		entries = append(entries, e)
+		return nil
+	}
 
-	for _, root := range roots {
+	excludes := newExcluder(b.Excludes, b.ExcludeCaches)
+	var excluded []string
+	for _, root := range b.Roots {
+		var under string // the excluded folder the walk is in, with a slash at its end
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			covered := under != "" && strings.HasPrefix(path, under)
+			if !covered {
+				under = ""
+				if covered = excludes.covers(path); covered && d != nil && d.IsDir() {
+					under = strings.TrimSuffix(path, "/") + "/"
+				}
+			}
+			if covered && errors.Is(err, fs.ErrNotExist) {
+				return nil // a cache comes and goes, and is not in the backup
+			}
 			if err != nil {
 				return err
 			}
@@ -81,26 +140,38 @@ func Build(ctx context.Context, roots []string, location string) (Handle, error)
 			if !d.Type().IsRegular() {
 				return nil
 			}
-			sum, size, herr := hashFile(ctx, path)
-			if herr != nil {
-				return herr
+			if covered {
+				excluded = append(excluded, path)
+				return nil
 			}
-			entries = append(entries, Entry{
-				Path:   path,
-				Size:   size,
-				SHA256: "sha256:" + sum,
-			})
-			totalBytes += size
-			return nil
+			return add(path)
 		})
 		if err != nil {
 			return Handle{}, fmt.Errorf("manifest: walk %q: %w", root, err)
 		}
 	}
 
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	var leftOut uint64
+	if len(excluded) > 0 {
+		saved, out, err := sortExcluded(ctx, excluded, entries, b.Saved)
+		if err != nil {
+			return Handle{}, fmt.Errorf("manifest: find the excluded files in the snapshot: %w", err)
+		}
+		leftOut = out
+		for _, path := range saved {
+			if err := add(path); err != nil {
+				return Handle{}, fmt.Errorf("manifest: %w", err)
+			}
+		}
+	}
 
-	body, err := json.Marshal(document{Record: Record, Entries: entries})
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Path < entries[j].Path })
+	var totalBytes uint64
+	for _, e := range entries {
+		totalBytes += e.Size
+	}
+
+	body, err := json.Marshal(Manifest{Record: Record, Links: b.Links, Entries: entries})
 	if err != nil {
 		return Handle{}, fmt.Errorf("manifest: marshal: %w", err)
 	}
@@ -119,22 +190,80 @@ func Build(ctx context.Context, roots []string, location string) (Handle, error)
 		Bytes:    totalBytes,
 		Digest:   "sha256:" + hex.EncodeToString(digest[:]),
 		Location: location,
+		LeftOut:  leftOut,
 	}, nil
 }
 
-// Load reads a manifest written by Build from location and returns its entries.
-// It is what a files-mode verify calls to obtain the ground truth it diffs a
-// restored tree against.
-func Load(location string) ([]Entry, error) {
+// sortExcluded splits the excluded files into those the snapshot has all the
+// same and the number of those it does not have.
+//
+// The snapshot is listed in JSON text, so names that differ only in bytes that
+// are not valid UTF-8 are one name in the listing. When it has some of them and
+// not all, which ones cannot be told, and that is an error.
+func sortExcluded(ctx context.Context, excluded []string, entries []Entry, list func(context.Context, func(string)) error) (saved []string, leftOut uint64, err error) {
+	type name struct {
+		files  map[string]bool // on disk, and whether an exclude covers it
+		listed int
+	}
+	names := map[string]*name{}
+	for _, path := range excluded {
+		listed := string([]rune(path))
+		if names[listed] == nil {
+			names[listed] = &name{files: map[string]bool{}}
+		}
+		names[listed].files[path] = true
+	}
+	for _, e := range entries {
+		// Also the way out for a file that another root reaches without an
+		// exclude in the way. It is an entry already.
+		if n := names[string([]rune(e.Path))]; n != nil {
+			n.files[e.Path] = false
+		}
+	}
+
+	err = list(ctx, func(path string) {
+		if n := names[path]; n != nil {
+			n.listed++
+		}
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+
+	for listed, n := range names {
+		if n.listed > 0 && n.listed < len(n.files) {
+			return nil, 0, fmt.Errorf("the snapshot has %d of the %d files whose names both read %q", n.listed, len(n.files), listed)
+		}
+		for path, covered := range n.files {
+			switch {
+			case !covered:
+			case n.listed == 0:
+				leftOut++
+			default:
+				saved = append(saved, path)
+			}
+		}
+	}
+	return saved, leftOut, nil
+}
+
+// Load reads a manifest written by Build from location. It is what a files-mode
+// verify calls to obtain the ground truth it diffs a restored tree against.
+func Load(location string) (*Manifest, error) {
 	data, err := os.ReadFile(location)
 	if err != nil {
 		return nil, fmt.Errorf("manifest: read %q: %w", location, err)
 	}
-	var doc document
-	if err := json.Unmarshal(data, &doc); err != nil {
+	var m Manifest
+	if err := json.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("manifest: parse %q: %w", location, err)
 	}
-	return doc.Entries, nil
+	for i, e := range m.Entries {
+		if e.PathBytes != nil {
+			m.Entries[i].Path = string(e.PathBytes)
+		}
+	}
+	return &m, nil
 }
 
 // hashFile returns the lowercase hex SHA-256 of path's contents and its size

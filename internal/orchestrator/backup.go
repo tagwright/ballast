@@ -105,7 +105,7 @@ func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine
 				// workload is still stopped here (its restart defer has not yet
 				// fired), so the manifest is hashed over the same quiesced tree
 				// the snapshot captured.
-				recordManifest(ctx, spec, d, log, out)
+				recordManifest(ctx, spec, repo, d, log, out)
 			}
 			err = combine(err, out.linkErr)
 		}
@@ -179,17 +179,36 @@ func startContainer(ctx context.Context, rt runtime.Runtime, before runtime.Cont
 // succeeded, and the manifest is auxiliary compliance evidence, so its
 // failure must not turn a good backup into a failed run. In that case the run
 // record's manifest stays null, exactly as if verify were not configured.
-func recordManifest(ctx context.Context, spec *discovery.BackupSpec, d Deps, log *slog.Logger, out *runOutcome) {
+//
+// The snapshot does not have the files an exclude kept out of it, so neither
+// does the manifest. When it meets one, it asks the snapshot, and an answer that
+// does not come is a manifest failure too.
+func recordManifest(ctx context.Context, spec *discovery.BackupSpec, repo engine.Repo, d Deps, log *slog.Logger, out *runOutcome) {
 	if !spec.VerifyConfigured || d.StateDir == "" || out.runID == "" || len(spec.Paths) == 0 {
 		return
 	}
 
 	location := filepath.Join(d.StateDir, "manifests", spec.Service, out.runID+".json")
-	h, err := manifest.Build(ctx, spec.Paths, location)
+	h, err := manifest.Build(ctx, manifest.Backup{
+		Roots:         spec.Paths,
+		Links:         spec.Links,
+		Excludes:      spec.Excludes,
+		ExcludeCaches: spec.ExcludeCaches,
+		Saved: func(ctx context.Context, each func(string)) error {
+			if out.fsResult.SnapshotID == "" {
+				return errors.New("the engine did not name its snapshot")
+			}
+			return d.Engine.List(ctx, repo, out.fsResult.SnapshotID, "", func(n engine.Node) { each(n.Path) })
+		},
+	}, location)
 	if err != nil {
 		log.Warn("orchestrator: backup-time manifest failed; run record manifest will be null",
 			"service", spec.Service, "error", err)
 		return
+	}
+	if h.LeftOut > 0 {
+		log.Info("orchestrator: excluded files are not in the backup-time manifest",
+			"service", spec.Service, "excluded", h.LeftOut, "entries", h.Entries)
 	}
 	out.manifest = &h
 }

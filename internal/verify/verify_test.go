@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -116,7 +117,7 @@ func stageManifestRoots(t *testing.T, stateDir, service, snapID string, roots []
 			t.Fatal(err)
 		}
 	}
-	h, err := manifest.Build(context.Background(), roots, manLoc)
+	h, err := manifest.Build(context.Background(), manifest.Backup{Roots: roots}, manLoc)
 	if err != nil {
 		t.Fatalf("manifest.Build: %v", err)
 	}
@@ -200,6 +201,24 @@ func filesFixture(t *testing.T, v discovery.VerifySpec) (*discovery.BackupSpec, 
 	spec.Paths = []string{filepath.Dir(file)}
 	eng := &fakeEngine{snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}}, files: files}
 	return spec, baseDeps(eng, &fakeRuntime{}, stateDir)
+}
+
+// A manifest without a file in it proves nothing, whatever came back.
+func TestFilesModeEmptyManifest(t *testing.T) {
+	stateDir := t.TempDir()
+	stageManifestRoots(t, stateDir, "svc", "6ddbafdc", []string{t.TempDir()}, nil)
+	for name, files := range map[string]map[string][]byte{"nothing restored": nil, "a file restored": {"/srv/a": []byte("a")}} {
+		spec := baseSpec("svc", discovery.VerifySpec{Mode: discovery.VerifyModeFiles})
+		spec.Paths = []string{"/srv"}
+		v := mustRun(t, spec, runtime.Container{}, baseDeps(&fakeEngine{
+			snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime}}, files: files}, &fakeRuntime{}, stateDir))
+		if v.Result != "inconclusive" || deref(v.ReasonCode) != "other" || !strings.Contains(deref(v.Reason), "has no entry") {
+			t.Errorf("%s: result=%s code=%s reason=%q, want inconclusive, other", name, v.Result, deref(v.ReasonCode), deref(v.Reason))
+		}
+		if v.ManifestCompare == nil || v.ManifestCompare.EntriesExpected != 0 || v.ManifestCompare.Extra != uint64(len(files)) {
+			t.Errorf("%s: manifest_compare = %+v, want the empty manifest compared", name, v.ManifestCompare)
+		}
+	}
 }
 
 // A probe on the host that did not get to its end has no verdict, and nothing it
@@ -312,6 +331,88 @@ func TestProbeOutputLongerThanTheExcerpt(t *testing.T) {
 	spec.Verify.Expect = "ALLGOOD"
 	if v := mustRun(t, spec, rt.container, baseDeps(streamEngine(), rt, t.TempDir())); v.Result != "inconclusive" || deref(v.ReasonCode) != "other" {
 		t.Errorf("container: result=%s code=%s, want inconclusive, other", v.Result, deref(v.ReasonCode))
+	}
+}
+
+// A mount that is a symlink: the verify looks where the snapshot has the data,
+// wherever the link leads by now.
+func TestPathsAreThoseOfTheSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	at := func(p string) string { return filepath.Join(dir, p) }
+	files := map[string][]byte{at("disk/v1/f"): []byte("one"), at("disk/v2/f"): []byte("two")}
+	stageManifestRoots(t, at("unused"), "svc", "none", nil, files)
+	if err := os.MkdirAll(at("srv"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/mnt/disk/v2", at("srv/cur")); err != nil { // as it is now
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		links    map[string]string // what the manifest says
+		manifest bool
+		probe    string
+		snap     []string // the paths of the snapshot
+		files    []string // and its files
+		want     string   // what is restored of the include, "" for nothing
+		result   string
+	}{
+		{name: "the link has moved", manifest: true, links: map[string]string{at("srv/cur"): at("disk/v1")},
+			snap: []string{at("disk/v1")}, files: []string{at("disk/v1/f")}, want: at("disk/v1/f"), result: "pass"},
+		{name: "the link has moved, and its new folder is in the snapshot too", manifest: true, links: map[string]string{at("srv/cur"): at("disk/v1")},
+			snap: []string{at("disk/v1"), at("disk/v2")}, files: []string{at("disk/v1/f"), at("disk/v2/f")}, want: at("disk/v1/f"), result: "pass"},
+		{name: "the link stands, and there is no manifest", probe: "test -f ." + at("disk/v2/f"),
+			snap: []string{at("disk/v2")}, files: []string{at("disk/v2/f")}, want: at("disk/v2/f"), result: "pass"},
+		{name: "the link has moved, and there is no manifest", probe: "true",
+			snap: []string{at("disk/v1")}, files: []string{at("disk/v1/f")}, result: "inconclusive"},
+		// An earlier release saved the link and nothing behind it.
+		{name: "the snapshot has the link itself", manifest: true,
+			snap: []string{at("srv/cur")}, result: "inconclusive"},
+		{name: "the snapshot has a folder that a link has replaced since", manifest: true,
+			snap: []string{at("srv/cur")}, files: []string{at("srv/cur/f")}, want: at("srv/cur/f"), result: "pass"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			eng := &fakeEngine{snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime, Paths: tc.snap}}, files: map[string][]byte{}}
+			var entries []manifest.Entry
+			for _, f := range tc.files {
+				eng.files[f] = []byte("one")
+				entries = append(entries, manifest.Entry{Path: f, Size: 3, SHA256: "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed"})
+			}
+			if tc.manifest {
+				stageManifestRoots(t, stateDir, "svc", "6ddbafdc", nil, nil)
+				body, err := json.Marshal(manifest.Manifest{Record: manifest.Record, Links: tc.links, Entries: entries})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(stateDir, "manifests", "svc", "run1.json"), body, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, include := range []string{"", "/p/f"} {
+				spec := baseSpec("svc", discovery.VerifySpec{Mode: discovery.VerifyModeFiles, Include: include, Probe: tc.probe})
+				spec.Paths, spec.Sources = []string{at("srv/cur")}, []string{"/srv/cur"}
+				if include != "" {
+					spec.Verify.IncludeSnapshotPath = at("srv/cur/f")
+				}
+				d := baseDeps(eng, &fakeRuntime{}, stateDir)
+				d.HostRoots = map[string]string{"/srv": at("srv"), "/mnt/disk": at("disk")}
+				v := mustRun(t, spec, runtime.Container{}, d)
+				if include == "" {
+					if !slices.Equal(v.Restored.Items, tc.snap) {
+						t.Errorf("restored items %v, want those of the snapshot, %v", v.Restored.Items, tc.snap)
+					}
+					continue
+				}
+				if v.Result != tc.result {
+					t.Errorf("result=%s code=%s reason=%q, want %s", v.Result, deref(v.ReasonCode), deref(v.Reason), tc.result)
+				}
+				if got := strings.Join(v.Restored.Items, ","); got != tc.want {
+					t.Errorf("restored items %q, want %q", got, tc.want)
+				}
+			}
+		})
 	}
 }
 

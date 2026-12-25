@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 techgaud
 #
-# Ballast against real restic, with nothing else live. Two packages have such
+# Ballast against real restic, with nothing else live. Three packages have such
 # tests:
 #
 #   internal/engine: a cancelled command leaves no lock (a paths backup, a stdin
@@ -17,11 +17,17 @@
 #   saved with its data, two hosts on one repository keep all of their snapshots,
 #   overlapping backups and a changed order included, a rebuilt host gets back to
 #   normal, and the first run on a repository from before snapshots named their
-#   host is a normal one.
+#   host is a normal one. Then a files-mode verify of a backup: a good one
+#   passes, with excludes, a cache folder or a Latin-1 name too, one that lost a
+#   file does not, and a mount that is a symlink is looked for where the snapshot
+#   has it.
+#
+#   internal/manifest: which files restic leaves out for a pattern or a cache tag,
+#   compared with the ones ballast says it does.
 #
 # Like run-verify-partial.sh this is deliberately NOT a Docker-container itest:
-# restic_lock_itest_test.go and retention_itest_test.go (build tag "integration")
-# hold the TestRealRestic* tests, which need a restic binary and no Docker socket.
+# restic_lock_itest_test.go, exclude_itest_test.go and retention_itest_test.go
+# (build tag "integration") hold the TestRealRestic* tests, which need a restic binary and no Docker socket.
 # The script runs them inside a throwaway container (golang:1.26.12 plus the same
 # checksum-pinned restic the Dockerfile ships, the one thing it downloads), uses
 # `go test -json`, and fails unless every named test reports pass, so a test that
@@ -60,7 +66,8 @@ fi
 
 # Every test this scenario must see pass.
 REQUIRED_TESTS="TestRealResticLockCancelPathsBackup TestRealResticLockCancelStdinBackup TestRealResticLockCancelRestore TestRealResticLockCancelPrune TestRealResticLockKilledPruneIsCleared TestRealResticLockForeignFreshLockSurvives TestRealResticLockWaitsForLiveLock TestRealResticForgetPlanThenDelete
-TestRealResticSharedFilenameKeepsEveryDump TestRealResticKeepTagsAloneKeepsTheNewest TestRealResticKeepTagsOverAPolicyOfNothing TestRealResticNegativeValueDeletesNothing TestRealResticSymlinkedMountIsRestored TestRealResticVolumeBelowALinkedFolder TestRealResticUnreadableLinkSavesTheRest TestRealResticTwoHostsKeepEverySnapshot TestRealResticOverlappingBackupsKeepEverySnapshot TestRealResticSwappedOrderKeepsEverySnapshot TestRealResticRebuiltHost TestRealResticFirstRunAfterAnUpgrade"
+TestRealResticSharedFilenameKeepsEveryDump TestRealResticKeepTagsAloneKeepsTheNewest TestRealResticKeepTagsOverAPolicyOfNothing TestRealResticNegativeValueDeletesNothing TestRealResticSymlinkedMountIsRestored TestRealResticVolumeBelowALinkedFolder TestRealResticUnreadableLinkSavesTheRest TestRealResticTwoHostsKeepEverySnapshot TestRealResticOverlappingBackupsKeepEverySnapshot TestRealResticSwappedOrderKeepsEverySnapshot TestRealResticRebuiltHost TestRealResticFirstRunAfterAnUpgrade
+TestRealResticExcludes TestRealResticFilesVerify TestRealResticExcludesWithoutAListing TestRealResticVerifyAfterTheLinkMoved TestRealResticVerifyOfAnEarlierRelease"
 
 log() { printf '\n=== %s ===\n' "$1"; }
 
@@ -100,7 +107,7 @@ docker run --rm --name "$RUNNER" \
     cd /build/src
     out=/scratch/restic.json
     rc=0
-    go test -tags integration ./internal/engine/ ./internal/orchestrator/ -run "^TestRealRestic" -count=1 -timeout 480s -json | tee "$out" >/dev/null || rc=$?
+    go test -tags integration ./internal/engine/ ./internal/manifest/ ./internal/orchestrator/ -run "^TestRealRestic" -count=1 -timeout 480s -json | tee "$out" >/dev/null || rc=$?
     # Human-readable view of the run.
     grep -o "\"Output\":\"[^\"]*\"" "$out" | sed "s/^\"Output\":\"//; s/\"$//" | sed "s/\\\\n/\n/g; s/\\\\t/\t/g" || true
     if [ "$rc" -ne 0 ]; then

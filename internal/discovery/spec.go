@@ -24,8 +24,13 @@ type BackupSpec struct {
 	RepoPath       string // ballast.repo.path, defaults to Service
 	PasswordSecret string // ballast.password-secret, empty means derive from the master key
 
-	Paths   []string     // resolved host-visible paths for filesystem backup
-	Sources []string     // what the host calls each of Paths, in the same order, see ResolveLinks
+	Paths   []string // resolved host-visible paths for filesystem backup
+	Sources []string // what the host calls each of Paths, in the same order, see ResolveLinks
+
+	// Links has what FollowLinks put in the place of a path in Paths, by the path
+	// that was there. Discover leaves it nil.
+	Links map[string]string
+
 	Streams []StreamSpec // exec-stdout-to-stdin dumps
 
 	ExecPre  *HookSpec // ballast.exec.pre, nil if unset

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -39,6 +40,11 @@ func (r *run) runFiles() {
 		return
 	}
 
+	// The snapshot has the paths the backup used, which a symlink that moved
+	// since no longer names.
+	m := r.linkedManifest(snap.ID)
+	r.spec = r.specAsSaved(snap, m)
+
 	// A partial verify selects its path from the snapshot before anything is
 	// restored, so a selection that finds nothing leaves no scratch behind.
 	var sel *selection
@@ -60,7 +66,13 @@ func (r *run) runFiles() {
 		r.v.Restored = record.Restored{Kind: "paths", Items: []string{sel.snapshotPath}}
 		r.v.Dataset = partialDataset(r.spec.Service, sel.containerPath)
 	} else {
-		r.v.Restored = record.Restored{Kind: "paths", Items: nonEmptyStrings(r.spec.Paths)}
+		// What came back is what the snapshot has. restic sorts its paths, so the
+		// order of the mounts is kept when they are the same ones.
+		paths := r.spec.Paths
+		if len(snap.Paths) > 0 && !slices.Equal(slices.Sorted(slices.Values(paths)), slices.Sorted(slices.Values(snap.Paths))) {
+			paths = snap.Paths
+		}
+		r.v.Restored = record.Restored{Kind: "paths", Items: nonEmptyStrings(paths)}
 		r.v.Dataset = fmt.Sprintf("%s (files: %d paths)", r.spec.Service, len(r.v.Restored.Items))
 	}
 
@@ -78,13 +90,13 @@ func (r *run) runFiles() {
 		return
 	}
 
-	selected := ""
-	if sel != nil {
-		selected = sel.snapshotPath
-	}
-	entries := r.linkedEntries(snap.ID, selected, sel != nil)
-	mc, haveManifest := r.compareManifest(entries)
-	if haveManifest {
+	var mc *record.ManifestCompare
+	if m != nil {
+		entries := m.Entries
+		if sel != nil {
+			entries = filterEntries(entries, sel.snapshotPath)
+		}
+		mc = r.compareManifest(entries)
 		r.v.ManifestCompare = mc
 		r.v.Checked["files"] = mc.EntriesExpected
 		var bytes uint64
@@ -100,12 +112,16 @@ func (r *run) runFiles() {
 	}
 
 	// Manifest-only assertion.
-	if !haveManifest {
+	if mc == nil {
 		r.inconclusive("other", fmt.Sprintf("no backup-time manifest recorded for snapshot %s; nothing to assert against", snap.ID))
 		return
 	}
-	if sel != nil && mc.EntriesExpected == 0 {
-		r.inconclusive("other", fmt.Sprintf("the backup-time manifest for snapshot %s has no entry under %s; nothing to assert against", snap.ID, sel.snapshotPath))
+	if mc.EntriesExpected == 0 {
+		where := ""
+		if sel != nil {
+			where = " under " + sel.snapshotPath
+		}
+		r.inconclusive("other", fmt.Sprintf("the backup-time manifest for snapshot %s has no entry%s; nothing to assert against", snap.ID, where))
 		return
 	}
 	if mc.Missing > 0 || mc.Mismatched > 0 {
@@ -180,13 +196,8 @@ func (r *run) assertHostProbe() {
 
 // compareManifest diffs the restored scratch tree against entries, the
 // backup-time manifest linked to the snapshot (already narrowed to the selection
-// for a partial verify). haveManifest is false (and mc nil) when no run record
-// links a manifest to the snapshot, which linkedEntries reports as nil entries.
-func (r *run) compareManifest(entries []manifest.Entry) (mc *record.ManifestCompare, haveManifest bool) {
-	if entries == nil {
-		return nil, false
-	}
-
+// for a partial verify).
+func (r *run) compareManifest(entries []manifest.Entry) *record.ManifestCompare {
 	expected := make(map[string]struct{}, len(entries))
 	var matched, mismatched, missing uint64
 	for _, e := range entries {
@@ -229,35 +240,21 @@ func (r *run) compareManifest(entries []manifest.Entry) (mc *record.ManifestComp
 		Mismatched:      mismatched,
 		Missing:         missing,
 		Extra:           extra,
-	}, true
+	}
 }
 
-// linkedEntries loads the manifest linked to snapshotID. With partial set, it
-// keeps only the entries under selected (an empty, non-nil slice when none are),
-// so a snapshot with a manifest never reads as one without. nil means no
-// manifest is linked or it could not be read.
-func (r *run) linkedEntries(snapshotID, selected string, partial bool) []manifest.Entry {
-	entries, err := r.manifestEntries(snapshotID)
-	if err != nil || entries == nil {
-		return nil
-	}
-	if partial {
-		return filterEntries(entries, selected)
-	}
-	return entries
-}
-
-// manifestEntries finds the backup-time manifest linked to snapshotID by
-// scanning the service's run records for one whose snapshot_id matches and that
-// recorded a manifest, then loads that manifest.
-func (r *run) manifestEntries(snapshotID string) ([]manifest.Entry, error) {
+// linkedManifest finds the backup-time manifest linked to snapshotID by scanning
+// the service's run records for one whose snapshot_id matches and that recorded a
+// manifest, then loads that manifest. nil means no manifest is linked or it could
+// not be read.
+func (r *run) linkedManifest(snapshotID string) *manifest.Manifest {
 	if r.d.StateDir == "" {
-		return nil, nil
+		return nil
 	}
 	dir := filepath.Join(r.d.StateDir, "runs", r.spec.Service)
 	files, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, nil
+		return nil
 	}
 	for _, f := range files {
 		if f.IsDir() || filepath.Ext(f.Name()) != ".json" {
@@ -274,9 +271,38 @@ func (r *run) manifestEntries(snapshotID string) ([]manifest.Entry, error) {
 		if rr.Manifest == nil || rr.SnapshotID == nil || *rr.SnapshotID != snapshotID {
 			continue
 		}
-		return manifest.Load(rr.Manifest.Location)
+		m, err := manifest.Load(rr.Manifest.Location)
+		if err != nil {
+			r.log.Warn("verify: the backup-time manifest could not be read", "service", r.spec.Service, "snapshot", snapshotID, "error", err)
+			return nil
+		}
+		return m
 	}
-	return nil, nil
+	return nil
+}
+
+// specAsSaved returns the spec with the paths snap has for its mounts. They
+// differ for a mount that is, or lies behind, a symlink. The manifest says where
+// the link led when the backup ran.
+//
+// A snapshot can be without a manifest that says it, and one from a release that
+// saved the link itself is. A path that is in the snapshot is then taken as it
+// is. The link as it is now is asked only for a path that is not, and believed
+// only when the snapshot has what it leads to, or does not say what it has.
+func (r *run) specAsSaved(snap engine.Snapshot, m *manifest.Manifest) *discovery.BackupSpec {
+	links := map[string]string{}
+	now, _ := discovery.ResolveLinks(r.spec, r.d.HostRoots)
+	for i, p := range r.spec.Paths {
+		if m != nil && m.Links[p] != "" {
+			links[p] = m.Links[p]
+			continue
+		}
+		data := now.Paths[i]
+		if data != p && (len(snap.Paths) == 0 || !slices.Contains(snap.Paths, p) && slices.Contains(snap.Paths, data)) {
+			links[p] = data
+		}
+	}
+	return discovery.FollowLinks(r.spec, links)
 }
 
 // hashFileHex returns the lowercase hex SHA-256 of a file's contents.

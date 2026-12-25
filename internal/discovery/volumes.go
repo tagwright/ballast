@@ -188,8 +188,7 @@ const maxLinks = 40
 
 // ResolveLinks returns spec with every path that is, or lies behind, a symlink
 // replaced by the path of the data itself. restic saves a symlink it is given as
-// a link, without the files behind it. Verify reads the snapshot, so its include
-// path moves along.
+// a link, without the files behind it.
 //
 // A link is the host's, so its target is a path of the host too. It is followed
 // one step at a time through hostRoots and never as it stands, since inside
@@ -198,8 +197,7 @@ const maxLinks = 40
 // and the host_roots entry it needs. A path that needs no change keeps its exact
 // spelling, because restic counts another path as another series of snapshots.
 func ResolveLinks(spec *BackupSpec, hostRoots map[string]string) (*BackupSpec, error) {
-	out := *spec
-	out.Paths = slices.Clone(spec.Paths)
+	links := map[string]string{}
 	var problems []error
 	for i, source := range spec.Sources {
 		data, err := followLinks(source, spec.Paths[i], hostRoots)
@@ -207,9 +205,28 @@ func ResolveLinks(spec *BackupSpec, hostRoots map[string]string) (*BackupSpec, e
 			problems = append(problems, err)
 			continue
 		}
-		out.Paths[i] = data
+		if data != spec.Paths[i] {
+			links[spec.Paths[i]] = data
+		}
 	}
+	return FollowLinks(spec, links), errors.Join(problems...)
+}
 
+// FollowLinks returns spec with links in place: each of its paths that links has
+// is replaced by what links has for it. The path verify is to include moves
+// along, because it names something in the snapshot.
+func FollowLinks(spec *BackupSpec, links map[string]string) *BackupSpec {
+	out := *spec
+	if len(links) == 0 {
+		return &out
+	}
+	out.Links = links
+	out.Paths = slices.Clone(spec.Paths)
+	for i, p := range spec.Paths {
+		if data, ok := links[p]; ok {
+			out.Paths[i] = data
+		}
+	}
 	if spec.Verify.IncludeSnapshotPath != "" {
 		moved := make([]backedMount, len(spec.Paths))
 		for i, p := range spec.Paths {
@@ -219,7 +236,7 @@ func ResolveLinks(spec *BackupSpec, hostRoots map[string]string) (*BackupSpec, e
 			out.Verify.IncludeSnapshotPath = p
 		}
 	}
-	return &out, errors.Join(problems...)
+	return &out
 }
 
 // followLinks returns the ballast-visible path of the data at source, a path of

@@ -31,6 +31,8 @@ import (
 	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
+	"github.com/tagwright/ballast/internal/record"
+	"github.com/tagwright/ballast/internal/verify"
 )
 
 const retentionItestPassword = "ballast-itest-restic-retention-password"
@@ -142,9 +144,9 @@ func (r *realRepo) ofHosts() []string {
 	return got
 }
 
-// backup is one run of the host whose state folder is own/<host>. dumps maps a
-// stream's command to what it prints.
-func (r *realRepo) backup(host string, dumps map[string]string) (runRecordView, error) {
+// service is the service as discovery reads it now, on the host whose state
+// folder is own/<host>. dumps maps a stream's command to what it prints.
+func (r *realRepo) service(host string, dumps map[string]string) (*discovery.BackupSpec, runtime.Container, Deps) {
 	r.t.Helper()
 	rt := runtimetest.New()
 	for cmd, out := range dumps {
@@ -168,10 +170,18 @@ func (r *realRepo) backup(host string, dumps map[string]string) (runRecordView, 
 	for k, v := range r.labels {
 		labels[k] = v
 	}
-	spec, _, err := discovery.Discover(runtime.Container{ID: "c1", Name: "app", State: "running", Labels: labels, Mounts: r.mounts}, d.Config)
+	c := runtime.Container{ID: "c1", Name: "app", State: "running", Labels: labels, Mounts: r.mounts}
+	spec, _, err := discovery.Discover(c, d.Config)
 	if err != nil {
 		r.t.Fatal(err)
 	}
+	return spec, c, d
+}
+
+// backup is one run of the service on the host.
+func (r *realRepo) backup(host string, dumps map[string]string) (runRecordView, error) {
+	r.t.Helper()
+	spec, _, d := r.service(host, dumps)
 	before, _ := filepath.Glob(filepath.Join(d.StateDir, "runs", "app", "*.json"))
 	runErr := RunBackup(context.Background(), spec, d)
 	after, _ := filepath.Glob(filepath.Join(d.StateDir, "runs", "app", "*.json"))
@@ -601,5 +611,193 @@ func TestRealResticFirstRunAfterAnUpgrade(t *testing.T) {
 	}
 	if want := []string{old[3].ID, old[4].ID, id}; !reflect.DeepEqual(got, want) {
 		t.Errorf("the snapshots left are %v, want the newest three, %v", got, want)
+	}
+}
+
+// lossyRestore is a restic whose restore loses a file.
+type lossyRestore struct {
+	*engine.Restic
+	file string
+}
+
+func (e lossyRestore) Restore(ctx context.Context, req engine.RestoreRequest) error {
+	if err := e.Restic.Restore(ctx, req); err != nil {
+		return err
+	}
+	return os.Remove(filepath.Join(req.Target, e.file))
+}
+
+// verify is a files-mode verify of the newest snapshot, as a schedule or the
+// command runs it. loses is a file the restore does not bring back, "" for none.
+func (r *realRepo) verify(host, loses string) *record.Verify {
+	r.t.Helper()
+	spec, c, d := r.service(host, nil)
+	repo, err := BuildRepo(spec, d.Config, d.Resolver)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var eng verify.Engine = d.Engine.(*engine.Restic)
+	if loses != "" {
+		eng = lossyRestore{d.Engine.(*engine.Restic), loses}
+	}
+	v, err := verify.Run(context.Background(), spec, c, "latest", verify.Deps{Runtime: d.Runtime, Engine: eng, Repo: repo,
+		StateDir: d.StateDir, HostID: d.HostID, HostRoots: d.Config.HostRoots, Trigger: "schedule"})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	line, _ := json.Marshal(v)
+	r.t.Logf("verify %s", line)
+	return v
+}
+
+// verdict is the result of a verify and its reason code, if there is one.
+func verdict(v *record.Verify) string {
+	if v.ReasonCode == nil {
+		return v.Result
+	}
+	return v.Result + " " + *v.ReasonCode
+}
+
+// A backup and then a files-mode verify of it. A good backup passes, whatever is
+// excluded and however its files are named, and one that comes back without a
+// file does not, excludes or none.
+func TestRealResticFilesVerify(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		labels  map[string]string
+		files   map[string]string
+		after   string // a file that appears as soon as the snapshot is saved
+		loses   string
+		want    string
+		checked uint64
+	}{
+		{name: "one file", want: "pass", checked: 1},
+		{name: "one file, lost", loses: "f", want: "fail manifest_mismatch", checked: 1},
+		{name: "an excluded file", labels: map[string]string{"exclude": "*.log"}, files: map[string]string{"x.log": "l"}, want: "pass", checked: 1},
+		{name: "an excluded folder", labels: map[string]string{"exclude": "trash,!trash/keep"},
+			files: map[string]string{"trash/x": "x", "trash/keep": "x"}, want: "pass", checked: 1},
+		{name: "an excluded file, and another is lost", labels: map[string]string{"exclude": "*.log"},
+			files: map[string]string{"x.log": "l", "g": "g"}, loses: "g", want: "fail manifest_mismatch", checked: 2},
+		{name: "an excluded file, and another that the snapshot does not have", labels: map[string]string{"exclude": "*.log"},
+			files: map[string]string{"x.log": "l"}, after: "late", want: "fail manifest_mismatch", checked: 2},
+		{name: "an exclude, and a file that the snapshot does not have", labels: map[string]string{"exclude": "*.log"},
+			after: "late", want: "fail manifest_mismatch", checked: 2},
+		{name: "a cache folder", files: map[string]string{"cache/CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55", "cache/big": "b"}, want: "pass", checked: 2},
+		{name: "a cache folder that is not excluded", labels: map[string]string{"exclude-caches": "false"},
+			files: map[string]string{"cache/CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55", "cache/big": "b"}, want: "pass", checked: 3},
+		{name: "nothing but excluded files", labels: map[string]string{"exclude": "f"}, want: "inconclusive other"},
+		{name: "a Latin-1 name", files: map[string]string{"caf\xe9.txt": "x"}, want: "pass", checked: 2},
+		{name: "a Latin-1 name, lost", files: map[string]string{"caf\xe9.txt": "x"}, loses: "caf\xe9.txt", want: "fail manifest_mismatch", checked: 2},
+		{name: "a Latin-1 name, excluded", labels: map[string]string{"exclude": "caf*"}, files: map[string]string{"caf\xe9.txt": "x"}, want: "pass", checked: 1},
+		{name: "Latin-1 names that read the same, one excluded", labels: map[string]string{"exclude": "caf\xe9*"},
+			files: map[string]string{"caf\xe9": "x", "caf\xe8": "x"}, want: "inconclusive other"},
+		{name: "expect behind 5000 bytes", labels: map[string]string{"verify.probe": `head -c 5000 /dev/zero | tr '\\0' x; echo ALLGOOD`, "verify.expect": "ALLGOOD"}, want: "pass", checked: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRealRepo(t)
+			for k, v := range tc.labels {
+				r.labels["ballast."+k] = v
+			}
+			for name, body := range tc.files {
+				r.file("srv/app/"+name, body)
+			}
+			if tc.after != "" {
+				r.script("a", time.Now(), `restic "$@"
+code=$?
+[ "$1" != backup ] || echo x >'`+r.path("srv/app/"+tc.after)+`'
+exit $code
+`)
+			}
+			r.passes("a", true, nil)
+			loses := ""
+			if tc.loses != "" {
+				loses = r.path("srv/app/" + tc.loses)
+			}
+			v := r.verify("a", loses)
+			if got := verdict(v); got != tc.want {
+				t.Errorf("verify = %s, want %s", got, tc.want)
+			}
+			if v.Checked["files"] != tc.checked {
+				t.Errorf("checked %v, want %d files", v.Checked, tc.checked)
+			}
+			if paths := r.snapshots()[0].Paths; !slices.Equal(v.Restored.Items, paths) || !slices.Equal(paths, []string{r.path("srv/app")}) {
+				t.Errorf("restored items %v, want the paths of the snapshot, %v", v.Restored.Items, paths)
+			}
+		})
+	}
+}
+
+// When the snapshot cannot be listed after the backup, nobody knows what the
+// excludes kept out. The backup is good, and its verify has nothing to go by.
+func TestRealResticExcludesWithoutAListing(t *testing.T) {
+	r := newRealRepo(t)
+	r.labels["ballast.exclude"] = "*.log"
+	r.file("srv/app/x.log", "l")
+	r.script("a", time.Now(), `[ "$1" != ls ] || { echo "Fatal: no connection" >&2; exit 1; }
+exec restic "$@"
+`)
+	if rec := r.passes("a", true, nil); rec.Manifest != nil {
+		t.Errorf("manifest = %+v, want none", rec.Manifest)
+	}
+	if got := verdict(r.verify("a", "")); got != "inconclusive other" {
+		t.Errorf("verify = %s, want inconclusive other", got)
+	}
+}
+
+// A "current" link that has moved since the backup. The verify looks for the
+// folder the snapshot has, not for the one the link leads to now.
+func TestRealResticVerifyAfterTheLinkMoved(t *testing.T) {
+	r := newRealRepo(t)
+	r.file("disk/v1/f", "one")
+	r.file("disk/v2/f", "two")
+	link := func(to string) {
+		_ = os.Remove(r.path("srv/current"))
+		if err := os.Symlink(to, r.path("srv/current")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link("/mnt/disk/v1")
+	r.mounts = append(r.mounts, runtime.Mount{Type: runtime.MountBind, Source: "/srv/current", Destination: "/release"})
+	r.passes("a", true, nil)
+	link("/mnt/disk/v2")
+
+	v := r.verify("a", "")
+	want := []string{r.path("srv/app"), r.path("disk/v1")}
+	if verdict(v) != "pass" || !slices.Equal(v.Restored.Items, want) {
+		t.Errorf("verify = %s of %v, want a pass of %v", verdict(v), v.Restored.Items, want)
+	}
+	for _, include := range []string{"include", "include-newest"} {
+		r.labels = map[string]string{"ballast.verify." + include: "/release/f"}
+		v = r.verify("a", "")
+		if want := []string{r.path("disk/v1/f")}; verdict(v) != "pass" || !slices.Equal(v.Restored.Items, want) {
+			t.Errorf("%s: verify = %s of %v, want a pass of %v", include, verdict(v), v.Restored.Items, want)
+		}
+		if got := verdict(r.verify("a", r.path("disk/v1/f"))); got != "fail manifest_mismatch" {
+			t.Errorf("%s, lost: verify = %s, want a fail", include, got)
+		}
+	}
+}
+
+// Earlier releases saved a link and not the data behind it. No verify of such a
+// snapshot is a pass.
+func TestRealResticVerifyOfAnEarlierRelease(t *testing.T) {
+	r := newRealRepo(t)
+	r.file("disk/v1/f", "one")
+	if err := os.Symlink("/mnt/disk/v1", r.path("srv/current")); err != nil {
+		t.Fatal(err)
+	}
+	r.mounts[0].Source = "/srv/current"
+	if err := os.MkdirAll(r.path("repos"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.restic("init")
+	r.restic("backup", "--host", "app", "--tag", "fs", r.path("srv/current"))
+	for _, include := range []string{"", "/data/f"} {
+		if include != "" {
+			r.labels["ballast.verify.include"] = include
+		}
+		if v := r.verify("a", ""); verdict(v) != "inconclusive other" || len(v.Restored.Items) != 0 && !slices.Equal(v.Restored.Items, []string{r.path("srv/current")}) {
+			t.Errorf("include %q: verify = %s of %v, want inconclusive, and the link itself", include, verdict(v), v.Restored.Items)
+		}
 	}
 }
