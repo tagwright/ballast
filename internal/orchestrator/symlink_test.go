@@ -162,6 +162,14 @@ func TestSymlinkedMount(t *testing.T) {
 				h.file("host/var/f", "x")
 				h.link("host/var/lib", "/data/lib")
 			}},
+		{name: "the same, and the link names a path of ballast's own", source: "/var/lib/secrets", want: "host/var/lib/secrets",
+			roots:  map[string]string{"/": "host", "/var/lib": "host/var/lib"},
+			failed: []string{"/var/lib/secrets", "host_roots"},
+			set: func(h *linkedHost) {
+				h.file(own+"/key", "ballast's own")
+				h.file("host/var/f", "x")
+				h.link("host/var/lib", h.path("own"))
+			}},
 
 		{name: "forty-one links", source: "/srv/l41", want: "srv/l41", failed: []string{"/srv/l41", "40 symlinks"},
 			set: func(h *linkedHost) { h.chain(41) }},
