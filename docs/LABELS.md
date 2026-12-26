@@ -52,7 +52,8 @@ leave out a mount on purpose, and the alert about it goes too.
 
 A key in `ballast.yml` that Ballast does not know, and a config file that is
 named but does not exist, are one **Warning** when the daemon starts. Backups go
-on without what an unknown key asks for. Without the file there are no
+on without what an unknown key asks for. A key at the top that starts with `x-`
+gives no warning, so YAML anchors can live there. Without the file there are no
 destinations, so every backup fails until it is there. The commands warn on
 stderr too.
 

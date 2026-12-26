@@ -116,10 +116,13 @@ func TestLoadLogFormatEnvOverride(t *testing.T) {
 }
 
 // TestLoadWarnsAboutUnknownKeys proves a key that ballast does not know is
-// named, wherever it is, and that the rest of the file still counts.
+// named, wherever it is, and that the rest of the file still counts. The value of a
+// key never shows, also when a missing space has made it part of the key. A key at
+// the top that starts with "x-" is where anchors live, and is no mistake.
 func TestLoadWarnsAboutUnknownKeys(t *testing.T) {
 	path := t.TempDir() + "/ballast.yml"
-	body := "destinations:\n  local:\n    url: /repos\n    urls: s3cret-value\nretentions: daily=365\nschedule: \"@hourly\"\n" +
+	body := "x-common: &common {env: {}}\ndestinations:\n  local:\n    <<: *common\n    url: /repos\n    urls: s3cret-value\n" +
+		"  off: {url: /x, x-old:s3cret-value, url2:rest:http://me:s3cret-value@h/}\nretentions: daily=365\nschedule: \"@hourly\"\n" +
 		"notifications:\n  - type: ntfy\n    min_levle: warn\n    settings: {anything: goes}\nwarnings: [x]\n"
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
@@ -131,7 +134,7 @@ func TestLoadWarnsAboutUnknownKeys(t *testing.T) {
 	if cfg.Schedule != "@hourly" || cfg.Destinations["local"].URL != "/repos" {
 		t.Errorf("the known keys are lost: %+v", cfg)
 	}
-	want := []string{"line 4: ", `"urls"`, "line 5: ", `"retentions"`, "line 9: ", `"min_levle"`, "line 11: ", `"warnings"`}
+	want := []string{"line 6: ", `"urls"`, "line 7: ", `"x-old"`, "line 7: ", `"url2"`, "line 8: ", `"retentions"`, "line 12: ", `"min_levle"`, "line 14: ", `"warnings"`}
 	if len(cfg.Warnings) != len(want)/2 {
 		t.Fatalf("Warnings = %q, want one for each unknown key", cfg.Warnings)
 	}

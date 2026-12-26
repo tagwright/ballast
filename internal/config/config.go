@@ -267,10 +267,12 @@ func Load(path string) (*Config, error) {
 }
 
 // unknownField is how the YAML decoder reports a key that has no field.
-var unknownField = regexp.MustCompile(`^line (\d+): field (.*) not found in type `)
+var unknownField = regexp.MustCompile(`^line (\d+): field (.*) not found in type (.*)$`)
 
 // unknownKeys says for each key in the config file data that ballast does not
 // know what it is and where. data has been decoded into a Config without error.
+// A key at the top that starts with "x-" is left out: that is where YAML anchors
+// usually live, as in a compose file.
 func unknownKeys(data []byte) []string {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -278,11 +280,16 @@ func unknownKeys(data []byte) []string {
 	if !errors.As(dec.Decode(new(Config)), &terr) {
 		return nil
 	}
+	top := fmt.Sprintf("%T", Config{})
 	var keys []string
 	for _, e := range terr.Errors {
-		if m := unknownField.FindStringSubmatch(e); m != nil {
-			keys = append(keys, fmt.Sprintf("line %s: ballast does not know the key %q", m[1], m[2]))
+		m := unknownField.FindStringSubmatch(e)
+		if m == nil || m[3] == top && strings.HasPrefix(m[2], "x-") {
+			continue
 		}
+		// {key:value} without a space is all one key, and the value can be a password.
+		name, _, _ := strings.Cut(m[2], ":")
+		keys = append(keys, fmt.Sprintf("line %s: ballast does not know the key %q", m[1], name))
 	}
 	return keys
 }
