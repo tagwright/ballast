@@ -703,6 +703,63 @@ func TestRun_NoHostIdentity(t *testing.T) {
 	})
 }
 
+// TestRun_ConfigWarnings starts the daemon on a config file that ballast does not
+// take in full, and on one that is not there. Every backup goes on, and one
+// Warning at the start names all that is wrong.
+func TestRun_ConfigWarnings(t *testing.T) {
+	enabled := map[string]string{"ballast.enable": "true"}
+	for _, tc := range []struct {
+		name string
+		more string // lines of the config file, "-" for no file
+		want []alert
+	}{
+		{name: "nothing wrong"},
+		{"unknown keys", "retentions: \"daily=365\"\nenable_execs: true\n",
+			[]alert{{courier.LevelWarning, []string{"config", "has started", "ballast.yml", "\"retentions\"", "\"enable_execs\""}}}},
+		{"no such file", "-", []alert{{courier.LevelWarning, []string{"config", "ballast.yml does not exist", "no destinations"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "ballast.yml")
+			if tc.more != "-" {
+				if err := os.WriteFile(path, []byte("destinations:\n  local: {url: /repos}\n"+tc.more), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("BALLAST_STATE_DIR", dir)
+			t.Setenv("BALLAST_SCHEDULE", "@every 10m")
+			t.Setenv("BALLAST_DEFAULT_DESTINATION", "local")
+			cfg, err := config.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// What was in the file that is not there.
+			cfg.Destinations = map[string]config.Destination{"local": {URL: "/repos"}}
+
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				rt := runtimetest.New()
+				rt.Containers = []runtime.Container{volumeContainer("app", enabled), volumeContainer("web", enabled)}
+				eng := &backupEngine{}
+				var logs syncBuffer
+				stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: slog.New(slog.NewJSONHandler(&logs, nil)), Config: cfg})
+				time.Sleep(time.Hour + time.Second)
+				synctest.Wait()
+				if a, w := eng.count("app"), eng.count("web"); a != 6 || w != 6 {
+					t.Errorf("app and web were backed up %d and %d times, want 6 each", a, w)
+				}
+				checkAlerts(t, sent, tc.want...)
+				if warned := strings.Contains(logs.String(), `"level":"WARN","msg":"daemon: config: `); warned != (tc.want != nil) {
+					t.Errorf("a warning about the config in the log: %v, want %v:\n%s", warned, tc.want != nil, logs.String())
+				}
+				if err := stop(); err != nil {
+					t.Error(err)
+				}
+			})
+		})
+	}
+}
+
 // TestRun_LabelAlerts starts the daemon over one container for each thing that
 // can be wrong with its labels and mounts. Each is told once, at Error when the
 // service is not backed up and at Warning when it is.

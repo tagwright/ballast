@@ -15,9 +15,12 @@
 package config
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -187,6 +190,11 @@ type Config struct {
 	// otherwise to /var/run/docker.sock for docker or the rootless/rootful
 	// podman.sock path runtime.NewPodman resolves on its own for podman.
 	Socket string `yaml:"socket,omitempty"`
+
+	// Warnings says what Load found wrong with the config file and went on
+	// without: a key it does not know, or a named file that does not exist. None
+	// of them stops ballast, so whoever loads the config has to report them.
+	Warnings []string `yaml:"-"`
 }
 
 // Default values applied to any Config that leaves the corresponding field
@@ -220,7 +228,8 @@ const defaultDockerVolumesRoot = "/var/lib/docker/volumes"
 //
 // path is optional: an empty path, or a path that does not exist, is not an
 // error. Load returns a default Config in that case, so env-only operation
-// (no config file at all) works.
+// (no config file at all) works. A path that does not exist, and a key in the
+// file that ballast does not know, are in Config.Warnings.
 func Load(path string) (*Config, error) {
 	cfg := &Config{}
 
@@ -230,8 +239,13 @@ func Load(path string) (*Config, error) {
 			if !os.IsNotExist(err) {
 				return nil, fmt.Errorf("config: read %s: %w", path, err)
 			}
+			cfg.Warnings = []string{fmt.Sprintf("the config file %s does not exist, so ballast has no destinations, only its defaults and the BALLAST_ environment variables", path)}
 		} else if err := yaml.Unmarshal(data, cfg); err != nil {
 			return nil, fmt.Errorf("config: parse %s: %w", path, err)
+		} else {
+			for _, key := range unknownKeys(data) {
+				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("%s: %s, so it has no effect", path, key))
+			}
 		}
 	}
 
@@ -250,6 +264,27 @@ func Load(path string) (*Config, error) {
 	applyDefaults(cfg)
 
 	return cfg, nil
+}
+
+// unknownField is how the YAML decoder reports a key that has no field.
+var unknownField = regexp.MustCompile(`^line (\d+): field (.*) not found in type `)
+
+// unknownKeys says for each key in the config file data that ballast does not
+// know what it is and where. data has been decoded into a Config without error.
+func unknownKeys(data []byte) []string {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	var terr *yaml.TypeError
+	if !errors.As(dec.Decode(new(Config)), &terr) {
+		return nil
+	}
+	var keys []string
+	for _, e := range terr.Errors {
+		if m := unknownField.FindStringSubmatch(e); m != nil {
+			keys = append(keys, fmt.Sprintf("line %s: ballast does not know the key %q", m[1], m[2]))
+		}
+	}
+	return keys
 }
 
 // overlayEnv applies the BALLAST_* environment variables that back the

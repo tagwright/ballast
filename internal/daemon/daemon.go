@@ -160,6 +160,14 @@ func run(ctx context.Context, d Deps) error {
 				describeJob(job.Name), job.Schedule))
 	}
 
+	for _, w := range d.Config.Warnings {
+		logger.Warn("daemon: config: " + w)
+	}
+	if len(d.Config.Warnings) > 0 {
+		notify(logger, out, courier.LevelWarning, "Ballast: problem in the config",
+			"ballast has started, but without what does not work in its config:\n"+strings.Join(d.Config.Warnings, "\n"))
+	}
+
 	sched, err := schedule.New(schedCfg)
 	if err != nil {
 		return fmt.Errorf("daemon: build scheduler: %w", err)

@@ -5,6 +5,7 @@ package config
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -111,5 +112,63 @@ func TestLoadLogFormatEnvOverride(t *testing.T) {
 	t.Setenv("BALLAST_LOG_FORMAT", "yaml")
 	if _, err := Load(""); err == nil {
 		t.Fatal("Load: expected error on invalid log.format, got nil")
+	}
+}
+
+// TestLoadWarnsAboutUnknownKeys proves a key that ballast does not know is
+// named, wherever it is, and that the rest of the file still counts.
+func TestLoadWarnsAboutUnknownKeys(t *testing.T) {
+	path := t.TempDir() + "/ballast.yml"
+	body := "destinations:\n  local:\n    url: /repos\n    urls: s3cret-value\nretentions: daily=365\nschedule: \"@hourly\"\n" +
+		"notifications:\n  - type: ntfy\n    min_levle: warn\n    settings: {anything: goes}\nwarnings: [x]\n"
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Schedule != "@hourly" || cfg.Destinations["local"].URL != "/repos" {
+		t.Errorf("the known keys are lost: %+v", cfg)
+	}
+	want := []string{"line 4: ", `"urls"`, "line 5: ", `"retentions"`, "line 9: ", `"min_levle"`, "line 11: ", `"warnings"`}
+	if len(cfg.Warnings) != len(want)/2 {
+		t.Fatalf("Warnings = %q, want one for each unknown key", cfg.Warnings)
+	}
+	for i, w := range cfg.Warnings {
+		if !strings.HasPrefix(w, path+": "+want[2*i]) || !strings.Contains(w, want[2*i+1]) || strings.Contains(w, "s3cret-value") {
+			t.Errorf("warning %d is %q, want it to name %s%s, and no value", i, w, want[2*i], want[2*i+1])
+		}
+	}
+}
+
+// TestLoadWithoutWarnings proves the files ballast documents, an empty file and
+// no file at all load without a warning.
+func TestLoadWithoutWarnings(t *testing.T) {
+	empty := t.TempDir() + "/ballast.yml"
+	if err := os.WriteFile(empty, []byte("# nothing yet\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"", empty, "../../ballast.example.yml"} {
+		cfg, err := Load(path)
+		if err != nil {
+			t.Fatalf("Load(%q): %v", path, err)
+		}
+		if len(cfg.Warnings) > 0 {
+			t.Errorf("Load(%q) warns: %q", path, cfg.Warnings)
+		}
+	}
+}
+
+// TestLoadWarnsAboutAMissingFile proves a config file that is named and not
+// there is a warning and no error.
+func TestLoadWarnsAboutAMissingFile(t *testing.T) {
+	path := t.TempDir() + "/ballast.yaml"
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], path+" does not exist") {
+		t.Errorf("Warnings = %q, want one that names the file", cfg.Warnings)
 	}
 }
