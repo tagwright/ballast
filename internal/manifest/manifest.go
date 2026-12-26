@@ -22,7 +22,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -97,7 +96,8 @@ type Backup struct {
 // A file is left out for one reason only: an exclude covers it and the snapshot
 // does not have it. A file that is missing from the snapshot for any other
 // reason is in the manifest, and so is one an exclude covers that was saved all
-// the same.
+// the same. An excluded folder that cannot be read is skipped, as the engine
+// never opened it either.
 //
 // Build stops with ctx's error when ctx ends, in the middle of a file too, and
 // then writes no manifest.
@@ -124,12 +124,13 @@ func Build(ctx context.Context, b Backup, location string) (Handle, error) {
 			covered := under != "" && strings.HasPrefix(path, under)
 			if !covered {
 				under = ""
-				if covered = excludes.covers(path); covered && d != nil && d.IsDir() {
+				// The engine saves a path it is given, whatever the excludes say of it.
+				if covered = path != root && excludes.covers(path); covered && d.IsDir() {
 					under = strings.TrimSuffix(path, "/") + "/"
 				}
 			}
-			if covered && errors.Is(err, fs.ErrNotExist) {
-				return nil // a cache comes and goes, and is not in the backup
+			if covered && err != nil {
+				return nil // gone, or a mount that does not answer, and not in the backup
 			}
 			if err != nil {
 				return err

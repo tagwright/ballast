@@ -36,6 +36,7 @@ func TestRealResticExcludes(t *testing.T) {
 		"tagged/CACHEDIR.TAG": tag, "tagged/x": "x", "tagged/in/CACHEDIR.TAG": tag, "tagged/in/y": "x",
 		"longer/CACHEDIR.TAG": tag + "\n# more", "longer/x": "x", "short/CACHEDIR.TAG": tag[:20], "short/x": "x",
 		"nosig/CACHEDIR.TAG": "", "nosig/x": "x", "caf\xe9.txt": "x", "caf\xe9.log": "x", "日本.log": "x",
+		"../other/CACHEDIR.TAG": tag, "../other/data/x": "x", "../other/data/in/x.log": "x", "../one.log": "x", "../one.yml": "x",
 	} {
 		p := filepath.Join(root, name)
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -60,30 +61,16 @@ func TestRealResticExcludes(t *testing.T) {
 	}
 	restic("init")
 
-	for _, tc := range []struct {
-		patterns []string
-		caches   bool
-	}{
-		{nil, false}, {nil, true},
-		{[]string{"*.log"}, true}, {[]string{"*.log", "!keep.log"}, false}, {[]string{"!keep.log", "*.log"}, false},
-		{[]string{"cache"}, false}, {[]string{root + "/cache"}, false}, {[]string{root + "/cache/"}, false}, {[]string{"/cache"}, false},
-		{[]string{"cache", "!cache/keep"}, false}, {[]string{"cache/*", "!cache/keep"}, false},
-		{[]string{root + "/**/trash"}, false}, {[]string{root + "/*/trash"}, false}, {[]string{"one/**"}, false}, {[]string{"**/one/**/x"}, false},
-		{[]string{"one/trash"}, false}, {[]string{"./trash"}, false}, {[]string{"one//trash"}, false}, {[]string{"trash*"}, false}, {[]string{"trash?"}, false},
-		{[]string{".*"}, false}, {[]string{"?"}, false}, {[]string{"brackets[1]"}, false}, {[]string{`brackets\[1\]`}, false}, {[]string{"[a-b]"}, false}, {[]string{"[^a]"}, false},
-		{[]string{`back\\slash`}, false}, {[]string{"sp ace"}, false}, {[]string{"caf?.txt"}, false}, {[]string{"caf\xe9.*"}, false}, {[]string{"日?.log"}, false},
-		{[]string{"", "x.log"}, false}, {[]string{"*"}, false}, {[]string{"vol/a"}, false}, {[]string{"!*", "a"}, true},
-		{[]string{"CACHEDIR.TAG"}, true}, {[]string{"**"}, false},
-	} {
+	compare := func(patterns []string, caches bool, roots ...string) {
 		args := []string{"backup", "--json"}
-		for _, p := range tc.patterns {
+		for _, p := range patterns {
 			args = append(args, "--exclude", p)
 		}
-		if tc.caches {
+		if caches {
 			args = append(args, "--exclude-caches")
 		}
 		var id string
-		for line := range bytes.Lines(restic(append(args, root)...)) {
+		for line := range bytes.Lines(restic(append(args, roots...)...)) {
 			var msg struct {
 				ID string `json:"snapshot_id"`
 			}
@@ -106,7 +93,7 @@ func TestRealResticExcludes(t *testing.T) {
 		// What Build keeps when the snapshot has none of the covered files is
 		// what the excluder does not cover.
 		loc := filepath.Join(t.TempDir(), "m.json")
-		_, err := Build(context.Background(), Backup{Roots: []string{root}, Excludes: tc.patterns, ExcludeCaches: tc.caches,
+		_, err := Build(context.Background(), Backup{Roots: roots, Excludes: patterns, ExcludeCaches: caches,
 			Saved: func(context.Context, func(string)) error { return nil }}, loc)
 		if err != nil {
 			t.Fatal(err)
@@ -120,9 +107,36 @@ func TestRealResticExcludes(t *testing.T) {
 			kept[string([]rune(e.Path))]++
 		}
 		if !maps.Equal(kept, saved) {
-			t.Errorf("patterns %q, caches %v:\nnot covered %q\nin the snapshot %q", tc.patterns, tc.caches,
+			t.Errorf("roots %q, patterns %q, caches %v:\nnot covered %q\nin the snapshot %q", roots, patterns, caches,
 				slices.Sorted(maps.Keys(kept)), slices.Sorted(maps.Keys(saved)))
 		}
-		t.Logf("patterns %s, caches %v: %d files saved", strings.Join(tc.patterns, " "), tc.caches, len(saved))
+		t.Logf("patterns %s, caches %v: %d files saved", strings.Join(patterns, " "), caches, len(saved))
 	}
+
+	for _, tc := range []struct {
+		patterns []string
+		caches   bool
+	}{
+		{nil, false}, {nil, true},
+		{[]string{"*.log"}, true}, {[]string{"*.log", "!keep.log"}, false}, {[]string{"!keep.log", "*.log"}, false},
+		{[]string{"cache"}, false}, {[]string{root + "/cache"}, false}, {[]string{root + "/cache/"}, false}, {[]string{"/cache"}, false},
+		{[]string{"cache", "!cache/keep"}, false}, {[]string{"cache/*", "!cache/keep"}, false},
+		{[]string{root + "/**/trash"}, false}, {[]string{root + "/*/trash"}, false}, {[]string{"one/**"}, false}, {[]string{"**/one/**/x"}, false},
+		{[]string{"one/trash"}, false}, {[]string{"./trash"}, false}, {[]string{"one//trash"}, false}, {[]string{"trash*"}, false}, {[]string{"trash?"}, false},
+		{[]string{".*"}, false}, {[]string{"?"}, false}, {[]string{"brackets[1]"}, false}, {[]string{`brackets\[1\]`}, false}, {[]string{"[a-b]"}, false}, {[]string{"[^a]"}, false},
+		{[]string{`back\\slash`}, false}, {[]string{"sp ace"}, false}, {[]string{"caf?.txt"}, false}, {[]string{"caf\xe9.*"}, false}, {[]string{"日?.log"}, false},
+		{[]string{"", "x.log"}, false}, {[]string{"*"}, false}, {[]string{"vol/a"}, false}, {[]string{"!*", "a"}, true},
+		{[]string{"CACHEDIR.TAG"}, true}, {[]string{"**"}, false},
+	} {
+		compare(tc.patterns, tc.caches, root)
+	}
+
+	// restic saves a path it is given whatever the excludes say, and skips an
+	// excluded folder by its name, so that one does not have to be readable.
+	data := filepath.Join(dir, "other", "data")
+	compare(nil, true, data)
+	compare([]string{"*.log"}, true, filepath.Join(dir, "one.log"), filepath.Join(dir, "one.yml"), data)
+	compare([]string{"data"}, false, data)
+	tooDeep(t, filepath.Join(data, "dead"))
+	compare([]string{"dead"}, false, data)
 }

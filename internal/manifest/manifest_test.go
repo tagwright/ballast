@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -127,6 +128,72 @@ func TestExcluderPatterns(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// tooDeep makes a folder that has a file and that cannot be read to its end, by
+// root either: at some depth the paths in it are longer than the system takes. It
+// stands in for a mount that no longer answers.
+func tooDeep(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	in, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	if err := in.WriteFile("f", []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := in.MkdirAll(strings.Repeat(strings.Repeat("d", 200)+"/", 25)+"end", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := filepath.WalkDir(dir, func(_ string, _ fs.DirEntry, err error) error { return err }); err == nil {
+		t.Fatal("precondition: the folder can be read")
+	}
+}
+
+// An excluded folder that cannot be read costs a good backup nothing. Any other
+// one does, since what it holds is then unknown.
+func TestBuildSkipsAnExcludedFolderItCannotRead(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "a"), []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tooDeep(t, filepath.Join(root, "dead"))
+	for _, excludes := range [][]string{{"dead"}, {"dead/*"}, {"other"}} {
+		h, err := Build(context.Background(), Backup{Roots: []string{root}, Excludes: excludes,
+			Saved: func(_ context.Context, each func(string)) error { each(filepath.Join(root, "a")); return nil }}, filepath.Join(t.TempDir(), "m.json"))
+		if excludes[0] == "other" {
+			if err == nil {
+				t.Errorf("excludes %q: Build passed over a folder it could not read, %+v", excludes, h)
+			}
+		} else if err != nil || h.Entries != 1 || h.LeftOut != 1 {
+			t.Errorf("excludes %q: %d entries, %d left out, %v; want 1 and 1", excludes, h.Entries, h.LeftOut, err)
+		}
+	}
+}
+
+// The engine never leaves out a path it is given. So a cache tag beside a mount,
+// or a pattern that names a mount of a single file, keeps nothing out, and a file
+// the snapshot lacks is a loss.
+func TestBuildNeverExcludesTheRootItself(t *testing.T) {
+	dir := t.TempDir()
+	vol := filepath.Join(dir, "vol")
+	if err := os.Mkdir(vol, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for p, body := range map[string]string{dir + "/CACHEDIR.TAG": "Signature: 8a477f597d28d172789f06886806bc55", vol + "/f": "x", vol + "/lost": "x", dir + "/app.conf": "x"} {
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h, err := Build(context.Background(), Backup{Roots: []string{vol, dir + "/app.conf"}, Excludes: []string{"*.conf"}, ExcludeCaches: true,
+		Saved: func(_ context.Context, each func(string)) error { each(vol + "/f"); return nil }}, filepath.Join(t.TempDir(), "m.json"))
+	if err != nil || h.Entries != 3 || h.LeftOut != 0 {
+		t.Errorf("%d entries, %d left out, %v; want 3 entries and none left out", h.Entries, h.LeftOut, err)
 	}
 }
 
