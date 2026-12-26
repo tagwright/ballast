@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -241,7 +242,7 @@ func Load(path string) (*Config, error) {
 			}
 			cfg.Warnings = []string{fmt.Sprintf("the config file %s does not exist, so ballast has no destinations, only its defaults and the BALLAST_ environment variables", path)}
 		} else if err := yaml.Unmarshal(data, cfg); err != nil {
-			return nil, fmt.Errorf("config: parse %s: %w", path, err)
+			return nil, fmt.Errorf("config: parse %s: %s", path, parseProblem(data, err))
 		} else {
 			for _, key := range unknownKeys(data) {
 				cfg.Warnings = append(cfg.Warnings, fmt.Sprintf("%s: %s, so it has no effect", path, key))
@@ -266,6 +267,108 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// wrongType and keyTwice are how the YAML decoder reports a value of the wrong
+// type and a key that is there twice.
+var (
+	wrongType = regexp.MustCompile(`(?s)^line \d+: cannot unmarshal .* into (.*)$`)
+	keyTwice  = regexp.MustCompile(`(?s)^line \d+: mapping key (".*") already defined at line (\d+)$`)
+)
+
+// parseProblem rewords err, which the YAML decoder returned for the config file
+// data. The decoder quotes the value it could not use, and that can be a password
+// in the wrong place, while this error goes to the log. So the line and the key
+// are named, and the value never.
+func parseProblem(data []byte, err error) string {
+	var root yaml.Node
+	if yaml.Unmarshal(data, &root) != nil {
+		// The syntax is wrong. The parser quotes only the anchor it did not find.
+		_, anchor, found := strings.Cut(err.Error(), "unknown anchor '")
+		if !found {
+			return err.Error()
+		}
+		before, _, _ := strings.Cut(string(data), "*"+strings.TrimSuffix(anchor, "' referenced"))
+		return fmt.Sprintf("line %d: a value starts with *, which refers to an anchor the file does not have. Put quotes around it if it is text", strings.Count(before, "\n")+1)
+	}
+
+	var terr *yaml.TypeError
+	if !errors.As(err, &terr) {
+		text, _, _ := strings.Cut(err.Error(), "`")
+		return strings.TrimSpace(text)
+	}
+	var problems []string
+	for _, e := range terr.Errors {
+		line, _, _ := strings.Cut(e, ":")
+		if m := keyTwice.FindStringSubmatch(e); m != nil {
+			key, _ := strconv.Unquote(m[1])
+			problems = append(problems, fmt.Sprintf("%s: the key %q is already on line %s", line, keyName(key), m[2]))
+			continue
+		}
+		m := wrongType.FindStringSubmatch(e)
+		if m == nil {
+			problems = append(problems, line+": ballast cannot read this")
+			continue
+		}
+		subject := "this"
+		if places := placesOf(&root, "", e); len(places) > 0 {
+			subject = strings.Join(places, " or ")
+		}
+		problems = append(problems, fmt.Sprintf("%s: %s must be %s", line, subject, typeInWords(m[1])))
+	}
+	return strings.Join(problems, "; ")
+}
+
+// placesOf names the values that the decoder's error e can be about, by their key.
+// place is the name of n.
+func placesOf(n *yaml.Node, place, e string) []string {
+	var places []string
+	about := fmt.Sprintf("line %d: cannot unmarshal %s ", n.Line, n.ShortTag())
+	if n.Kind == yaml.ScalarNode {
+		about += "`" + n.Value[:min(7, len(n.Value))] // as much as the decoder quotes of a long one
+	}
+	if place != "" && strings.HasPrefix(e, about) {
+		places = append(places, place)
+	}
+	for i, child := range n.Content {
+		inner := ""
+		switch {
+		case n.Kind == yaml.MappingNode && i%2 == 0:
+			continue // a key
+		case n.Kind == yaml.MappingNode:
+			inner = fmt.Sprintf("the value of %q", keyName(n.Content[i-1].Value))
+		case n.Kind == yaml.SequenceNode && place != "":
+			inner = "an item of" + strings.TrimPrefix(place, "the value of")
+		}
+		for _, p := range placesOf(child, inner, e) {
+			if !slices.Contains(places, p) {
+				places = append(places, p)
+			}
+		}
+	}
+	return places
+}
+
+// keyName cuts key at its first colon. {key:value} without a space is all one key
+// in YAML, and the value can be a password.
+func keyName(key string) string {
+	name, _, _ := strings.Cut(key, ":")
+	return name
+}
+
+// typeInWords says what the Go type of a config field wants to be given.
+func typeInWords(goType string) string {
+	switch {
+	case goType == "int":
+		return "a whole number"
+	case goType == "bool":
+		return "true or false"
+	case goType == "string":
+		return "text"
+	case strings.HasPrefix(goType, "[]"):
+		return "a list"
+	}
+	return "a set of keys"
+}
+
 // unknownField is how the YAML decoder reports a key that has no field.
 var unknownField = regexp.MustCompile(`^line (\d+): field (.*) not found in type (.*)$`)
 
@@ -287,9 +390,7 @@ func unknownKeys(data []byte) []string {
 		if m == nil || m[3] == top && strings.HasPrefix(m[2], "x-") {
 			continue
 		}
-		// {key:value} without a space is all one key, and the value can be a password.
-		name, _, _ := strings.Cut(m[2], ":")
-		keys = append(keys, fmt.Sprintf("line %s: ballast does not know the key %q", m[1], name))
+		keys = append(keys, fmt.Sprintf("line %s: ballast does not know the key %q", m[1], keyName(m[2])))
 	}
 	return keys
 }

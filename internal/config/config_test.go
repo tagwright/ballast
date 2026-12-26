@@ -145,6 +145,61 @@ func TestLoadWarnsAboutUnknownKeys(t *testing.T) {
 	}
 }
 
+// TestLoadErrorShowsNoValue proves that the error about a value ballast cannot
+// read names the line and the key, and nothing of the value: a password in the
+// wrong place must not reach the log.
+func TestLoadErrorShowsNoValue(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"text for a number", "schedule: \"@daily\"\nconcurrency: s3cret\n",
+			`line 2: the value of "concurrency" must be a whole number`},
+		{"a long text for a switch", "enable_stop: s3cret-and-more\n",
+			`line 1: the value of "enable_stop" must be true or false`},
+		{"text for a list", "exclude: s3cret\n",
+			`line 1: the value of "exclude" must be a list`},
+		{"text for a destination", "destinations:\n  local:\n    s3cret\n",
+			`line 3: the value of "local" must be a set of keys`},
+		{"a list for a secret name", "destinations:\n  r2:\n    url: /repos\n    env:\n      AWS_KEY: [s3cret]\n",
+			`line 5: the value of "AWS_KEY" must be text`},
+		{"a key and its value for an item of a list", "exclude:\n  - ok\n  - password: s3cret\n",
+			`line 3: an item of "exclude" must be text`},
+		{"text for a channel", "notifications: [s3cret]\n",
+			`line 1: an item of "notifications" must be a set of keys`},
+		{"a tag of its own", "concurrency: !s3cret s3cret\n",
+			`line 1: the value of "concurrency" must be a whole number`},
+		{"two on one line", "log: {format: [s3cret]}\nnotifications: [{type: ntfy, settings: s3cret}]\n",
+			`line 1: the value of "format" must be text; line 2: the value of "settings" must be a set of keys`},
+		{"text for the whole file", "s3cret\n",
+			`line 1: this must be a set of keys`},
+		{"a list of lists for the whole file", "- - s3cret\n",
+			`line 1: this must be a set of keys`},
+		{"a key that is there twice", "destinations:\n  r2: {url:s3cret, url:s3cret}\n",
+			`line 2: the key "url" is already on line 2`},
+		{"a value that starts with a star", "destinations:\n  r2:\n    url: /repos\n    env: *s3cret\n",
+			`line 4: a value starts with *, which refers to an anchor the file does not have. Put quotes around it if it is text`},
+		{"text with the tag of a number", "concurrency: !!int s3cret\n",
+			`yaml: cannot decode !!str`},
+		{"a mistake in the syntax", "schedule: \"@daily\"\nexclude: [a, b\nwindow: s3cret\n",
+			`did not find expected ',' or ']'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := t.TempDir() + "/ballast.yml"
+			if err := os.WriteFile(path, []byte(tc.body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := Load(path)
+			if err == nil {
+				t.Fatal("Load took the file")
+			}
+			if strings.Contains(err.Error(), "s3c") {
+				t.Errorf("the error shows the value: %v", err)
+			}
+			if !strings.HasPrefix(err.Error(), "config: parse "+path+": ") || !strings.HasSuffix(err.Error(), tc.want) {
+				t.Errorf("Load: %v\nwant it to end in: %s", err, tc.want)
+			}
+		})
+	}
+}
+
 // TestLoadWithoutWarnings proves the files ballast documents, an empty file and
 // no file at all load without a warning.
 func TestLoadWithoutWarnings(t *testing.T) {
