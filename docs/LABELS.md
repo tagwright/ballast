@@ -67,7 +67,9 @@ up. If both run, the first one keeps the name. When it stops or is removed, the
 other one is backed up instead, as long as it is running. Containers made by
 `docker compose run` carry the labels of their service and are always left out.
 The commands pick a container in the same way, except that two running ones with
-the name are an error that lists them.
+the name are an error that lists them. When the one that asks for a backup is stopped,
+and one that runs has the name and other `ballast.*` labels but no `ballast.enable`,
+as after a typo in it, they use the stopped one and warn on stderr.
 
 ## Table
 

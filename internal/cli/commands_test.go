@@ -180,7 +180,7 @@ func TestOneContainerForAName(t *testing.T) {
 		name       string
 		containers []map[string]any
 		repo       string   // the one that is used, "" for an error
-		says       []string // the error
+		says       []string // the error, or the warning, nil for none
 	}{
 		{"a stopped one is listed first", []map[string]any{
 			ctr("blog-db", "db", "exited", map[string]string{"ballast.repo.path": "blog"}),
@@ -208,11 +208,19 @@ func TestOneContainerForAName(t *testing.T) {
 		{"another runs that never asked for a backup, and the service is stopped", []map[string]any{
 			ctr("blog-db", "db", "running", map[string]string{"ballast.enable": "", "ballast.group": "x"}),
 			ctr("shop-db", "db", "exited", map[string]string{"ballast.repo.path": "shop"}),
+		}, "/repos/shop", []string{"level=WARN", "stopped=shop-db", "blog-db (running)", "group"}},
+		{"the one that runs has a mistyped enable label", []map[string]any{
+			ctr("old-db", "db", "exited", map[string]string{"ballast.repo.path": "shop"}),
+			ctr("shop-db", "db", "running", map[string]string{"ballast.enable": "", "ballast.enabled": "true"}),
+		}, "/repos/shop", []string{"stopped=old-db", "shop-db (running)", "enabled"}},
+		{"two are stopped, and one has a mistyped enable label", []map[string]any{
+			ctr("old-db", "db", "exited", map[string]string{"ballast.enable": "", "ballast.enabled": "true"}),
+			ctr("shop-db", "db", "exited", map[string]string{"ballast.repo.path": "shop"}),
 		}, "/repos/shop", nil},
 		{"another never asked for a backup, and its labels conflict", []map[string]any{
 			ctr("blog-db", "db", "running", map[string]string{"ballast.enable": "", "ballast.repo": "local", "tagwright.backup.repo": "offsite"}),
 			ctr("shop-db", "db", "exited", map[string]string{"ballast.enable": "", "tagwright.backup.enable": "true", "ballast.repo.path": "shop"}),
-		}, "/repos/shop", nil},
+		}, "/repos/shop", []string{"stopped=shop-db", "blog-db (running)"}},
 		{"another runs with a label that does not work", []map[string]any{
 			ctr("blog-db", "db", "running", map[string]string{"ballast.stop": "maybe"}),
 			ctr("shop-db", "db", "running", map[string]string{"ballast.repo.path": "shop"}),
@@ -248,6 +256,10 @@ func TestOneContainerForAName(t *testing.T) {
 				}
 				if len(r.restic) == 0 {
 					t.Errorf("%s: restic did not run\n%v", args[0], r)
+				}
+				says(t, args[0]+": stderr", r.stderr, tc.says...)
+				if warned := strings.Contains(r.stderr, "using a stopped container"); warned != (tc.says != nil) {
+					t.Errorf("%s: a warning about a stopped container: %v, want %v\n%v", args[0], warned, tc.says != nil, r)
 				}
 				for _, call := range r.restic {
 					if !strings.HasPrefix(call, tc.repo+" ") {
@@ -307,6 +319,20 @@ func TestSkippedContainerDoesNotHideTheService(t *testing.T) {
 			t.Errorf("%s: exit %d, want %d and %q on stdout\n%v", cmd, r.exit, want.exit, want.stdout, r)
 		}
 		says(t, cmd+": stderr", r.stderr, `skipped service "db" (container blog-db)`, `"group"`)
+	}
+}
+
+// A stopped leftover beside the service that runs is no service that is missing,
+// whatever its labels say. The daemon never looks at it.
+func TestStoppedLeftoverIsNotAService(t *testing.T) {
+	for _, enable := range []map[string]string{nil, {"ballast.enable": "", "ballast.enabled": "true"}, {"ballast.stop": "maybe"}} {
+		h := newHost(t, ctr("old", "app", "exited", enable), ctr("app-1", "app", "running", nil))
+		h.saved("/repos/app", "app", "fs")
+		for _, cmd := range []string{"snapshots", "inventory"} {
+			if r := h.run(cmd); r.exit != 0 || r.stderr != "" || strings.Count(r.stdout, "app") == 0 {
+				t.Errorf("labels %v, %s: exit %d, want 0 and nothing on stderr\n%v", enable, cmd, r.exit, r)
+			}
+		}
 	}
 }
 

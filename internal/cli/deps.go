@@ -234,6 +234,11 @@ func named(found []candidate, service string) []candidate {
 	return stopped
 }
 
+// oneRuns reports whether what named returned are containers that run.
+func oneRuns(cs []candidate) bool {
+	return len(cs) > 0 && orchestrator.Running(cs[0].container.State)
+}
+
 // byEnable splits found into the containers that ask for a backup and those that
 // never did and are only in it for a label that ballast does not know.
 func byEnable(found []candidate) (asked, never []candidate) {
@@ -272,6 +277,12 @@ func findService(ctx context.Context, d *commonDeps, service string) (*candidate
 	case 1:
 		if same[0].err != nil {
 			return &same[0], fmt.Errorf("service %q was found in container %s, but its labels do not work: %w", service, same[0].container.Name, same[0].err)
+		}
+		// Not an error, or a container of another project with a stray label could
+		// keep a stopped service from its backup.
+		if other := named(never, service); !oneRuns(same) && oneRuns(other) {
+			d.Logger.Warn("using a stopped container for this service. One that runs has the same service name, and is skipped because of its labels",
+				"service", service, "stopped", same[0].container.Name, "running", containerNames(other), "labels", other[0].err)
 		}
 		return &same[0], nil
 	default:
@@ -317,8 +328,12 @@ func discoverServices(ctx context.Context, d *commonDeps, stderr io.Writer) (spe
 		}
 		seen[service] = true
 
+		same, other := named(asked, service), named(never, service)
+		if oneRuns(same) && !oneRuns(other) {
+			other = nil // a leftover, which counts no more than one with the label would
+		}
 		var working []candidate
-		for _, c := range slices.Concat(named(asked, service), named(never, service)) {
+		for _, c := range slices.Concat(same, other) {
 			if c.err != nil {
 				skipped++
 				fmt.Fprintf(stderr, "skipped service %q (container %s), its labels do not work: %v\n", service, c.container.Name, c.err)
