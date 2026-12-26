@@ -174,6 +174,11 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 // hostTag starts the tag that says which host a snapshot is from.
 const hostTag = "host_id="
 
+// taggedSince is the first release that adds the host tag. Versions have two digits
+// in each place, so they compare as text. A build without one is "unknown", which
+// counts as later.
+const taggedSince = "00.07.01"
+
 // SnapshotHost returns the identity in a snapshot's host tag, or "" when it has
 // none. A tag of the user's own that has no valid identity in it does not count.
 // The user's tags come before ballast's, so the last one that fits counts.
@@ -209,7 +214,13 @@ func accountedFor(d Deps, listed []engine.Snapshot) (own map[string]bool, unread
 // saved no files. Of any other dump it has the stream, the size and the time of the
 // run. The one snapshot that fits all three is that dump. When two do, neither
 // counts.
+//
+// A run of a release that tags its host saved none of them. A dump that fits its
+// record is from another host, on an earlier release, that ran at the same time.
 func savedBy(run record.Run, untagged []engine.Snapshot) []string {
+	if run.BallastVersion >= taggedSince {
+		return nil
+	}
 	var ids []string
 	if run.SnapshotID != nil && slices.ContainsFunc(untagged, func(s engine.Snapshot) bool { return s.ID == *run.SnapshotID }) {
 		ids = append(ids, *run.SnapshotID)

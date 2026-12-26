@@ -173,16 +173,22 @@ as after a typo in it, they use the stopped one and warn on stderr.
     looks like a rebuilt host, so it never deletes old snapshots.
   - Snapshots from before version 00.07.01 have no host tag. Ballast takes one for
     this host's own when a run record of this host in `state_dir` accounts for it,
-    by its ID or as the dump of that stream, size and time. Retention applies to
-    those at once. So a single host cleans up as before from its first run after the
-    upgrade.
+    by its ID or as the dump of that stream, size and time. Only the records of
+    earlier versions count, since a run of 00.07.01 or later tags all it saves.
+    Retention applies to those at once. So a single host cleans up as before from
+    its first run after the upgrade. One mistake is possible. Another host
+    can have saved a dump of the same stream and size during such a run. When this
+    host's own dump is gone, Ballast takes the other one for its own.
   - Any other one can be from another host that has not run since its upgrade, or
     that still runs an earlier version. These are kept until 1.5 times the longest
     of their last five gaps has passed since the newest one. The log says so, and
-    until when. The same wait applies to a rebuilt host, to a host whose run records
-    are gone, to the snapshot of a run that was killed or could not read every file,
-    and to snapshots whose tag you removed with `restic tag --remove`. As the policy
-    thins them out, the gaps grow, and the last few can stay for weeks.
+    until when. Ballast cannot see how many hosts they are from and counts them as
+    one. So it can delete those of a host that is in use but backs up less often
+    than the gaps say. The same wait applies to a rebuilt host, to a host
+    whose run records are gone, to the snapshot of a run that was killed or could
+    not read every file, and to snapshots whose tag you removed with
+    `restic tag --remove`. As the policy thins them out, the gaps grow, and the last
+    few can stay for weeks.
   - A host that still runs an earlier version does not know the tag. No run fails or
     warns because of it, and its policy still deletes the other host's snapshots.
     So give a second host its own path before its first run.

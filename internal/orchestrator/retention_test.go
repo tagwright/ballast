@@ -868,6 +868,10 @@ func TestSnapshotsWithoutATagNeedARecord(t *testing.T) {
 			run.Paths, run.Streams, run.SnapshotID = nil, run.Streams[:1], &gone
 		})},
 
+		// Its own dump has a tag, so one without is not its own, whatever fits.
+		{name: "a dump of another host during a run of this release", stay: "files2 dump2", state: every(func(run *record.Run) { run.BallastVersion = "00.07.01" })},
+		{name: "a dump of another host during a run of a build without a version", stay: "files2 dump2", state: every(func(run *record.Run) { run.BallastVersion = "unknown" })},
+
 		{name: "no folder", stay: all, state: func(*testing.T, folder) {}},
 		{name: "the records of another host, in a copied folder", stay: all, state: func(_ *testing.T, f folder) {
 			for n := range nights {
@@ -1008,6 +1012,8 @@ type simHost struct {
 	id          string // a letter
 	service     string // app when it is ""
 	files, dump bool
+	bytes       int           // of its dump. When it is 0, no other host has a dump of that size
+	last        int           // how many snapshots of each series its policy keeps, that of the case when it is 0
 	first       time.Duration // since midnight of the first day
 	every       time.Duration
 	runs        int
@@ -1016,7 +1022,7 @@ type simHost struct {
 }
 
 func (h simHost) String() string {
-	return fmt.Sprintf("%s: files %v, dump %v, first at %v, every %v, %d runs, upgraded before run %d, odd %v", h.id+h.service, h.files, h.dump, h.first, h.every, h.runs, h.upgrade, h.odd)
+	return fmt.Sprintf("%s: files %v, dump %v of %d bytes, keeps %d, first at %v, every %v, %d runs, upgraded before run %d, odd %v", h.id+h.service, h.files, h.dump, h.size(), h.last, h.first, h.every, h.runs, h.upgrade, h.odd)
 }
 
 func (h simHost) at(run int) time.Duration { return h.first + time.Duration(run)*h.every }
@@ -1040,12 +1046,13 @@ type simRun struct {
 	gone   []engine.Snapshot // of those before
 }
 
-// simulation plays the runs of hosts against one repository whose policy keeps the
-// last snapshots of each series. A run lasts ten seconds. It saves its files as it
-// starts and its dump two seconds later, so that other hosts can save theirs in
-// between. A run of the last release does what that release did: it applies the
-// policy to all that is there, and writes its record. One of this release is a
-// RunBackup. made says which host saved a snapshot.
+// simulation plays the runs of hosts against one repository, where the policy of
+// each keeps the last snapshots of each series. A run lasts ten seconds. It saves its
+// files as it starts and its dump two seconds later, so that other hosts can save
+// theirs in between. A run of the last release does what that release did: it applies
+// the policy to all that is there, and writes its record. One of this release is a
+// RunBackup, and its record gets the times of the simulation. made says which host
+// saved a snapshot.
 type simulation struct {
 	t     *testing.T
 	eng   *repoEngine
@@ -1078,10 +1085,8 @@ func simulate(t *testing.T, dir string, last int, hosts []simHost, after func(*s
 		}
 		for run := range h.runs {
 			at := h.at(run)
-			if run >= h.upgrade && h.odd[run] != oddPartial && h.odd[run] != oddKilled {
-				if h.odd[run] != oddFails {
-					events = append(events, event{at + simEnds, h, func(h simHost, run int, at time.Time) { after(sim, sim.newRun(h, run, at)) }, run})
-				}
+			if run >= h.upgrade && (h.odd[run] == "" || h.odd[run] == oddNoState) {
+				events = append(events, event{at + simEnds, h, func(h simHost, run int, at time.Time) { after(sim, sim.newRun(h, run, at)) }, run})
 				continue
 			}
 			if h.files && h.odd[run] != oddFails {
@@ -1090,24 +1095,38 @@ func simulate(t *testing.T, dir string, last int, hosts []simHost, after func(*s
 			if h.dump && h.odd[run] != oddFails && h.odd[run] != oddKilled {
 				events = append(events, event{at + simDump, h, func(h simHost, _ int, at time.Time) { sim.save(h, run >= h.upgrade, "stream=db", at.Add(simDump)) }, run})
 			}
-			if h.odd[run] != oddKilled && run < h.upgrade {
-				events = append(events, event{at + simEnds, h, sim.oldRunEnds, run})
+			if h.odd[run] != oddKilled {
+				events = append(events, event{at + simEnds, h, sim.runEnds, run})
 			}
 		}
 	}
 	slices.SortStableFunc(events, func(a, b event) int { return int(a.at - b.at) })
 	for _, e := range events {
+		if sim.eng.last = e.host.last; e.host.last == 0 {
+			sim.eng.last = last
+		}
 		e.do(e.host, e.run, simStart.Add(e.host.at(e.run)))
 	}
 	return sim
 }
 
+// thisVersion is the version of this release, as its runs write it in their records.
+var thisVersion = sync.OnceValues(func() (string, error) {
+	text, err := os.ReadFile("../../VERSION")
+	return strings.TrimSpace(string(text)), err
+})
+
 var simStart = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 func (sim *simulation) hostID(h simHost) string { return "h_" + strings.Repeat(h.id, 8) }
 
-// size is that of the host's dumps. Two hosts have other data.
-func (h simHost) size() int { return 10 + int(h.id[0]-'a') }
+// size is that of the host's dumps.
+func (h simHost) size() int {
+	if h.bytes > 0 {
+		return h.bytes
+	}
+	return 10 + int(h.id[0]-'a')
+}
 
 // save adds a snapshot of the host, as a run that began at a time makes it.
 func (sim *simulation) save(h simHost, tagged bool, kind string, at time.Time) {
@@ -1130,9 +1149,9 @@ func (sim *simulation) note(h simHost) {
 	sim.all = append(sim.all, s)
 }
 
-// oldRunEnds is the end of a run of the last release: the policy, unless the run
-// failed, and the record.
-func (sim *simulation) oldRunEnds(h simHost, run int, at time.Time) {
+// runEnds is the end of a run of the last release, or of one of this release that
+// went wrong: the policy, unless the run failed, and the record.
+func (sim *simulation) runEnds(h simHost, run int, at time.Time) {
 	var files, dump string
 	for _, s := range sim.eng.snaps {
 		if sim.made[s.ID].id == h.id && s.Host == h.service && !s.Time.Before(at) {
@@ -1143,6 +1162,10 @@ func (sim *simulation) oldRunEnds(h simHost, run int, at time.Time) {
 			}
 		}
 	}
+	version, err := thisVersion()
+	if err != nil {
+		sim.t.Fatal(err)
+	}
 	odd := h.odd[run]
 	if odd == "" || odd == oddNoState {
 		plan, _ := sim.eng.PlanForget(context.Background(), engine.Repo{}, engine.RetentionPolicy{})
@@ -1152,6 +1175,9 @@ func (sim *simulation) oldRunEnds(h simHost, run int, at time.Time) {
 	}
 	recorded(sim.t, filepath.Join(sim.dir, h.id), sim.hostID(h), files, at, func(r *record.Run) {
 		r.Service, r.FinishedAt = h.service, rfc3339(at.Add(simEnds))
+		if run >= h.upgrade {
+			r.BallastVersion = version
+		}
 		if !h.files {
 			r.Paths = []string{}
 		}
@@ -1186,6 +1212,10 @@ func (sim *simulation) newRun(h simHost, run int, at time.Time) simRun {
 		var d Deps
 		spec, d = labeledRun(sim.t, sim.eng, labels)
 		d.HostID, d.StateDir, d.Logger = sim.hostID(h), filepath.Join(sim.dir, h.id), slog.New(slog.DiscardHandler)
+		var err error
+		if d.Version, err = thisVersion(); err != nil {
+			sim.t.Fatal(err)
+		}
 		sim.specs[key], sim.deps[key] = spec, d
 	}
 	d := sim.deps[key]
@@ -1200,7 +1230,17 @@ func (sim *simulation) newRun(h simHost, run int, at time.Time) simRun {
 	r := simRun{host: h, run: run, before: slices.Clone(sim.eng.snaps)}
 	seen := sim.eng.made
 	sim.eng.next = at
+	var wrote bytes.Buffer
+	d.JSON, d.Stdout = true, &wrote
 	r.err = RunBackup(context.Background(), spec, d)
+	var rec record.Run
+	if err := json.Unmarshal(wrote.Bytes(), &rec); err != nil {
+		sim.t.Fatal(err)
+	}
+	rec.StartedAt, rec.FinishedAt = rfc3339(at), rfc3339(at.Add(simEnds))
+	if _, err := record.Write(d.StateDir, &rec); err != nil { // over the one with the real times
+		sim.t.Fatal(err)
+	}
 	for _, s := range sim.eng.snaps[len(sim.eng.snaps)-(sim.eng.made-seen):] {
 		sim.made[s.ID], r.now = h, s.Time
 		sim.all = append(sim.all, s)
@@ -1234,6 +1274,52 @@ func (r simRun) mayRun(h simHost, made map[string]simHost) bool {
 		gap = h.every
 	}
 	return !r.now.After(last.Time.Add(gap * 3 / 2))
+}
+
+// looksOwn reports whether nothing can tell s, a dump of another host, from one that
+// this host saved on the last release. The record of such a run names its files, and
+// has only the size and the time of its dump. s has that size, it is from the time of
+// the run, and the run's own dump is gone, so s is the one dump that fits. A dump with
+// a tag, or from a run of this release, is never one of these.
+func (r simRun) looksOwn(s engine.Snapshot, sim *simulation) bool {
+	h := r.host
+	if !h.files || s.Kind() == "fs" || SnapshotHost(s) != "" || s.Bytes != uint64(h.size()) {
+		return false
+	}
+	for run := range min(h.upgrade, h.runs) {
+		start := simStart.Add(h.at(run))
+		ownDump := func(o engine.Snapshot) bool {
+			return sim.made[o.ID].id == h.id && o.Kind() == s.Kind() && o.Time.Equal(start.Add(simDump))
+		}
+		if !s.Time.Before(start) && !s.Time.After(start.Add(simEnds)) &&
+			slices.ContainsFunc(sim.all, ownDump) && !slices.ContainsFunc(r.before, ownDump) {
+			return true
+		}
+	}
+	return false
+}
+
+// looksMoreOften reports whether h, which is still on the last release, seems to run
+// more often than it does. Snapshots without a tag or a record do not say how many
+// hosts they are from. So one of this host's own, from a run on the last release that
+// left no record of it, cuts the time between the last two of h in two.
+func (r simRun) looksMoreOften(h simHost, sim *simulation) bool {
+	var times []time.Time
+	for _, s := range r.before {
+		if sim.made[s.ID].id == h.id {
+			if SnapshotHost(s) != "" {
+				return false
+			}
+			times = append(times, s.Time)
+		}
+	}
+	slices.SortFunc(times, time.Time.Compare)
+	return len(times) > 1 && slices.ContainsFunc(r.before, func(s engine.Snapshot) bool {
+		run := int(s.Time.Sub(simStart.Add(r.host.first)) / r.host.every)
+		return sim.made[s.ID].id == r.host.id && SnapshotHost(s) == "" &&
+			(r.host.odd[run] == oddPartial || r.host.odd[run] == oddKilled) &&
+			s.Time.After(times[len(times)-2]) && s.Time.Before(times[len(times)-1])
+	})
 }
 
 // A simCase is the hosts of one repository, and how many snapshots of each series
@@ -1282,12 +1368,25 @@ func simCases(t *testing.T, cases []simCase, check func(t *testing.T, dir string
 
 // No run of a host deletes a snapshot that another one saved while that one may
 // still run, whatever they save, however often, and whichever of them is upgraded
-// when. Runs of the last release did, and do.
+// when, also when their dumps have one size and their policies differ. Runs of the
+// last release did, and do. There are two exceptions, looksOwn and looksMoreOften, and
+// both need a snapshot from before the upgrade.
 func TestNoMixOfHostsLosesASnapshot(t *testing.T) {
 	const hour, day, never = time.Hour, 24 * time.Hour, 1000
 	kinds := []struct{ files, dump bool }{{true, false}, {false, true}, {true, true}}
 	var cases []simCase
 	lasts, n := []int{1, 2, 8}, 0 // in turn
+	// add takes each mix twice: with one policy and dumps of a size of their own, and
+	// with a policy per host and dumps of one size.
+	policies := [][3]int{{1, 8, 2}, {8, 1, 8}, {1, 2, 8}, {2, 8, 1}}
+	add := func(last int, hosts ...simHost) {
+		cases = append(cases, simCase{last, hosts})
+		same := slices.Clone(hosts)
+		for i := range same {
+			same[i].bytes, same[i].last = 7, policies[len(cases)/2%len(policies)][i]
+		}
+		cases = append(cases, simCase{last, same})
+	}
 
 	// Two hosts. Host a is upgraded in the middle, and host b in one of five ways.
 	for _, every := range [][2]time.Duration{{day, day}, {day, 3 * day}, {3 * day, day}, {8 * hour, day}, {day, 8 * hour}} {
@@ -1314,13 +1413,13 @@ func TestNoMixOfHostsLosesASnapshot(t *testing.T) {
 						other := simHost{id: "b", files: b.files, dump: b.dump, first: day + offset, every: every[1], runs: runsB, odd: odd.b}
 						for _, upgrade := range []int{never, runsB / 2, runsB/2 + 1} {
 							other.upgrade = upgrade
-							cases = append(cases, simCase{last, []simHost{host, other}})
+							add(last, host, other)
 						}
 						// A new host beside one that is upgraded, or is not.
 						other.first, other.runs, other.upgrade = other.first+3*slow, runsB/2, 0
-						cases = append(cases, simCase{last, []simHost{host, other}})
+						add(last, host, other)
 						host.upgrade = never
-						cases = append(cases, simCase{last, []simHost{host, other}})
+						add(last, host, other)
 					}
 				}
 			}
@@ -1342,14 +1441,14 @@ func TestNoMixOfHostsLosesASnapshot(t *testing.T) {
 		for n := range hosts {
 			hosts[n].first = day + offsets[turn%3][n]
 		}
-		cases = append(cases, simCase{1 + i%2, hosts})
+		add(1+i%2, hosts...)
 	}
 
 	simCases(t, cases, func(t *testing.T, dir string, c simCase) (wrong string) {
 		simulate(t, dir, c.Last, c.Hosts, func(sim *simulation, r simRun) {
 			for _, s := range r.gone {
 				owner := sim.made[s.ID]
-				if owner.id != r.host.id && r.mayRun(owner, sim.made) && wrong == "" {
+				if owner.id != r.host.id && r.mayRun(owner, sim.made) && wrong == "" && !r.looksOwn(s, sim) && !r.looksMoreOften(owner, sim) {
 					wrong = fmt.Sprintf("run %d of host %s, at %v, deleted a snapshot (%s) that host %s had saved at %v", r.run, r.host.id, r.now.Sub(simStart), s.Kind(), owner.id, s.Time.Sub(simStart))
 				}
 			}
