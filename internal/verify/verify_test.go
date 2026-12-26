@@ -269,6 +269,9 @@ func TestHostProbeThatIsCutOff(t *testing.T) {
 			if v.Result != tc.result || v.ReasonCode == nil != (tc.code == "") || tc.code != "" && *v.ReasonCode != tc.code {
 				t.Errorf("result=%s code=%s reason=%q, want %s %s", v.Result, deref(v.ReasonCode), deref(v.Reason), tc.result, tc.code)
 			}
+			if tc.code == "probe_timeout" && !strings.Contains(deref(v.Reason), "the probe was cut off: the verify ran out of time after ") {
+				t.Errorf("reason = %q, want it to say so and to name the limit", deref(v.Reason))
+			}
 			if took < tc.atLeast || took > tc.atMost {
 				t.Errorf("it took %v, want %v to %v", took, tc.atLeast, tc.atMost)
 			}
@@ -512,18 +515,26 @@ func TestStreamRestoreImageUnavailable(t *testing.T) {
 }
 
 // A command in the throwaway container that never ends is given up on when the
-// verify's time runs out or it is cancelled. The record says which, and
-// everything the verify created is torn down.
+// verify's time runs out or it is cancelled. The record says which, in words and
+// without what the command wrote to its stderr, and everything the verify created
+// is torn down.
 func TestStreamRestoreHungCommand(t *testing.T) {
+	const row = "ERROR: near jane@example.invalid"
 	for name, tc := range map[string]struct {
 		hang   string
+		stderr string
 		cancel bool
 		code   string
+		reason string
 	}{
-		"probe":            {"count(*)", false, "probe_timeout"},
-		"import":           {"ON_ERROR_STOP", false, "restore_timeout"},
-		"ready":            {"isready", false, "other"},
-		"probe, cancelled": {"count(*)", true, "cancelled"},
+		"probe":                     {"count(*)", "", false, "probe_timeout", "the probe was cut off: the verify ran out of time after 1s"},
+		"import":                    {"ON_ERROR_STOP", "", false, "restore_timeout", "the import of the dump into the throwaway container was cut off: the verify ran out of time after 1s"},
+		"ready":                     {"isready", "", false, "other", "the wait for the throwaway container to be ready was cut off: the verify ran out of time after 1s"},
+		"probe, cancelled":          {"count(*)", "", true, "cancelled", "the probe was cut off: the verify was cancelled"},
+		"probe with a stderr":       {"count(*)", row, false, "probe_timeout", "the probe was cut off: the verify ran out of time after 1s"},
+		"import with a stderr":      {"ON_ERROR_STOP", row, false, "restore_timeout", "the import of the dump into the throwaway container was cut off: the verify ran out of time after 1s"},
+		"import, cancelled, stderr": {"ON_ERROR_STOP", row, true, "cancelled", "the import of the dump into the throwaway container was cut off: the verify was cancelled"},
+		"ready with a stderr":       {"isready", row, false, "other", "the wait for the throwaway container to be ready was cut off: the verify ran out of time after 1s"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			rt := &fakeRuntime{
@@ -531,7 +542,9 @@ func TestStreamRestoreHungCommand(t *testing.T) {
 				execs:     streamExecs("417", 0),
 			}
 			for i := range rt.execs {
-				rt.execs[i].hangs = rt.execs[i].match == tc.hang
+				if rt.execs[i].match == tc.hang {
+					rt.execs[i].hangs, rt.execs[i].stderr = true, tc.stderr
+				}
 			}
 			spec := streamSpec("app-db")
 			ctx, cancel := context.WithCancel(context.Background())
@@ -555,6 +568,12 @@ func TestStreamRestoreHungCommand(t *testing.T) {
 			case v := <-done:
 				if v.Result != "inconclusive" || deref(v.ReasonCode) != tc.code {
 					t.Errorf("Result=%q code=%q, want inconclusive %q", v.Result, deref(v.ReasonCode), tc.code)
+				}
+				if deref(v.Reason) != tc.reason {
+					t.Errorf("reason = %q, want %q", deref(v.Reason), tc.reason)
+				}
+				if v.ProbeOutput != nil {
+					t.Errorf("probe_output = %+v, want none for a probe that was cut off", v.ProbeOutput)
 				}
 			case <-time.After(10 * time.Second):
 				t.Fatal("the verify had not returned 10s after its time ran out")

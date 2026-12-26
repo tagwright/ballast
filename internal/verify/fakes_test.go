@@ -140,7 +140,8 @@ type execResult struct {
 	match  string
 	stdout string
 	exit   int
-	hangs  bool // silent, and never ends
+	hangs  bool // never ends, and is silent unless it has a stderr
+	stderr string
 }
 
 // fakeRuntime satisfies runtime.Runtime, runtime.Provisioner, and
@@ -207,7 +208,7 @@ func (f *fakeRuntime) Exec(_ context.Context, _ string, spec runtime.ExecSpec) (
 	stdout, exit := "", 0
 	for _, e := range f.execs {
 		if e.match != "" && bytesContains(cmd, e.match) && e.hangs {
-			return hangingHandle(), nil
+			return hangingHandle(e.stderr), nil
 		}
 		if e.match != "" && bytesContains(cmd, e.match) {
 			stdout, exit = e.stdout, e.exit
@@ -229,11 +230,29 @@ func handleFor(stdout string, exit int) *runtime.ExecHandle {
 	}
 }
 
-// hangingHandle is a command that writes nothing and never ends. As with the
-// real runtime, closing its output ends the read and not the Wait.
-func hangingHandle() *runtime.ExecHandle {
-	pr, _ := io.Pipe()
-	return &runtime.ExecHandle{Stdout: pr, Wait: func() (int, error) { select {} }}
+// hangingHandle is a command that never ends by itself. As with the real
+// runtime, closing the output of a silent one ends the read and not the Wait. One
+// with a stderr writes to its stdout all the time. Closing that ends it, and its
+// Wait then quotes the stderr.
+func hangingHandle(stderr string) *runtime.ExecHandle {
+	pr, pw := io.Pipe()
+	if stderr == "" {
+		return &runtime.ExecHandle{Stdout: pr, Wait: func() (int, error) { select {} }}
+	}
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		for {
+			if _, err := pw.Write([]byte("row\n")); err != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	return &runtime.ExecHandle{Stdout: pr, Wait: func() (int, error) {
+		<-ended
+		return 1, fmt.Errorf("exited 1: %s", stderr)
+	}}
 }
 
 func bytesContains(s, sub string) bool { return bytes.Contains([]byte(s), []byte(sub)) }

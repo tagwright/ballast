@@ -58,6 +58,26 @@ func TestCopyVerdict(t *testing.T) {
 	}
 }
 
+// The error of a command that was given up on has the runtime's words about its
+// exit, which quote its stderr, and Cause leaves them out. It changes no other
+// error.
+func TestCauseLeavesOutTheStderr(t *testing.T) {
+	broken := errors.New("connection reset")
+	exited := errors.New("command exited 1: near jane@example.invalid")
+	_, err := Copy(context.Background(), io.Discard, handle(errReader{broken}, 1, exited))
+	if !errors.Is(err, ErrUnfinished) || !errors.Is(err, broken) || !errors.Is(err, exited) || !strings.Contains(err.Error(), "jane") {
+		t.Errorf("Copy = %v, want the read error and the exit", err)
+	}
+	if cause := Cause(err); !errors.Is(cause, ErrUnfinished) || !errors.Is(cause, broken) || strings.Contains(cause.Error(), "jane") {
+		t.Errorf("Cause = %v, want the read error alone", cause)
+	}
+	for _, other := range []error{nil, broken, unfinished(broken)} {
+		if Cause(other) != other {
+			t.Errorf("Cause changed %v", other)
+		}
+	}
+}
+
 type errReader struct{ err error }
 
 func (e errReader) Read([]byte) (int, error) { return 0, e.err }

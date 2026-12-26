@@ -77,7 +77,8 @@ func (w *captureWriter) unread() string {
 //
 // A returned transportErr means the exec could not be run, attached, or
 // inspected, or that ctx ended before the command did (an inconclusive
-// condition, and the error then wraps the context's); a command that simply
+// condition, and the error then wraps the context's). It never has the
+// command's stderr. A command that simply
 // exited non-zero returns that exit code with a nil transportErr, because a
 // non-zero probe is a verdict, not a harness failure.
 func execCapture(ctx context.Context, rt runtime.Runtime, id, shellCmd, user string, stdin io.Reader) (exit int, cap *captureWriter, transportErr error) {
@@ -96,20 +97,18 @@ func execCapture(ctx context.Context, rt runtime.Runtime, id, shellCmd, user str
 	// failure. A command that was given up on, or whose exit could not be read,
 	// gave no verdict.
 	if errors.Is(err, execout.ErrUnfinished) || (err != nil && code == 0) {
-		return code, cw, err
+		return code, cw, execout.Cause(err)
 	}
 	return code, cw, nil
 }
 
-// waitReady polls readyCmd inside container id until it exits zero, the context
-// is done, or maxWait elapses. A blank readyCmd means "no readiness gate": it
-// returns nil immediately. It returns the context error on cancellation or
-// deadline so the caller can classify a timeout.
-func waitReady(ctx context.Context, rt runtime.Runtime, id, readyCmd, user string, maxWait time.Duration) error {
+// waitReady polls readyCmd inside container id until it exits zero or the context
+// is done, whose error it then returns. A blank readyCmd means "no readiness
+// gate": it returns nil immediately.
+func waitReady(ctx context.Context, rt runtime.Runtime, id, readyCmd, user string) error {
 	if readyCmd == "" {
 		return nil
 	}
-	deadline := time.Now().Add(maxWait)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -117,9 +116,6 @@ func waitReady(ctx context.Context, rt runtime.Runtime, id, readyCmd, user strin
 		exit, _, transportErr := execCapture(ctx, rt, id, readyCmd, user, nil)
 		if transportErr == nil && exit == 0 {
 			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("readiness command did not succeed within %s", maxWait)
 		}
 		select {
 		case <-ctx.Done():
@@ -131,19 +127,6 @@ func waitReady(ctx context.Context, rt runtime.Runtime, id, readyCmd, user strin
 
 // readyPollInterval is how often waitReady retries the readiness command.
 const readyPollInterval = 500 * time.Millisecond
-
-// remainingTimeout returns how long is left on ctx's deadline, or a small
-// default when ctx has none, so a readiness wait never outlives the verify's
-// own timeout.
-func remainingTimeout(ctx context.Context) time.Duration {
-	if dl, ok := ctx.Deadline(); ok {
-		if d := time.Until(dl); d > 0 {
-			return d
-		}
-		return 0
-	}
-	return 30 * time.Second
-}
 
 // expectMatches reports whether the probe's (trimmed) stdout satisfies expect.
 // A bare expect is a literal substring. An expect with the "re:" prefix is a

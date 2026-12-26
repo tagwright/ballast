@@ -391,6 +391,18 @@ func (r *run) ctxReasonCode(err error, timeoutCode, fallback string) string {
 	return fallback
 }
 
+// notFinished says in plain words why a command of the verify did not get to its
+// end, for the reason next to the code ctxReasonCode gives.
+func (r *run) notFinished(what string, err error) string {
+	switch r.ctxReasonCode(err, "timeout", "") {
+	case "cancelled":
+		return what + " was cut off: the verify was cancelled"
+	case "timeout":
+		return fmt.Sprintf("%s was cut off: the verify ran out of time after %s", what, r.timeout)
+	}
+	return fmt.Sprintf("%s could not be run to its end: %v", what, err)
+}
+
 // --- teardown registration helpers ----------------------------------------
 
 // scratchDirPrefix names every verify's scratch directory, followed by the

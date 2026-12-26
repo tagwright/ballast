@@ -175,7 +175,7 @@ func (r *run) assertHostProbe() {
 		if cmd.Process != nil {
 			r.v.ProbeOutput = probeOutput(nil, cw)
 		}
-		r.inconclusive(r.ctxReasonCode(err, "probe_timeout", "other"), fmt.Sprintf("the probe was cut off: %v", err))
+		r.inconclusive(r.ctxReasonCode(err, "probe_timeout", "other"), r.notFinished("the probe", err))
 		return
 	}
 

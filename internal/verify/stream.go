@@ -115,9 +115,9 @@ func (r *run) runStreamRestore() {
 		return
 	}
 
-	if err := waitReady(r.vctx, r.d.Runtime, contID, vspec.Ready, vspec.User, remainingTimeout(r.vctx)); err != nil {
+	if err := waitReady(r.vctx, r.d.Runtime, contID, vspec.Ready, vspec.User); err != nil {
 		code := r.ctxReasonCode(err, "other", "other")
-		r.inconclusive(code, fmt.Sprintf("throwaway container did not become ready: %v", err))
+		r.inconclusive(code, r.notFinished("the wait for the throwaway container to be ready", err))
 		return
 	}
 
@@ -131,7 +131,7 @@ func (r *run) runStreamRestore() {
 	impExit, _, impErr := execCapture(r.vctx, r.d.Runtime, contID, vspec.Restore, vspec.User, f)
 	if impErr != nil {
 		code := r.ctxReasonCode(impErr, "restore_timeout", "restore_failed")
-		r.inconclusive(code, fmt.Sprintf("import dump into throwaway container: %v", impErr))
+		r.inconclusive(code, r.notFinished("the import of the dump into the throwaway container", impErr))
 		return
 	}
 	if impExit != 0 {

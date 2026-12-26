@@ -170,7 +170,7 @@ func (o *Output) Finish() (int, error) {
 			// can report exit 0 for a command that is still running.
 			o.err = unfinished(o.cutCause())
 			if e.code != 0 && e.err != nil {
-				o.err = fmt.Errorf("%w (%w)", o.err, e.err)
+				o.err = &cutOff{cause: o.err, exit: e.err}
 			}
 		case !ended:
 			o.err = unfinished(o.cutCause())
@@ -204,6 +204,23 @@ func (o *Output) cutCause() error {
 		return o.readErr
 	}
 	return io.ErrClosedPipe
+}
+
+// cutOff is the error of a command that was given up on and whose exit the
+// runtime reported all the same.
+type cutOff struct{ cause, exit error }
+
+func (e *cutOff) Error() string   { return fmt.Sprintf("%v (%v)", e.cause, e.exit) }
+func (e *cutOff) Unwrap() []error { return []error{e.cause, e.exit} }
+
+// Cause returns err without what the runtime reported about a command after it
+// was given up on. That quotes the command's stderr, which can hold data of the
+// service.
+func Cause(err error) error {
+	if cut, ok := errors.AsType[*cutOff](err); ok {
+		return cut.cause
+	}
+	return err
 }
 
 func unfinished(cause error) error {

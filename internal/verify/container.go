@@ -171,9 +171,9 @@ func (r *run) runContainer() {
 		return
 	}
 
-	if err := waitReady(r.vctx, r.d.Runtime, contID, vspec.Ready, vspec.User, remainingTimeout(r.vctx)); err != nil {
+	if err := waitReady(r.vctx, r.d.Runtime, contID, vspec.Ready, vspec.User); err != nil {
 		code := r.ctxReasonCode(err, "other", "other")
-		r.inconclusive(code, fmt.Sprintf("throwaway container did not become ready: %v", err))
+		r.inconclusive(code, r.notFinished("the wait for the throwaway container to be ready", err))
 		return
 	}
 

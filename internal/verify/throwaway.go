@@ -147,7 +147,7 @@ func (r *run) assertContainerProbe(containerID string) {
 
 	if transportErr != nil {
 		code := r.ctxReasonCode(transportErr, "probe_timeout", "other")
-		r.inconclusive(code, fmt.Sprintf("probe could not run: %v", transportErr))
+		r.inconclusive(code, r.notFinished("the probe", transportErr))
 		return
 	}
 	r.v.ProbeOutput = probeOutput(&exit, cw)
