@@ -18,7 +18,8 @@
 #   overlapping backups, a changed order and a second host set up at noon
 #   included, a rebuilt host gets back to normal and cleans up after the old one, a
 #   run keeps its own snapshot when an older one has a later time, and the first run
-#   on a repository from before snapshots named their host is a normal one. Then a
+#   on a repository from before snapshots named their host is a normal one. A second
+#   host deletes none of those snapshots while the first may still run. Then a
 #   files-mode verify of a backup: a good one
 #   passes, with excludes, a cache folder or a Latin-1 name too, one that lost a
 #   file does not, and a mount that is a symlink is looked for where the snapshot

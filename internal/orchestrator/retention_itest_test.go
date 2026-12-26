@@ -627,27 +627,39 @@ func TestRealResticRebuiltHost(t *testing.T) {
 	}
 }
 
-// ofHost lists the snapshots of one host, by their time.
-func (r *realRepo) ofHost(host string) []string {
+// notOfHost lists the ids of the snapshots that do not have the tag of the host.
+func (r *realRepo) notOfHost(host string) []string {
 	r.t.Helper()
-	return slices.DeleteFunc(r.ofHosts(), func(s string) bool { return !strings.HasPrefix(s, host) })
+	var ids []string
+	for _, s := range r.snapshots() {
+		if !slices.Contains(s.Tags, "host_id=h_"+strings.Repeat(host, 8)) {
+			ids = append(ids, s.ID)
+		}
+	}
+	return ids
 }
 
 // A second host is set up beside one that backs up every night, and runs again
 // before the first one does. No snapshot of the first may go, whatever the second
-// one's policy says, and from the first one's next night on both fail.
+// one's policy says, and from the first one's next night on both fail. That holds
+// too when the first one was upgraded only before its last night, so that the
+// snapshots of all its other nights do not name a host.
 func TestRealResticSecondHostInTheDaytime(t *testing.T) {
 	const noon, minute = 12 * time.Hour, time.Minute
 	for _, tc := range []struct {
 		name, a, b string        // the hosts' policies
 		rerun      time.Duration // how long after its last night a runs by hand, 0 for never
 		runs       []time.Duration
+		upgraded   bool // the first host, before its last night
 		want       string
 	}{
-		{"twice at noon, one policy", "daily=7,weekly=4,monthly=6", "daily=7,weekly=4,monthly=6", 0, []time.Duration{noon, noon + 30*minute}, "hfF"},
-		{"twice at noon, the second host keeps less", "daily=14", "last=3", 0, []time.Duration{noon, noon + 30*minute}, "hfF"},
-		{"every hour, the second host keeps less", "daily=14", "daily=2", 0, []time.Duration{noon, noon + 60*minute, noon + 120*minute, noon + 180*minute}, "hfffF"},
-		{"twice at noon, after a run by hand of the first", "last=14", "last=3", 5 * minute, []time.Duration{noon, noon + 30*minute}, "hfF"},
+		{"twice at noon, one policy", "daily=7,weekly=4,monthly=6", "daily=7,weekly=4,monthly=6", 0, []time.Duration{noon, noon + 30*minute}, false, "hfFFF"},
+		{"twice at noon, the second host keeps less", "daily=14", "last=3", 0, []time.Duration{noon, noon + 30*minute}, false, "hfFFF"},
+		{"every hour, the second host keeps less", "daily=14", "daily=2", 0, []time.Duration{noon, noon + 60*minute, noon + 120*minute, noon + 180*minute}, false, "hfffFFF"},
+		{"twice at noon, after a run by hand of the first", "last=14", "last=3", 5 * minute, []time.Duration{noon, noon + 30*minute}, false, "hfFFF"},
+		{"after an upgrade, one policy", "daily=7,weekly=4,monthly=6", "daily=7,weekly=4,monthly=6", 0, []time.Duration{noon, noon + 30*minute}, true, "hfFFF"},
+		{"after an upgrade, the second host keeps less", "daily=14", "last=3", 0, []time.Duration{noon, noon + 30*minute}, true, "hfFFF"},
+		{"after an upgrade, every hour, the second host keeps less", "daily=14", "daily=2", 0, []time.Duration{noon, noon + 60*minute, noon + 120*minute, noon + 180*minute}, true, "hfffFFF"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRealRepo(t)
@@ -656,7 +668,7 @@ func TestRealResticSecondHostInTheDaytime(t *testing.T) {
 			for n := 1; n <= 9; n++ {
 				nights = append(nights, night(n, 0))
 			}
-			r.filled("a", nights...)
+			r.filled(map[bool]string{false: "a", true: ""}[tc.upgraded], nights...)
 			if got := ended(r.backupAt("a", night(10, 0))); got != "f" {
 				t.Fatalf("a's run ended %s, want f", got)
 			}
@@ -665,28 +677,35 @@ func TestRealResticSecondHostInTheDaytime(t *testing.T) {
 					t.Fatalf("a's run by hand ended %s, want f", got)
 				}
 			}
-			before := r.ofHost("a")
-			r.global = tc.b
+			before := r.notOfHost("b")
 			var got string
-			for _, at := range tc.runs {
-				got += ended(r.backupAt("b", night(10, at)))
-				if left := r.ofHost("a"); !slices.Equal(left, before) {
-					t.Fatalf("after b's runs that ended %s, %d of a's %d snapshots are left: %v", got, len(left), len(before), left)
+			run := func(host, policy string, at time.Time) {
+				r.global = policy
+				rec, err := r.backupAt(host, at)
+				got += ended(rec, err)
+				if host == "a" {
+					before = append(before, *rec.SnapshotID)
+				}
+				if left := r.notOfHost("b"); !slices.Equal(left, before) {
+					t.Fatalf("after the runs that ended %s, %d of a's %d snapshots are left: %v", got, len(left), len(before), left)
 				}
 			}
-			r.global = tc.a
-			if got += ended(r.backupAt("a", night(11, 0))); got != tc.want {
-				t.Errorf("b's runs and a's next ended %s, want %s", got, tc.want)
+			for _, at := range tc.runs {
+				run("b", tc.b, night(10, at))
 			}
-			if left := r.ofHost("a"); len(left) != len(before)+1 {
-				t.Errorf("a has %d snapshots after its next night, want %d", len(left), len(before)+1)
+			run("a", tc.a, night(11, 0))
+			run("b", tc.b, night(11, noon))
+			run("a", tc.a, night(12, 0))
+			if got != tc.want {
+				t.Errorf("b's runs, a's next night, and one more run of each ended %s, want %s", got, tc.want)
 			}
 		})
 	}
 }
 
 // The policy applies to the snapshots of a host that was rebuilt, once the old
-// host has missed a run. The new one warns no more than it did without that wait.
+// host has missed a run, and to those that name no host from then on too. The new
+// one warns no more than it did without that wait.
 func TestRealResticRebuiltHostCleansUp(t *testing.T) {
 	hours := func(from, to int) (at []time.Duration) {
 		for h := from; h <= to; h++ {
@@ -697,15 +716,18 @@ func TestRealResticRebuiltHostCleansUp(t *testing.T) {
 	for _, tc := range []struct {
 		name, policy string
 		old, new     []time.Duration
+		upgraded     bool // the old host, before its last run
 		want         string
 		left         []int // of the old host's snapshots, after each run of the new one
 	}{
 		{"every hour, rebuilt in 40 minutes", "hourly=6", hours(0, 7), []time.Duration{460 * time.Minute, 520 * time.Minute, 580 * time.Minute, 42 * time.Hour, 43 * time.Hour, 44 * time.Hour},
-			"hfffff", []int{6, 4, 4, 4, 1, 0}}, // few are left after the second run, so they stay for a day and a half
+			false, "hfffff", []int{6, 4, 4, 4, 1, 0}}, // few are left after the second run, so they stay for a day and a half
 		{"every night, rebuilt at noon", "daily=3", []time.Duration{0, 24 * time.Hour, 48 * time.Hour, 72 * time.Hour}, []time.Duration{84 * time.Hour, 96 * time.Hour, 120 * time.Hour, 144 * time.Hour, 168 * time.Hour},
-			"hffff", []int{3, 3, 0, 0, 0}},
+			false, "hffff", []int{3, 3, 0, 0, 0}},
+		{"every night, upgraded before its last, rebuilt at noon", "daily=3", []time.Duration{0, 24 * time.Hour, 48 * time.Hour, 72 * time.Hour}, []time.Duration{84 * time.Hour, 96 * time.Hour, 120 * time.Hour, 144 * time.Hour, 168 * time.Hour},
+			true, "hffff", []int{3, 3, 0, 0, 0}},
 		{"every night before, every hour since noon", "daily=3", []time.Duration{0, 24 * time.Hour, 48 * time.Hour, 72 * time.Hour}, []time.Duration{84 * time.Hour, 85 * time.Hour, 107 * time.Hour, 109 * time.Hour, 121 * time.Hour, 145 * time.Hour},
-			"hfffff", []int{3, 3, 3, 1, 0, 0}},
+			false, "hfffff", []int{3, 3, 3, 1, 0, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRealRepo(t)
@@ -715,7 +737,7 @@ func TestRealResticRebuiltHostCleansUp(t *testing.T) {
 			for _, at := range tc.old[:last] {
 				before = append(before, night(1, at))
 			}
-			r.filled("a", before...)
+			r.filled(map[bool]string{false: "a", true: ""}[tc.upgraded], before...)
 			if got := ended(r.backupAt("a", night(1, tc.old[last]))); got != "f" {
 				t.Fatalf("the old host's run ended %s, want f", got)
 			}
@@ -723,7 +745,7 @@ func TestRealResticRebuiltHostCleansUp(t *testing.T) {
 			var left []int
 			for _, at := range tc.new {
 				got += ended(r.backupAt("b", night(1, at)))
-				left = append(left, len(r.ofHost("a")))
+				left = append(left, len(r.notOfHost("b")))
 			}
 			if got != tc.want {
 				t.Errorf("the new host's runs ended %s, want %s", got, tc.want)
@@ -773,8 +795,9 @@ func TestRealResticClockWasAhead(t *testing.T) {
 	}
 }
 
-// The repository of an earlier release has snapshots that name no host. The
-// first run after the upgrade is a normal one, in the same series.
+// The repository of an earlier release has snapshots that name no host. For the
+// one host that uses it, the first runs after the upgrade are normal ones, in the
+// same series, and the policy applies to the old snapshots too.
 func TestRealResticFirstRunAfterAnUpgrade(t *testing.T) {
 	r := newRealRepo(t)
 	r.global = "last=3"
@@ -783,16 +806,19 @@ func TestRealResticFirstRunAfterAnUpgrade(t *testing.T) {
 	if len(old) != 5 {
 		t.Fatalf("%d snapshots to begin with, want 5", len(old))
 	}
-	id := *r.passes("a", true, nil).SnapshotID
-	var got []string
-	for _, s := range r.snapshots() {
-		got = append(got, s.ID)
-		if !reflect.DeepEqual(s.Paths, old[0].Paths) {
-			t.Errorf("a snapshot of %v beside those of %v", s.Paths, old[0].Paths)
+	want := []string{old[2].ID, old[3].ID, old[4].ID}
+	for run := 1; run <= 4; run++ {
+		want = append(want[1:], *r.passes("a", true, nil).SnapshotID)
+		var got []string
+		for _, s := range r.snapshots() {
+			got = append(got, s.ID)
+			if !reflect.DeepEqual(s.Paths, old[0].Paths) {
+				t.Errorf("a snapshot of %v beside those of %v", s.Paths, old[0].Paths)
+			}
 		}
-	}
-	if want := []string{old[3].ID, old[4].ID, id}; !reflect.DeepEqual(got, want) {
-		t.Errorf("the snapshots left are %v, want the newest three, %v", got, want)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("the snapshots left after run %d are %v, want the newest three, %v", run, got, want)
+		}
 	}
 }
 

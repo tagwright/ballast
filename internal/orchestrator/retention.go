@@ -71,8 +71,10 @@ func defaultRetentionPolicy(spec string) (engine.RetentionPolicy, error) {
 // and only once it has the repository's lock. By then a backup of another host
 // that held the lock has saved a snapshot nobody checked, and it would go.
 //
-// Two things the policy would delete stay: the old snapshots of another host that
-// may still run, and a snapshot of this run.
+// Two things the policy would delete stay: a snapshot of this run, and what can be
+// of another host that may still run. That is each snapshot with that host's tag,
+// and each one with no host tag. Those are from before there was one, so right
+// after an upgrade they are all of the other host's history.
 func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine.Repo, d Deps, log *slog.Logger, out *runOutcome) error {
 	policy, err := retentionPolicy(spec.Retention, d.Config.Retention)
 	if err != nil {
@@ -90,9 +92,15 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 	}
 
 	var hosts map[string]history // nil without an identity, and then no host is told from another
-	var now time.Time
+	var others []string          // those of them that may still run, this one left out
 	if d.HostID != "" {
+		var now time.Time
 		hosts, now = histories(listed, out.made())
+		for _, id := range slices.Sorted(maps.Keys(hosts)) {
+			if id != d.HostID && hosts[id].mayRun(now) {
+				others = append(others, id)
+			}
+		}
 		held, err := checkHosts(hosts, d.HostID, now)
 		if err != nil {
 			return err
@@ -107,24 +115,28 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 		return nil
 	}
 
-	var ids []string
+	var ids, untagged []string
 	spared := map[string][]string{}
 	for _, s := range plan.Remove {
 		host := snapshotHost(s)
-		h, known := hosts[host]
 		switch {
 		case isOneOf(s, out.made()):
 			why := overtaken(s, listed, out.made())
 			log.Warn("orchestrator: the new snapshot is kept, though the retention policy does not keep it", "service", spec.Service, "snapshot", s.ID, "reason", why)
 			out.overtaken = append(out.overtaken, why)
-		case known && host != d.HostID && h.mayRun(now):
+		case slices.Contains(others, host):
 			spared[host] = append(spared[host], s.ID)
+		case host == "" && len(others) > 0:
+			untagged = append(untagged, s.ID)
 		default:
 			ids = append(ids, s.ID)
 		}
 	}
 	for host, kept := range spared {
 		log.Info("orchestrator: old snapshots of another host kept, because that host may still run", "service", spec.Service, "host", host, "last_backup", rfc3339(hosts[host].last), "snapshots", kept)
+	}
+	if len(untagged) > 0 {
+		log.Info("orchestrator: old snapshots without a host tag kept, because they can be from another host that may still run", "service", spec.Service, "hosts", others, "snapshots", untagged)
 	}
 	if len(ids) > 0 {
 		err = d.Engine.DeleteSnapshots(ctx, repo, ids...)
@@ -166,7 +178,11 @@ const latestGaps = 5
 
 // histories reads the runs of each host from the snapshots in the repository.
 // Those of this run are left out, and now is when it saved the last of them.
-// Snapshots without a host tag, from before there was one, count for nobody.
+//
+// Snapshots without a host tag, from before there was one, are no host's runs.
+// But the first host with a tag most likely made them, so its history.every looks
+// at the times between them too. Without that, a host that runs once a week would
+// pass for a nightly one until it has two runs with a tag.
 func histories(listed []engine.Snapshot, made []string) (hosts map[string]history, now time.Time) {
 	kinds := map[[2]string][]time.Time{}
 	for _, s := range listed {
@@ -174,15 +190,24 @@ func histories(listed []engine.Snapshot, made []string) (hosts map[string]histor
 			if s.Time.After(now) {
 				now = s.Time
 			}
-		} else if id := snapshotHost(s); id != "" {
-			k := [2]string{id, s.Kind()}
+		} else {
+			k := [2]string{snapshotHost(s), s.Kind()}
 			kinds[k] = append(kinds[k], s.Time)
+		}
+	}
+	first := map[string]time.Time{} // of each kind, the first snapshot with a tag
+	for k, times := range kinds {
+		slices.SortFunc(times, time.Time.Compare)
+		if f, ok := first[k[1]]; k[0] != "" && (!ok || times[0].Before(f)) {
+			first[k[1]] = times[0]
 		}
 	}
 
 	hosts = map[string]history{}
 	for k, times := range kinds {
-		slices.SortFunc(times, time.Time.Compare)
+		if k[0] == "" {
+			continue
+		}
 		h, n := hosts[k[0]], len(times)
 		if h.first.IsZero() || times[0].Before(h.first) {
 			h.first = times[0]
@@ -193,12 +218,17 @@ func histories(listed []engine.Snapshot, made []string) (hosts map[string]histor
 		if n > 1 && times[n-2].After(h.before) {
 			h.before = times[n-2]
 		}
+		all := times
+		if times[0].Equal(first[k[1]]) {
+			untagged := slices.Clone(kinds[[2]string{"", k[1]}])
+			all = append(slices.DeleteFunc(untagged, func(t time.Time) bool { return !t.Before(times[0]) }), times...)
+		}
 		// A run that is not there says nothing, so the time since it counts as
 		// a day, the usual schedule.
-		for i := n - 1; i >= n-latestGaps; i-- {
+		for i := len(all) - 1; i >= len(all)-latestGaps; i-- {
 			gap := 24 * time.Hour
 			if i > 0 {
-				gap = times[i].Sub(times[i-1])
+				gap = all[i].Sub(all[i-1])
 			}
 			h.every = max(h.every, gap)
 		}
@@ -238,7 +268,7 @@ func (h history) mayRun(now time.Time) bool {
 //
 // A host that is set up beside one that is alive, and runs again before that one
 // does, finds the same as a rebuilt host. So nothing here speaks against a delete,
-// and applyRetention leaves out the snapshots of each host that mayRun.
+// and applyRetention leaves out what can be of a host that mayRun.
 func checkHosts(hosts map[string]history, hostID string, now time.Time) (held string, err error) {
 	var id string // the other host with the newest snapshot
 	for _, h := range slices.Sorted(maps.Keys(hosts)) {

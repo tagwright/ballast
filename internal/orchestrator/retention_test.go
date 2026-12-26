@@ -208,7 +208,7 @@ type repoEngine struct {
 // usedRepo is a repository with one snapshot from before snapshots named their
 // host, so a run always has one it could delete.
 func usedRepo() *repoEngine {
-	e := &repoEngine{next: time.Date(2025, 12, 1, 0, 0, 0, 0, time.UTC), step: time.Hour}
+	e := &repoEngine{next: time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC), step: time.Hour}
 	e.add("app", []string{"ballast", "service=app", "fs"}, nil)
 	e.next = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	return e
@@ -533,10 +533,11 @@ func nightly(t *testing.T, seq string) (runs []hostRun) {
 }
 
 // hostRuns plays runs against one repository and returns how each one ended. The
-// outcomes are f, the old snapshots were deleted by the policy, h, they were all
-// kept and the run passed, and F, they were all kept and the run failed. When
-// snapshots of other hosts were among those deleted, their letters follow, as in
-// f(a).
+// outcomes are f, the old snapshots were deleted by the policy, k, the same but the
+// ones without a host tag were all kept, h, they were all kept and the run passed,
+// and F, they were all kept and the run failed. The repository always has one
+// without a host tag that the policy does not keep. When snapshots of other hosts
+// were among those deleted, their letters follow, as in f(a).
 func hostRuns(t *testing.T, runs []hostRun, labels map[string]string) (outcomes []string, last error) {
 	t.Helper()
 	eng := usedRepo()
@@ -554,17 +555,31 @@ func hostRuns(t *testing.T, runs []hostRun, labels map[string]string) (outcomes 
 		eng.deleted = nil
 		last = RunBackup(context.Background(), spec, d)
 		var others []string
+		untagged, gone := 0, 0
 		for _, s := range eng.snaps {
-			if id := snapshotHost(s); id != "" && id != d.HostID && slices.Contains(eng.deleted, s.ID) {
+			id, deleted := snapshotHost(s), slices.Contains(eng.deleted, s.ID)
+			switch {
+			case id == "" && deleted:
+				untagged, gone = untagged+1, gone+1
+			case id == "":
+				untagged++
+			case id != d.HostID && deleted:
 				others = append(others, id[2:3])
 			}
 		}
 		slices.Sort(others)
+		applied := "f"
+		if gone == 0 {
+			applied = "k"
+		} else if gone < untagged {
+			applied = "?"
+		}
+		if len(others) > 0 {
+			applied += "(" + strings.Join(slices.Compact(others), "") + ")"
+		}
 		switch deleted := len(eng.deleted) > 0; {
-		case len(others) > 0 && last == nil:
-			outcomes = append(outcomes, "f("+strings.Join(slices.Compact(others), "")+")")
 		case deleted && last == nil:
-			outcomes = append(outcomes, "f")
+			outcomes = append(outcomes, applied)
 		case !deleted && last == nil:
 			outcomes = append(outcomes, "h")
 		case !deleted:
@@ -608,26 +623,39 @@ func TestHostsOnOneRepository(t *testing.T) {
 		{"a rebuilt host that is off for three nights", "a1 a2 b3 b7 b8", "ffhhf(a)"},
 		{"a host rebuilt twice", "a1 a2 b3 b4 c5 c6 c7", "ffhf(a)hf(ab)f(ab)"},
 		{"a rebuilt host that ran every hour", "a1 a1+1h a1+2h a1+3h a1+4h a1+5h b1+5h40m b1+6h40m b1+7h40m", "ffffffhf(a)f(a)"},
-		{"a rebuilt host that runs every hour, the old one every night", "a1 a2 a3 b3+12h b3+13h b3+20h b4+11h b4+12h b4+13h", "fffhfffff(a)"},
+		{"a rebuilt host that runs every hour, the old one every night", "a1 a2 a3 b3+12h b3+13h b3+20h b4+11h b4+12h b4+13h", "fffhkkkkf(a)"},
 		// a's last snapshot lies between b's, so a policy would delete it.
 		{"a dead host that ran once beside the new one", "a1 b1+9s a2 b3 b4 b5 b6", "fhFFFhh"},
 		{"a host that comes back once", "a1 a2 b3 b4 a5 b6", "ffhf(a)FF"},
 
 		// The second host runs again before the first one does, and deletes no
 		// snapshot of it. That the first is alive shows in how often it ran.
-		{"a second host that runs twice in a moment on its first night", "a1 b1+9s b1+20s a2 b2+9s", "fhfFF"},
-		{"a second host that runs more often from the start", "a1 b1+1h b1+2h a2", "fhfF"},
-		{"a second host at noon", "a1 a2 a3 a4 b4+12h b4+12h30m a5 b5+12h", "ffffhfFF"},
-		{"a second host at noon that runs every hour", "a1 a2 a3 a4 b4+12h b4+13h b4+14h b4+23h a5 b5+1h", "ffffhfffFF"},
-		{"a second host, the first ran by hand a moment after its last run", "a1 a2 a3 a4 a4+5m b4+12h b4+13h", "fffffhf"},
-		{"a second host, the first ran by hand four times", "a1 a2 a3 a4 a4+1m a4+2m a4+3m a4+4m b4+12h b4+13h", "ffffffffhf"},
-		{"a second host, the first is new and ran twice in a row", "a1 a1+5m b1+1h b1+2h", "ffhf"},
-		{"a second host at noon on a Saturday, the first runs on weekdays", "a2 a5 a6 a7 a8 a9 b10+12h b10+13h b11+12h a12", "ffffffhffF"},
-		{"three hosts, one dead, one alive and one new", "c1 a3 a4 a5 b5+12h b5+13h", "fhf(c)f(c)hf(c)"},
-		{"three hosts, two alive and one new", "a1 c1+9s a2 c2+9s b2+12h b2+13h", "fhFFhf"},
+		{"a second host that runs twice in a moment on its first night", "a1 b1+9s b1+20s a2 b2+9s", "fhkFF"},
+		{"a second host that runs more often from the start", "a1 b1+1h b1+2h a2", "fhkF"},
+		{"a second host at noon", "a1 a2 a3 a4 b4+12h b4+12h30m a5 b5+12h", "ffffhkFF"},
+		{"a second host at noon that runs every hour", "a1 a2 a3 a4 b4+12h b4+13h b4+14h b4+23h a5 b5+1h", "ffffhkkkFF"},
+		{"a second host, the first ran by hand a moment after its last run", "a1 a2 a3 a4 a4+5m b4+12h b4+13h", "fffffhk"},
+		{"a second host, the first ran by hand four times", "a1 a2 a3 a4 a4+1m a4+2m a4+3m a4+4m b4+12h b4+13h", "ffffffffhk"},
+		{"a second host, the first is new and ran twice in a row", "a1 a1+5m b1+1h b1+2h", "ffhk"},
+		{"a second host at noon on a Saturday, the first runs on weekdays", "a2 a5 a6 a7 a8 a9 b10+12h b10+13h b11+12h a12", "ffffffhkkF"},
+		{"three hosts, one dead, one alive and one new", "c1 a3 a4 a5 b5+12h b5+13h", "fhf(c)f(c)hk(c)"},
+		{"three hosts, two alive and one new", "a1 c1+9s a2 c2+9s b2+12h b2+13h", "fhFFhk"},
+
+		// The first run with a host tag is the first one after an upgrade. What is
+		// older has none, and is all of the first host's.
+		{"one host, after an upgrade", "-1 -2 -3 a4 a4+1m a5 a6", "---ffff"},
+		{"a second host at noon, after an upgrade", "-1 -2 -3 a4 b4+12h b4+12h30m b4+13h a5 b5+12h a6 b6+12h", "---fhkkFFFF"},
+		{"a second host at noon that runs every hour, two nights after an upgrade", "-1 -2 -3 a4 a5 b5+12h b5+13h b5+14h b5+23h a6 b6+1h a7", "---ffhkkkFFF"},
+		{"two hosts that shared it before the upgrade", "-1 -1+9s -2 -2+9s a3 b3+9s a4 b4+9s a5 b5+9s", "----fhFFFF"},
+		{"a second host beside a weekly one, after an upgrade", "-1 -8 -15 a22 b24 b25 b26 b27 b28 a29 b30", "---fhkkkkFF"},
+		{"a second host beside a weekly one, after two runs with a tag", "-1 -8 a15 a22 b24 b25 b26 b27 b28 a29 b30", "--ffhkkkkFF"},
+		{"a rebuilt host, a day after an upgrade", "-1 -2 -3 a4 b5 b6 b7", "---fhf(a)f(a)"},
+		{"a rebuilt host, two hours after an upgrade", "-1 -2 -3 a4 b4+2h b5 b6 b7", "---fhhf(a)f(a)"},
+		{"a rebuilt host that ran every week, after an upgrade", "-1 -8 -15 a22 b24 b25 b32 b33", "---fhkkf(a)"},
 
 		// These lose snapshots of a host that is alive.
 		{"a second host while the first is off for two nights", "a1 a2 a3 b4+12h b4+13h a6", "fffhf(a)F"},
+		{"a second host that runs before the first has run since the upgrade", "-1 -2 -3 b3+12h a4 b4+12h", "---fhF"},
 	} {
 		for _, labels := range []map[string]string{nil, dumps} {
 			t.Run(fmt.Sprintf("%s, %d dumps", tc.name, len(labels)), func(t *testing.T) {
@@ -638,9 +666,6 @@ func TestHostsOnOneRepository(t *testing.T) {
 		}
 	}
 
-	if got, _ := hostRuns(t, hourly("--abab"), nil); strings.Join(got, "") != "--fhFF" {
-		t.Errorf("two hosts after snapshots from before the tag: %s, want --fhFF", got)
-	}
 }
 
 // TestNoHostDeletesAnothersSnapshots goes through every way in which up to three
