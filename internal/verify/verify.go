@@ -637,15 +637,15 @@ func (r *run) sweepOrphan(ctx context.Context, prov runtime.Provisioner, id stri
 // --- snapshot resolution ---------------------------------------------------
 
 // resolveSnapshot lists the repository's snapshots and picks the one
-// snapshotReq names: the most recent when "latest", or the one whose id has
-// snapshotReq as a prefix. A backup saves the files of a service and each of
-// its streams on their own, so the most recent is the most recent of the kind
-// the mode restores. Only when no snapshot says its kind is it the most recent
-// of all. It records the resolved id and time on the record. A listing failure
-// is a backup-engine/repository error (the repository could not be listed or
-// opened), classified "other" -- deliberately NOT "runtime_unavailable", which
-// names only a missing container-runtime provisioning capability. On no match it
-// returns snapshot_missing. ok is true only when a snapshot was resolved.
+// snapshotReq names: the most recent of the service when "latest", or the one
+// whose id has snapshotReq as a prefix. A backup saves the files of a service and
+// each of its streams on their own, so the most recent is the most recent of the
+// kind the mode restores. Only when no snapshot of the service says its kind is it
+// the most recent of them all. It records the resolved id and time on the record.
+// A listing failure is a backup-engine/repository error (the repository could not
+// be listed or opened), classified "other" -- deliberately NOT
+// "runtime_unavailable", which names only a missing container-runtime provisioning
+// capability. On no match it returns snapshot_missing. ok is true only when a snapshot was resolved.
 func (r *run) resolveSnapshot(snapshotReq string) (engine.Snapshot, bool) {
 	snaps, err := r.d.Engine.Snapshots(r.vctx, r.d.Repo)
 	if err != nil {
@@ -661,13 +661,18 @@ func (r *run) resolveSnapshot(snapshotReq string) (engine.Snapshot, bool) {
 	var chosen engine.Snapshot
 	found := false
 	if snapshotReq == "" || snapshotReq == "latest" {
-		want, holds := "fs", "the files of the service"
+		want, holds := "fs", "its files"
 		if r.spec.Verify.Mode == discovery.VerifyModeStreamRestore {
 			want, holds = "stream=", "a stream"
 		}
-		chosen, found = engine.Latest(snaps, func(kind string) bool { return strings.HasPrefix(kind, want) })
+		own, others := engine.SavedFor(snaps, r.spec.Service)
+		if len(own) == 0 {
+			r.inconclusive("snapshot_missing", fmt.Sprintf("no snapshot in the repository was saved for service %q, only for %s", r.spec.Service, discovery.QuoteList(others)))
+			return engine.Snapshot{}, false
+		}
+		chosen, found = engine.Latest(own, func(kind string) bool { return strings.HasPrefix(kind, want) })
 		if !found {
-			r.inconclusive("snapshot_missing", fmt.Sprintf("no snapshot in the repository holds %s, which mode %s restores", holds, r.spec.Verify.Mode))
+			r.inconclusive("snapshot_missing", fmt.Sprintf("no snapshot of the service in the repository holds %s, which mode %s restores", holds, r.spec.Verify.Mode))
 			return engine.Snapshot{}, false
 		}
 	} else {

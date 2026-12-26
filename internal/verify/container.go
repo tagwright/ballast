@@ -70,7 +70,7 @@ func (r *run) runContainer() {
 	r.v.Restored = record.Restored{Kind: "volumes", Items: dests}
 	r.v.Dataset = fmt.Sprintf("%s (volumes: %s)", r.spec.Service, cmp.Or(strings.Join(dests, ", "), "none"))
 	if len(empty) > 0 {
-		r.v.Dataset = strings.TrimSuffix(r.v.Dataset, ")") + "; left out of the backup by label, empty in this test: " + strings.Join(empty, ", ") + ")"
+		r.v.Dataset = strings.TrimSuffix(r.v.Dataset, ")") + "; left out of the backup on purpose, empty in this test: " + strings.Join(empty, ", ") + ")"
 	}
 
 	snap, ok := r.resolveSnapshot(r.v.SnapshotRequested)

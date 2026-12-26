@@ -34,7 +34,7 @@ func containerModeFixture(t *testing.T) (*discovery.BackupSpec, *fakeRuntime, *f
 	const dataDir = "/var/lib/docker/volumes/appdata/_data"
 
 	eng := &fakeEngine{
-		snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}},
+		snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "app-db", Time: baseTime.Add(-time.Hour)}},
 		files: map[string][]byte{dataDir + "/PG_VERSION": []byte("16\n")},
 	}
 	c := runtime.Container{
@@ -371,7 +371,7 @@ func TestKilledVerifyIsSwept(t *testing.T) {
 	const env = "BALLAST_TEST_KILLED_VERIFY"
 	if stateDir := os.Getenv(env); stateDir != "" { // the process that gets killed
 		file := filepath.Join(stateDir, "srv", "a")
-		eng := &fakeEngine{snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime}}, files: map[string][]byte{file: []byte("a")}}
+		eng := &fakeEngine{snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "svc", Time: baseTime}}, files: map[string][]byte{file: []byte("a")}}
 		spec := baseSpec("svc", discovery.VerifySpec{Mode: discovery.VerifyModeFiles, Probe: "echo $$ >'" + stateDir + "/began'; exec sleep 60"})
 		_, _ = Run(context.Background(), spec, runtime.Container{}, "latest", baseDeps(eng, &fakeRuntime{}, stateDir))
 		return

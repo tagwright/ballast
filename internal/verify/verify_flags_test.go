@@ -30,7 +30,7 @@ func filesPassFixture(t *testing.T) (*discovery.BackupSpec, runtime.Container, E
 	}
 	stageManifest(t, stateDir, "photos", "6ddbafdc", files)
 	eng := &fakeEngine{
-		snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}},
+		snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "photos", Time: baseTime.Add(-time.Hour)}},
 		files: files,
 	}
 	rt := &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "photos"}}

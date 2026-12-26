@@ -427,11 +427,11 @@ func (e *backupEngine) maintained(ctx context.Context, repo engine.Repo) error {
 	return e.maintain(ctx, filepath.Base(repo.URL))
 }
 
-func (e *backupEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot, error) {
+func (e *backupEngine) Snapshots(_ context.Context, repo engine.Repo) ([]engine.Snapshot, error) {
 	if e.snapshots != nil {
 		return e.snapshots()
 	}
-	return []engine.Snapshot{{ID: "0123abcd", Time: time.Now()}}, nil
+	return []engine.Snapshot{{ID: "0123abcd", Host: filepath.Base(repo.URL), Time: time.Now()}}, nil
 }
 
 func (e *backupEngine) Restore(ctx context.Context, _ engine.RestoreRequest) error {

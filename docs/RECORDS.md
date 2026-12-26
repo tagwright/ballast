@@ -177,8 +177,8 @@ Field by field (see the schema for exact types and the null rules):
 - `snapshot_requested` is the `--snapshot` argument as given (`latest` or an
   id). `latest` is the newest snapshot of what the mode restores: the files of
   the service for `files` and `container`, and a stream for `stream-restore`. A
-  repository that has none of that kind gives `snapshot_missing`. An id is taken
-  as given. `snapshot_id` and `snapshot_time` are the snapshot actually resolved and
+  repository that has none of that kind gives `snapshot_missing`. So does one that
+  only has snapshots of other services. An id is taken as given. `snapshot_id` and `snapshot_time` are the snapshot actually resolved and
   restored, `null` only when none could be resolved (`snapshot_missing`).
 - `mode` is the one closed enum on this seam: `files`, `container`, or
   `stream-restore`.
@@ -239,10 +239,10 @@ Field by field (see the schema for exact types and the null rules):
 the path the backup saved it under. A volume that `ballast.volumes.exclude` or
 `discover_exclude` leaves out of the backup is empty in the test, as it would be
 after a real restore. `restored.items` then has only the other volumes, and
-`dataset` names the empty ones: `<service> (volumes: /data; left out of the backup by
-label, empty in this test: /cache)`. It says the same for `discover_exclude`. Both are
-read when the verify runs, so an older snapshot can have the data of such a volume. A
-pass covers only what `restored.items` lists.
+`dataset` names the empty ones: `<service> (volumes: /data; left out of the backup on
+purpose, empty in this test: /cache)`. Both settings are read when the verify runs, so
+an older snapshot can have the data of such a volume. A pass covers only what
+`restored.items` lists.
 
 A bind mount is not part of a container-mode test, also when it is backed up, and the
 record does not name it.

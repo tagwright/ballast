@@ -30,7 +30,7 @@ func TestVerifyLooksBehindASymlinkedMount(t *testing.T) {
 	}
 	argv := filepath.Join(dir, "argv")
 	script := "#!/bin/sh\necho \"$*\" >> '" + argv + "'\n" +
-		`case "$1" in snapshots) echo '[{"id":"0123abcd","time":"2026-01-01T00:00:00Z"}]';; esac` + "\n"
+		`case "$1" in snapshots) echo '[{"id":"0123abcd","hostname":"app","time":"2026-01-01T00:00:00Z"}]';; esac` + "\n"
 	config := fmt.Sprintf("destinations:\n  local: {url: /repos}\ndefault_destination: local\nstate_dir: %s\nhost_roots:\n  /srv: %s\n  /mnt/disk: %s\n",
 		filepath.Join(dir, "state"), filepath.Join(dir, "srv"), filepath.Join(dir, "disk"))
 	testscript.Write(t, filepath.Join(dir, "bin/restic"), script)

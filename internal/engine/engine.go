@@ -230,6 +230,21 @@ func (s Snapshot) Kind() string {
 	return ""
 }
 
+// SavedFor splits the snapshots of a repository: those that were saved for service,
+// and the sorted names of the others. ballast saves each one under the name of its
+// service, and services can share a repository.
+func SavedFor(snaps []Snapshot, service string) (own []Snapshot, others []string) {
+	for _, s := range snaps {
+		if s.Host == service {
+			own = append(own, s)
+		} else {
+			others = append(others, s.Host)
+		}
+	}
+	slices.Sort(others)
+	return own, slices.Compact(others)
+}
+
 // Latest returns the newest snapshot of a kind that is accepts, see
 // Snapshot.Kind. Only when no snapshot says its kind is it the newest of all.
 func Latest(snaps []Snapshot, is func(kind string) bool) (latest Snapshot, ok bool) {

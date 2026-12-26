@@ -151,7 +151,7 @@ func TestFilesModePass(t *testing.T) {
 	stageManifest(t, stateDir, "photos", "6ddbafdc", files)
 
 	eng := &fakeEngine{
-		snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}},
+		snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "photos", Time: baseTime.Add(-time.Hour)}},
 		files: files,
 	}
 	rt := &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "photos"}}
@@ -180,7 +180,7 @@ func TestFilesModeManifestMismatch(t *testing.T) {
 
 	// The engine restores different bytes than the manifest recorded.
 	eng := &fakeEngine{
-		snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}},
+		snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "photos", Time: baseTime.Add(-time.Hour)}},
 		files: map[string][]byte{filepath.Join(src, "a.txt"): []byte("CORRUPT")},
 	}
 	rt := &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "photos"}}
@@ -206,7 +206,7 @@ func filesFixture(t *testing.T, v discovery.VerifySpec) (*discovery.BackupSpec, 
 	v.Mode = discovery.VerifyModeFiles
 	spec := baseSpec("svc", v)
 	spec.Paths = []string{filepath.Dir(file)}
-	eng := &fakeEngine{snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}}, files: files}
+	eng := &fakeEngine{snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "svc", Time: baseTime.Add(-time.Hour)}}, files: files}
 	return spec, baseDeps(eng, &fakeRuntime{}, stateDir)
 }
 
@@ -218,7 +218,7 @@ func TestFilesModeEmptyManifest(t *testing.T) {
 		spec := baseSpec("svc", discovery.VerifySpec{Mode: discovery.VerifyModeFiles})
 		spec.Paths = []string{"/srv"}
 		v := mustRun(t, spec, runtime.Container{}, baseDeps(&fakeEngine{
-			snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime}}, files: files}, &fakeRuntime{}, stateDir))
+			snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "svc", Time: baseTime}}, files: files}, &fakeRuntime{}, stateDir))
 		if v.Result != "inconclusive" || deref(v.ReasonCode) != "other" || !strings.Contains(deref(v.Reason), "has no entry") {
 			t.Errorf("%s: result=%s code=%s reason=%q, want inconclusive, other", name, v.Result, deref(v.ReasonCode), deref(v.Reason))
 		}
@@ -384,7 +384,7 @@ func TestPathsAreThoseOfTheSnapshot(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir := t.TempDir()
-			eng := &fakeEngine{snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime, Paths: tc.snap}}, files: map[string][]byte{}}
+			eng := &fakeEngine{snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "svc", Time: baseTime, Paths: tc.snap}}, files: map[string][]byte{}}
 			var entries []manifest.Entry
 			for _, f := range tc.files {
 				eng.files[f] = []byte("one")
@@ -443,7 +443,7 @@ func streamSpec(service string) *discovery.BackupSpec {
 
 func streamEngine() *fakeEngine {
 	return &fakeEngine{
-		snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}},
+		snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "app-db", Time: baseTime.Add(-time.Hour)}},
 		files: map[string][]byte{"/db.sql": []byte("-- dump\nINSERT ...\n")},
 	}
 }
@@ -680,7 +680,7 @@ func TestContainerModePass(t *testing.T) {
 	stateDir := t.TempDir()
 	const dataDir = "/var/lib/docker/volumes/appdata/_data"
 	eng := &fakeEngine{
-		snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}},
+		snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "app-db", Time: baseTime.Add(-time.Hour)}},
 		files: map[string][]byte{dataDir + "/PG_VERSION": []byte("16\n")},
 	}
 	c := runtime.Container{
@@ -760,7 +760,7 @@ func TestContainerModeVolumes(t *testing.T) {
 	files := map[string][]byte{seenData + "/a": []byte("a"), seenData + "/sub/b": []byte("b"), seenMedia + "/c": []byte("c")}
 	dump := map[string][]byte{"/db.sql": []byte("dump")}
 	snap := func(id string, hour int, tags ...string) engine.Snapshot {
-		return engine.Snapshot{ID: id, Time: baseTime.Add(time.Duration(hour) * time.Hour), Tags: tags}
+		return engine.Snapshot{ID: id, Host: "app-db", Time: baseTime.Add(time.Duration(hour) * time.Hour), Tags: tags}
 	}
 	fs, stream := snap("f5f5f5f5", 1, "ballast", "service=db", "fs"), snap("d0d0d0d0", 2, "ballast", "service=db", "stream=db")
 
@@ -786,7 +786,7 @@ func TestContainerModeVolumes(t *testing.T) {
 			volumes: []map[string]string{{"a": "a", "sub/": "", "sub/b": "b"}, {"c": "c"}}},
 		{name: "the user has a tag that reads like a kind", snaps: []engine.Snapshot{fs, snap("d0d0d0d0", 2, "fs", "ballast", "stream=db")}, id: "f5f5f5f5", result: "pass", files: 3},
 		{name: "only dumps", snaps: []engine.Snapshot{stream}, result: "inconclusive", code: "snapshot_missing",
-			reason: "no snapshot in the repository holds the files of the service, which mode container restores"},
+			reason: "no snapshot of the service in the repository holds its files, which mode container restores"},
 		{name: "no snapshot says its kind", snaps: []engine.Snapshot{snap("01d01d01", 1), snap("f5f5f5f5", 2)}, id: "f5f5f5f5", result: "pass", files: 3},
 		{name: "a dump asked for by its id", snaps: []engine.Snapshot{fs, stream}, ask: "d0d0", id: "d0d0d0d0", result: "inconclusive", code: "other",
 			reason: "volume data for /data is not in snapshot d0d0d0d0: it has nothing at " + seenData, pulled: true},
@@ -942,7 +942,7 @@ func TestContainerModeVolumeLeftOut(t *testing.T) {
 				return
 			}
 			const dest = "/var/lib/postgresql/data"
-			if v.Result != "pass" || !slices.Equal(v.Restored.Items, []string{dest}) || v.Dataset != fixture.Service+" (volumes: "+dest+"; left out of the backup by label, empty in this test: /cache)" {
+			if v.Result != "pass" || !slices.Equal(v.Restored.Items, []string{dest}) || v.Dataset != fixture.Service+" (volumes: "+dest+"; left out of the backup on purpose, empty in this test: /cache)" {
 				t.Errorf("result=%s %s, items=%v, dataset=%q, want a pass on %s with /cache named as empty", v.Result, deref(v.Reason), v.Restored.Items, v.Dataset, dest)
 			}
 			if !slices.Equal(rt.mounted, []string{"/cache", dest}) {
@@ -976,18 +976,25 @@ func TestLatestIsOfTheKindTheModeRestores(t *testing.T) {
 	}
 	for name, tc := range map[string]struct {
 		mode    func(*testing.T) (*discovery.BackupSpec, Deps)
-		kinds   string // of the snapshots, oldest first, behind a tag of the user's own and a plus
+		kinds   string // of the snapshots, oldest first, behind a tag of the user's own and a plus, before an at sign and another service
 		want    string // the id of the one it takes, which is its place
 		missing string
 	}{
 		"files, then a dump":                  {files, "fs stream=db", "0", ""},
 		"files, a dump, files":                {files, "fs stream=db fs", "2", ""},
-		"dumps alone, for files":              {files, "stream=db stream=x", "", "no snapshot in the repository holds the files of the service, which mode files restores"},
+		"dumps alone, for files":              {files, "stream=db stream=x", "", "no snapshot of the service in the repository holds its files, which mode files restores"},
 		"a dump, then files, for a stream":    {stream, "stream=db fs", "0", ""},
 		"two dumps, for a stream":             {stream, "stream=db stream=x", "1", ""},
-		"files alone, for a stream":           {stream, "fs", "", "no snapshot in the repository holds a stream, which mode stream-restore restores"},
+		"files alone, for a stream":           {stream, "fs", "", "no snapshot of the service in the repository holds a stream, which mode stream-restore restores"},
 		"no kind at all, for a stream":        {stream, "other other", "1", ""},
 		"one with a kind and a newer without": {files, "fs other", "0", ""},
+
+		"another service is newer":                     {files, "fs fs@web", "0", ""},
+		"another service is newer, for a stream":       {stream, "stream=db stream=db@web", "0", ""},
+		"another service has a kind, this one has not": {files, "other fs@web", "0", ""},
+		"another service has the kind":                 {files, "stream=db fs@web", "", "no snapshot of the service in the repository holds its files, which mode files restores"},
+		"only other services":                          {files, "fs@web fs@db fs@web", "", `no snapshot in the repository was saved for service "svc", only for "db", "web"`},
+		"only another service, for a stream":           {stream, "stream=db@web", "", `no snapshot in the repository was saved for service "svc", only for "web"`},
 
 		"files with the user's tag of a dump":               {files, "stream=live+fs", "0", ""},
 		"files with the user's tag of a dump, for a stream": {stream, "stream=db stream=live+fs", "0", ""},
@@ -998,11 +1005,12 @@ func TestLatestIsOfTheKindTheModeRestores(t *testing.T) {
 			eng := d.Engine.(*fakeEngine)
 			eng.snaps = nil
 			for i, tag := range strings.Fields(tc.kinds) {
+				tag, host, _ := strings.Cut(tag, "@")
 				tags := []string{"ballast", tag}
 				if own, kind, ok := strings.Cut(tag, "+"); ok {
 					tags = []string{own, "ballast", kind}
 				}
-				eng.snaps = append(eng.snaps, engine.Snapshot{ID: fmt.Sprint(i), Time: baseTime.Add(time.Duration(i) * time.Hour), Tags: tags})
+				eng.snaps = append(eng.snaps, engine.Snapshot{ID: fmt.Sprint(i), Host: cmp.Or(host, spec.Service), Time: baseTime.Add(time.Duration(i) * time.Hour), Tags: tags})
 			}
 			slices.Reverse(eng.snaps)
 			v := mustRun(t, spec, runtime.Container{}, d)
@@ -1225,7 +1233,7 @@ func newPSC(t *testing.T, withManifest bool) *pscFixture {
 	}
 	f := &pscFixture{
 		eng: &fakeEngine{
-			snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}},
+			snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "psc", Time: baseTime.Add(-time.Hour)}},
 			files: files,
 		},
 		rt:       &fakeRuntime{container: runtime.Container{ID: "abc123def456", Name: "psc"}},
@@ -1847,7 +1855,7 @@ func TestPartialChainFromDiscovery(t *testing.T) {
 		t.Fatalf("Discover: %v", err)
 	}
 	eng := &fakeEngine{
-		snaps: []engine.Snapshot{{ID: "6ddbafdc", Time: baseTime.Add(-time.Hour)}},
+		snaps: []engine.Snapshot{{ID: "6ddbafdc", Host: "psc", Time: baseTime.Add(-time.Hour)}},
 		files: map[string][]byte{
 			"/host/srv/backups/2026-12-23/psc-db.dump": []byte("old"),
 			"/host/srv/backups/2026-12-24/psc-db.dump": []byte("new"),
