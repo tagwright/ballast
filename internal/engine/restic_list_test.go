@@ -58,7 +58,7 @@ func TestResticListParsesLsJSON(t *testing.T) {
 		t.Errorf("List = %+v, want %+v", got, want)
 	}
 	args, _ := os.ReadFile(argsFile)
-	if want := "ls\n--json\n6ddbafdc\n/b\n"; string(args) != want {
+	if want := "ls\n--no-lock\n--json\n6ddbafdc\n/b\n"; string(args) != want {
 		t.Errorf("restic argv = %q, want %q", args, want)
 	}
 }
@@ -97,7 +97,7 @@ func TestResticListWholeSnapshot(t *testing.T) {
 			t.Errorf("%s: List = %v, want an error: %q", tc.name, err, tc.wantErr)
 		}
 		args, _ := os.ReadFile(argsFile)
-		if want := "ls\n--json\n6ddbafdc\n"; string(args) != want {
+		if want := "ls\n--no-lock\n--json\n6ddbafdc\n"; string(args) != want {
 			t.Errorf("%s: restic argv = %q, want %q", tc.name, args, want)
 		}
 	}

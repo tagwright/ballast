@@ -430,12 +430,14 @@ type resticLsLine struct {
 
 // List passes on the nodes `restic ls --json` prints for dir in snapshotID, which
 // reads tree metadata only. That includes dir itself, so the caller keeps the
-// direct children.
+// direct children. It takes no lock and waits for none, because ballast lists a
+// snapshot while a container is stopped. What it reads is safe without one: a
+// prune removes nothing that a snapshot in the repository needs.
 func (r *Restic) List(ctx context.Context, repo Repo, snapshotID, dir string, each func(Node)) error {
 	if snapshotID == "" {
 		snapshotID = "latest"
 	}
-	args := []string{"ls", "--json", snapshotID}
+	args := []string{"ls", "--no-lock", "--json", snapshotID}
 	if dir != "" {
 		args = append(args, dir)
 	}

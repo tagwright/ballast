@@ -358,7 +358,8 @@ func TestRealResticLockForeignFreshLockSurvives(t *testing.T) {
 }
 
 // A command that runs into a lock held by a live process waits for it and
-// then succeeds, instead of failing the run.
+// then succeeds, instead of failing the run. The listing of a snapshot does not
+// wait: the backup that asks for it can have a container stopped.
 func TestRealResticLockWaitsForLiveLock(t *testing.T) {
 	l := newLockRepo(t)
 
@@ -366,6 +367,9 @@ func TestRealResticLockWaitsForLiveLock(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	data := filepath.Join(t.TempDir(), "data")
+	randomFiles(t, data, 1, 1)
+	id := l.backupDir(data)
 	// restic key passwd holds the exclusive lock while it waits to read the new
 	// password from the fifo.
 	holder := exec.Command("restic", "key", "passwd", "--new-password-file", fifo)
@@ -379,6 +383,14 @@ func TestRealResticLockWaitsForLiveLock(t *testing.T) {
 		time.Sleep(time.Until(released))
 		_ = os.WriteFile(fifo, []byte(lockItestPassword), 0o600)
 	}()
+
+	nodes := 0
+	if err := l.r.List(context.Background(), l.repo, id, "", func(Node) { nodes++ }); err != nil || nodes == 0 {
+		t.Errorf("List while another command held the lock: %d nodes, %v", nodes, err)
+	}
+	if !time.Now().Before(released) {
+		t.Error("List waited for the lock")
+	}
 
 	if _, err := l.r.Snapshots(context.Background(), l.repo); err != nil {
 		t.Fatalf("Snapshots while another command held the lock: %v", err)

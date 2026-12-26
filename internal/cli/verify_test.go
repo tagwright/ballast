@@ -68,7 +68,7 @@ func TestVerifyLooksBehindASymlinkedMount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("no restic command ran, and the verify ended with %v", runErr)
 	}
-	if want := "ls --json 0123abcd " + filepath.Join(dir, "disk/photos") + "\n"; !strings.Contains(string(b), want) {
+	if want := "ls --no-lock --json 0123abcd " + filepath.Join(dir, "disk/photos") + "\n"; !strings.Contains(string(b), want) {
 		t.Errorf("restic ran\n%swant %s", b, want)
 	}
 }
