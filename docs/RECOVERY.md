@@ -151,8 +151,9 @@ everything on that repository until it is cleared.
 Ballast clears such a lock by itself, and only when it has to. When one of its
 restic commands exits 11, Ballast runs a plain `restic unlock` once, then runs
 the same command once more and waits up to two minutes for the lock. If the
-repository is still locked, the run fails with restic's own error. A command
-that finds no lock runs once, as before.
+repository is still locked, the run fails with restic's own error. An integrity
+check is recorded as `inconclusive` then, and its reason says the repository is
+locked. A command that finds no lock runs once, as before.
 
 A plain `restic unlock` removes only locks restic itself calls stale: a lock
 more than 30 minutes old, or a lock made on the same host name by a process that

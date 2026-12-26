@@ -211,7 +211,8 @@ Field by field (see the schema for exact types and the null rules):
   non-pass carries both. `inconclusive` (its codes: `probe_timeout`,
   `restore_failed`, `restore_timeout`, `snapshot_missing`, `image_unavailable`,
   `scratch_unavailable`, `runtime_unavailable`, `cancelled`, `other`) is never
-  a pass anywhere downstream.
+  a pass anywhere downstream. Its `reason` names what the verify was doing and
+  the cause, such as the time limit it hit or a locked repository.
 - `expect` is matched against the first 1 MiB of the probe's stdout. When the
   probe printed more and nothing in that part matched, the verify is
   `inconclusive` with `other`, because the match can be in the rest. A regular
@@ -355,11 +356,43 @@ Field by field (see the schema for exact types and the null rules):
 - `started_at`, `finished_at`, `duration_ms` time the check.
 - `result` is `pass`, `fail`, or `inconclusive`. `reason_code` is a closed
   classification (`check_errors`, `repo_unreachable`, `cancelled`, `other`) and
-  `reason` its bounded human text (the restic error, capped at 4096 bytes): a
-  pass carries neither, a non-pass carries both. A check that the engine reports
-  errors on is a `fail` with `check_errors`; a cancelled check (parent context)
-  is `inconclusive` with `cancelled`, its verdict not known rather than proven
-  bad.
+  `reason` its human text, capped at 4096 bytes: a pass carries neither, a
+  non-pass carries both. `reason` opens with the cause in plain words, and
+  restic's own message follows.
+
+| What happened | `result` | `reason_code` | `reason` opens with |
+|---|---|---|---|
+| restic found no errors | `pass` | `null` | |
+| restic reported errors | `fail` | `check_errors` | restic reported errors |
+| The check was cancelled | `inconclusive` | `cancelled` | the check was cancelled before it finished |
+| The check hit a time limit | `inconclusive` | `cancelled` | the check ran out of time after (the limit) |
+| The repository is locked (restic exit 11) | `inconclusive` | `other` | the repository is locked by another process, and stayed locked for 2m |
+| There is no repository (exit 10) | `inconclusive` | `repo_unreachable` | there is no repository at this location |
+| The password is refused (exit 12) | `inconclusive` | `repo_unreachable` | the repository refused the password |
+| restic was killed, for example for lack of memory | `inconclusive` | `other` | restic was killed before it finished |
+| restic crashed (exit 2) | `inconclusive` | `other` | restic crashed before it finished |
+| restic did not start | `inconclusive` | `other` | restic could not be started |
+
+An `inconclusive` check says nothing about the state of the repository. It is
+neither a pass nor proof of damage. restic's answers set some limits:
+
+- Any exit code that is not in the table is a `fail`. A backend that cannot be
+  reached, a login the backend refuses and a damaged lock file are `check_errors`
+  too, because restic exits 1 for them as it does for damage. The `reason` has
+  what restic said.
+- When restic has named a damaged pack, tree or snapshot and the check is then cut
+  off, the record is a `fail`. What restic names after it was told to stop does
+  not count.
+- A repository that lost its `config` file reads as "no repository", and one that
+  lost all of its key files reads as a refused password, because restic gives the
+  same answer. Look into an `inconclusive` check of a repository that worked
+  before.
+
+The daemon sends an Error alert with the same `reason` for every scheduled check
+that is not a pass. Its title says "integrity check failed" for a `fail` and
+"integrity check did not finish" for an `inconclusive` one. A check that the
+daemon's own stop cut off sends no alert. Its record is `inconclusive` with
+`cancelled`.
 
 The check result is reflected in the CLI exit status (0 for pass, non-zero for
 fail or inconclusive), the same as verify.
