@@ -18,6 +18,13 @@ state, no database, no file Ballast wrote anywhere, is needed. If you have
 the master and you know what the service was called, you can always get back
 in.
 
+There is one exception. A service with a `ballast.password-secret` label does
+not use the master key. Its repository opens only with the value of the secret
+the label names. For such a service, the master key and the name are not
+enough, and nothing can derive the password. Back up that secret off the host,
+as you do the master key, and write down which service uses it. The label is
+gone when the container is.
+
 ## Generating the master
 
 Generate the master with:
@@ -87,6 +94,11 @@ It needs only the master secret, resolved the same way the daemon resolves
 it, and works with no Docker socket and no running container, which is
 exactly the situation a disaster-recovery run is usually in.
 
+For a service with `ballast.password-secret`, this is not the password of its
+repository. `ballast key` warns about it on stderr when it can still see the
+service's container. Once the container is gone it cannot know, so check your
+compose file. The password is then the value of the secret the label names.
+
 Use the printed password with restic directly:
 
 ```
@@ -112,26 +124,50 @@ ballast snapshots <service>
 ballast restore <service> --target /path/to/restore/into
 ```
 
-Both commands resolve the repository the same way: if `<service>`'s
-container is currently discoverable via its `ballast.*` labels, its own spec
-builds the repository, exactly as a scheduled backup would. That is the
+Both commands resolve the repository the same way: the `ballast.*` labels of
+`<service>`'s container name it, exactly as for a scheduled backup. That is the
 common case: the container that owns the repository is just stopped or
 misbehaving, not gone.
 
 For the actual disaster-recovery case, where the container (and its labels)
-no longer exist at all, both commands fall back to explicit flags instead of
-failing:
+no longer exist at all, name the repository with flags:
 
 ```
-ballast snapshots <service> --destination <name> [--repo-path <path>]
-ballast restore <service> --destination <name> [--repo-path <path>] --target /path/to/restore/into
+ballast snapshots <service> --destination <name> [--repo-path <path>] [--password-secret <secret name>]
+ballast restore <service> --destination <name> [--repo-path <path>] [--password-secret <secret name>] --target /path/to/restore/into
 ```
 
-`--destination` names a destination from `ballast.yml` directly (what
-`ballast.repo` would otherwise have selected); `--repo-path` overrides the
-sub-path within it if it differs from the service name. `ballast restore`
-also takes `--snapshot <id>` (default `latest`) and repeatable `--include
-<pattern>` to restore a subset of paths.
+- `--destination` names a destination from `ballast.yml` (what `ballast.repo`
+  would otherwise have selected).
+- `--repo-path` is the sub-path within it. The default is the service name.
+- `--password-secret` names the secret that holds the repository password, for a
+  service that had `ballast.password-secret`. It takes the name of the secret and
+  never the password.
+
+A flag also counts while the container exists, so you can restore from another
+copy than the one the labels name. Each flag replaces only its own label. The
+rest still comes from the labels, `ballast.password-secret` included. stderr says
+which repository is used when it is not the one of the labels.
+
+With `--destination`, a restore also goes on when Ballast cannot read the labels:
+no engine answers, a label is wrong, or two running containers have the name. A
+warning on stderr says so.
+
+### Choosing the snapshot
+
+A backup saves the files of a service as one snapshot, and each of its dumps
+(`ballast.stream.<id>.*`) as another. The TAGS column of `ballast snapshots`
+shows which is which: `fs` for the files, `stream=<id>` for a dump. `ballast
+restore` takes one of them with `--snapshot`:
+
+- `latest`, the default, is the newest snapshot of the files.
+- `stream=<id>` is the newest dump of that stream.
+- An ID is that snapshot, whatever it holds.
+
+So a service with files and a database dump needs two restores. When the
+repository holds dumps only, `latest` restores the newest one, and stderr says
+which it is and what else there is. Repeat `--include <pattern>` to restore a
+subset of paths.
 
 Only reach for the raw-restic recipe below when the `ballast` binary itself
 is unavailable, or the config it needs isn't recoverable, either of which
@@ -255,7 +291,8 @@ func derivedRepoPassword(master, service string) (string, error) {
 Both snippets take the master key's raw text (not base64-decoded) and a
 service name, and produce the same restic repository password `ballast key`
 would. This is the entire recovery story once the tool itself is gone: the
-master key, the service name, and this recipe.
+master key, the service name, and this recipe. For a service with
+`ballast.password-secret` it is the value of that secret instead.
 
 ## See also
 

@@ -37,7 +37,7 @@ across container recreation, which is what lets a fleet view join a host's
 records over time. `ballast identity` prints it (generating it on first run).
 A corrupt or unreadable `host_id` file is an error, never silently replaced,
 so a host's identity cannot drift out from under the records already keyed on
-it. Without an identity the daemon writes no records and runs no scheduled
+it. Only an empty file is replaced, because it never held one. Without an identity the daemon writes no records and runs no scheduled
 verifies. Backups go on, and an Error alert says so when the daemon starts.
 
 ## What a record contains
@@ -421,6 +421,11 @@ drives, so the inventory matches what Ballast would actually back up and verify:
 a service appears only when its container is currently discoverable with
 `ballast.enable=true` (or the `tagwright.backup.*` alias), and every field is the
 daemon's own resolved view, never a re-read of raw labels.
+
+A service whose labels do not work is not backed up, so it is not in the
+document, and stderr names it and the label. When two running containers have one
+service name, both are in it and stderr says so. The exit status is 0 in both
+cases.
 
 Field by field:
 

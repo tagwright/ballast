@@ -103,7 +103,8 @@ safe to parse without exposing a secret.
 - **Recovering a password needs only the master and the name.** `ballast key
   <service>` prints a repository password and nothing else, with no Docker socket
   and no running container required, which is the situation a disaster recovery
-  is usually in. [RECOVERY.md](RECOVERY.md) walks the full path, including the
+  is usually in. A service with `ballast.password-secret` is the exception: only
+  the value of its own secret opens its repository. [RECOVERY.md](RECOVERY.md) walks the full path, including the
   by-hand derivation for when the binary itself is unavailable.
 
 ## Reporting a vulnerability

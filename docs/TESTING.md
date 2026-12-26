@@ -113,7 +113,8 @@ Three layers, in increasing order of how much they actually prove:
    - `run-dupe.sh`: two containers resolving to the same service name via
      `ballast.name`, proving `internal/daemon/registry.go`'s duplicate-
      service-name rejection live: the daemon logs the rejection of the
-     second container, keeps running (no crash), and the latest snapshot
+     second container, keeps running (no crash), `ballast restore` by that
+     name alone is an error that lists both, and the latest snapshot
      after another full schedule round still only ever contains the first
      container's data, not a silent double-backup.
    - `run-alias.sh`: a service labeled entirely under `tagwright.backup.*`
@@ -301,6 +302,11 @@ Categories, precisely:
 | Catching up never costs a backup | **Unit-tested (daemon entry point, stand-in runtime)** | `TestRun_BadListDropsNothing` (a list that fails, is cut short or is empty), `TestRun_OwnStopKeepsTheService` (the container `ballast.stop` has down for a running backup keeps its registration, whenever the stream breaks), `TestRun_ReconcileKeepsTheSchedule` (an `@every` count goes on, and no alert is repeated). |
 | Two containers with one service name | **Unit-tested (daemon entry point, stand-in runtime)** | `TestRun_RunningContainerHasTheName` (the running one has the name whatever the order, and one that was refused takes over at once when the holder stops or is removed, unless it is down), `TestRun_OwnStopKeepsTheName` (the stop for a backup never hands the name over), `TestRun_HolderThatStaysDownLosesTheName` (it does when the container is still down as the backup ends). **Not proven**: a `ballast backup` run by hand, whose stop the daemon cannot tell from any other. |
 | Two containers with one service name | **Unit-tested + Integration-proven (rejection)** | `TestRun_RunningContainerHasTheName`: the running one is backed up, whichever is listed or started first, and `docker compose run` containers never are. `run-dupe.sh` proves the rejection when both run. |
+| Commands: one container for a service name | **Unit-tested (real binary, stand-in engine socket and restic)** | `internal/cli/commands_test.go`: `TestOneContainerForAName` (`backup`, `check`, `verify`, `snapshots` and `restore` each pick the running one, never a one-off, and refuse two), `TestBadLabelIsNamed`, `TestInventoryOfASharedName`. `run-dupe.sh` has the refusal live (first run pending). |
+| Commands: the repository and the snapshot a restore takes | **Unit-tested (real binary, stand-in engine socket and restic)** | `TestFlagsNameTheRepository` (each flag against the labels, down to the password restic gets), `TestDestinationWorksWithoutTheLabels` (two containers with the name, no socket), `TestFlagsThatCannotTakeEffect`, `TestPasswordSecretIsNotRepeated`, `TestRestoreChoosesTheKind`. **Not proven**: these against a real restic in CI. `run-stream.sh` restores a service with dumps only. |
+| `ballast snapshots` and `ballast key` when something is missing | **Unit-tested (real binary, stand-in engine socket and restic)** | `TestSnapshotsListsWhatItCan`, `TestKeyWarnsAboutAPasswordSecret` (also with no socket), `TestKeyWithAnEngineThatHangs`. |
+| An unknown config key, and a config file that is not there | **Unit-tested (daemon entry point, real binary)** | `TestLoadWarnsAboutUnknownKeys`, `TestLoadWarnsAboutAMissingFile`, `TestLoadWithoutWarnings` (the example config has none), `TestRun_ConfigWarnings` (one Warning, and every backup goes on), `TestConfigWarningsOnTheCommandLine`. |
+| The host identity file | **Unit-tested (real processes)** | `TestLoadOrCreateOnAFullDisk` (a write that fails leaves no file), `TestLoadOrCreateReplacesOnlyAnEmptyFile`, `TestLoadOrCreateRace`. **Not proven**: a file system without hard links, and a power loss. |
 | Alerts about labels and mounts | **Unit-tested (daemon entry point)** | `TestRun_LabelAlerts` (each problem at its level, and the cases that stay silent), `TestRun_BadScheduleFallsBack` (each schedule that can be wrong: the work goes on, on the fallback), `TestRun_ScheduleWithNoNextRun`. |
 | A scheduled verify that does not pass | **Unit-tested (daemon entry point, stand-in engine)** | `TestRun_ScheduledVerifyAlerts`: a fail, an inconclusive and every way it can end without a record is one Error with the reason, a pass, a muted service and a verify that the daemon's stop cut off send nothing. `TestRun_StopDuringTheTeardown`: a fail that was there before the stop is still an Error, and a channel that never answers does not hold up the stop. What the probe printed is in the record, and not in the alert or the log. `TestRun_NoHostIdentity`: one Error at start when no scheduled verify can run. |
 | An alert channel that is slow, or does not answer | **Unit-tested** | `TestRun_SlowChannelDoesNotHoldTheWatch`, `TestRun_StopWithAlertsStillQueued` (what is not delivered when the daemon stops is in the log). |
@@ -427,9 +433,7 @@ supposed to be rejected at discovery (`internal/discovery/discovery.go`'s
 backup <service>` reported a generic "service ... not found" instead of that
 error. `discovery.Discover`'s own doc comment promises a validation error is
 "surfaced to the caller so it can alert", and every CLI call site that looks
-up a single service by name (`internal/cli/backup.go`'s service loop,
-`internal/cli/deps.go`'s `discoverService`, used by `snapshots`/`restore`'s
-disaster-recovery fallback) matches a container by `BackupSpec.Service`
+up a single service by name (`internal/cli/deps.go`) matches a container by `BackupSpec.Service`
 *before* checking the error, expecting `Discover` to hand back a non-nil
 spec alongside a non-nil `validate()` error. `Discover`'s final branch
 returned a `nil` spec instead, so those call sites' `if s == nil { continue

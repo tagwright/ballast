@@ -60,6 +60,9 @@ services:
     # Time for a running restic to remove its lock when the container stops.
     # Docker's default of 10s can cut it short.
     stop_grace_period: 2m
+    environment:
+      # Lets `docker compose exec ballast ballast <command>` find the same config.
+      BALLAST_CONFIG: /etc/ballast/ballast.yml
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
       - /var/lib/docker/volumes:/var/lib/docker/volumes:ro
@@ -115,11 +118,19 @@ services:
     # Time for a running restic to remove its lock when the container stops.
     # Docker's default of 10s can cut it short.
     stop_grace_period: 2m
+    environment:
+      # Lets `podman compose exec ballast ballast <command>` find the same config.
+      BALLAST_CONFIG: /etc/ballast/ballast.yml
     volumes:
       - /run/podman/podman.sock:/run/podman/podman.sock:ro
       - ./ballast.yml:/etc/ballast/ballast.yml:ro
       - /run/ballast/secrets:/run/ballast/secrets:ro
+      # State must outlive container recreation, as in the Docker example.
+      - ballast-state:/var/lib/ballast
     command: ["daemon", "--config", "/etc/ballast/ballast.yml"]
+
+volumes:
+  ballast-state:
 ```
 
 ```yaml
@@ -191,11 +202,15 @@ notification):
 ballast backup silverbullet
 ```
 
-If the service isn't found, the error tells you why: either no running
-container currently has `ballast.enable=true` under that name, or discovery
-found it but rejected it (a bad label value, a prefix conflict between
-`ballast.*` and `tagwright.backup.*`, or a primitive like `stop` or a stream
-used without its global gate). Fix what it names and try again.
+The commands on this page run inside the Ballast container, as in
+`docker compose exec ballast ballast backup silverbullet`.
+
+If the service isn't found, the error tells you why: either no container has
+`ballast.enable=true` under that name, or discovery found it but rejected it (a
+bad label value, a prefix conflict between `ballast.*` and `tagwright.backup.*`,
+or a primitive like `stop` or a stream used without its global gate). Two running
+containers with one service name are an error too, and it lists both. Fix what it
+names and try again.
 
 Then confirm the snapshot landed:
 

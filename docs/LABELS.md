@@ -50,10 +50,18 @@ container starts, and once when the daemon itself starts:
 `ballast.notify.suppress` does not mute these. Use `ballast.volumes.exclude` to
 leave out a mount on purpose, and the alert about it goes too.
 
+A key in `ballast.yml` that Ballast does not know, and a config file that is
+named but does not exist, are one **Warning** when the daemon starts. Backups go
+on without what an unknown key asks for. Without the file there are no
+destinations, so every backup fails until it is there. The commands warn on
+stderr too.
+
 If two containers have the same service name, the one that is running is backed
 up. If both run, the first one keeps the name. When it stops or is removed, the
-other one is backed up instead, as long as it is running. Containers made by `docker compose run` carry the labels of their service
-and are always left out.
+other one is backed up instead, as long as it is running. Containers made by
+`docker compose run` carry the labels of their service and are always left out.
+The commands pick a container in the same way, except that two running ones with
+the name are an error that lists them.
 
 You can mix the two prefixes on the same service, but not on the same key:
 setting both `ballast.repo` and `tagwright.backup.repo` to the *same* value
@@ -69,7 +77,7 @@ precedence between the two.
 | `name` | string | compose service name, else container name | Pins the identity used for service naming, repository path, and the master-key-derived repo password. Set this before renaming a service if you want to keep its backup history; see [docs/RECOVERY.md](RECOVERY.md). A single name: it may not contain `/` or `\`, and may not be `.` or `..`. |
 | `repo` | string | `default_destination` from `ballast.yml` | Selects a destination by name from the `destinations` map in `ballast.yml`. |
 | `repo.path` | string | resolved service name | Sub-path within the destination's repository namespace. `/` is allowed inside it, but a `..` segment is rejected. |
-| `password-secret` | string (secret name) | unset | Names a secret holding this service's repository password directly, bypassing master-key derivation. A single name, with the same rule as `name`. |
+| `password-secret` | string (secret name) | unset | Names a secret holding this service's repository password directly, bypassing master-key derivation. A single name, with the same rule as `name`. The master key does not open such a repository, so back the secret up off the host. See [RECOVERY.md](RECOVERY.md#how-repository-passwords-are-derived). |
 | `volumes` | CSV of tokens, or `none` | all eligible mounts | Restricts filesystem discovery to the listed mounts. A bare token matches a named volume's name; a token starting with `/` matches a mount's container-side destination. `none` disables filesystem backup for this service entirely (streams and hooks still run). |
 | `volumes.exclude` | CSV of tokens | none excluded | Same token grammar as `volumes`, but drops matches instead of selecting them. Applied after `volumes` narrows the set. |
 | `exclude` | CSV of restic glob patterns | none | Paths to exclude from the backup. Mutually exclusive with `exclude.<n>`; setting both is a validation error. |
