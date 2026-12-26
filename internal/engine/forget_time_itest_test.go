@@ -53,7 +53,7 @@ func seedSnapshot(t *testing.T, repoDir, dataDir string, at time.Time, tag strin
 
 	// restic's --time flag parses a fixed "2006-01-02 15:04:05" layout (no
 	// "T" separator, no zone offset) as a LOCAL time; TZ=UTC below pins that
-	// interpretation (and Forget's own daily-bucket evaluation, which also
+	// interpretation (and restic's own daily-bucket evaluation, which also
 	// runs in local time) to UTC, matching the UTC clock this test's times
 	// are all computed in.
 	restic := at.Format("2006-01-02 15:04:05")
@@ -122,11 +122,11 @@ func TestForgetKeepDailyTimeBased(t *testing.T) {
 	requireRestic(t)
 
 	// Pin every restic subprocess's day-bucket evaluation to UTC (both the
-	// seeded --time backups above and Forget's own daily-bucket evaluation
+	// seeded --time backups above and restic's own daily-bucket evaluation
 	// below run in whatever the child process's local time zone is), so it
 	// matches the UTC clock this test's synthetic times are computed in
 	// regardless of the host or container's actual configured zone. This
-	// also reaches engine.Restic.run's childEnv, which builds each Forget
+	// also reaches engine.Restic.run's childEnv, which builds each forget
 	// subprocess's environment from this test process's own os.Environ().
 	t.Setenv("TZ", "UTC")
 

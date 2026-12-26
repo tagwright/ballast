@@ -20,7 +20,7 @@ each proving a different path:
   network, a throwaway SeaweedFS S3 server and bucket, a labeled service backed
   up to it, confirming objects land in the bucket and the restore
   byte-matches.
-- **`run-retention.sh`** — retention (`Forget`), prune, and check: a
+- **`run-retention.sh`** — retention, prune, and check: a
   `ballast.retention.last=3` labeled service backed up five times, asserting
   the exact surviving snapshot set (not just a count); a real daemon with
   short prune/check schedules, confirmed clean from its own logs; and a
@@ -96,7 +96,7 @@ each proving a different path:
   (build-tag `integration`) inside a throwaway `golang:1.26` + `restic`
   container, seeding a repository with snapshots at controlled synthetic
   times via `restic backup --time` and exercising the real
-  `engine.Restic.Forget` with a `keep-daily` policy — the one thing no
+  `engine.Restic.PlanForget` and `DeleteSnapshots` with a `keep-daily` policy — the one thing no
   elapsed-time itest can practically prove.
 
 - **`run-podman.sh`** — the Podman adapter (`pkg/runtime/podman.go`) against

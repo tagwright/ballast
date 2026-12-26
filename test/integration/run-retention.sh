@@ -10,7 +10,7 @@
 #
 # It builds the image, creates one throwaway labeled container with
 # ballast.retention.last=3, forces five separate "ballast backup" runs
-# (each one, per the real backup lifecycle, also runs Forget with that
+# (each one, per the real backup lifecycle, also runs retention with that
 # policy — see internal/orchestrator/backup.go's runBackupSteps), and
 # records the snapshot ID each run produces. Because keep-last=3 runs after
 # every single backup (not just once at the end), the surviving set after
@@ -140,7 +140,7 @@ all_snapshot_ids() {
   ballast snapshots "$SVC" | tail -n +2 | awk '{print $2}'
 }
 
-# --- five backups, each one also applying keep-last=3 via Forget ------------
+# --- five backups, each one also applying keep-last=3 -----------------------
 
 declare -a RECORDED
 for i in 1 2 3 4 5; do

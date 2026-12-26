@@ -3,7 +3,7 @@
 # Copyright (C) 2026 techgaud
 #
 # Ballast time-based retention (keep-daily) integration test: proves the
-# one piece of Forget's behavior run-retention.sh structurally cannot,
+# one piece of retention's behavior run-retention.sh structurally cannot,
 # because keep-daily/weekly/monthly/yearly bucket snapshots by real
 # calendar time, and Ballast has no way to backdate a snapshot's own
 # timestamp (nor should it) through its own CLI.
@@ -14,8 +14,8 @@
 # (build-tag "integration", so it never runs under a plain "go test ./...")
 # shells out directly to a real "restic backup --time" to seed a repository
 # with snapshots at controlled synthetic times, then calls the exact
-# production Forget code path (engine.Restic.Forget, precisely as
-# internal/orchestrator/backup.go's runBackupSteps calls it) and asserts
+# production code path (engine.Restic.PlanForget and DeleteSnapshots, as
+# applyRetention in internal/orchestrator/retention.go calls them) and asserts
 # the exact surviving snapshot set for RetentionPolicy{Daily: 3}.
 #
 # It runs that Go test inside a throwaway container (golang:1.26.12 plus a

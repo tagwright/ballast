@@ -391,7 +391,7 @@ Fixed in `internal/engine/restic.go` (`Backup` now parses the summary out of
 restic's stdout regardless of whether the invocation itself reported an
 error, so a real `SnapshotID` comes back alongside the error when restic
 wrote one anyway) and `internal/orchestrator/backup.go` (`runStreamBackup`
-uses that to delete the snapshot via the new `engine.Engine.DeleteSnapshot`
+uses that to delete the snapshot via `engine.Engine.DeleteSnapshots`
 before returning the dump's failure). See the commit history for the full
 explanation; `run-stream.sh`'s failure-path check now asserts zero snapshots
 land after a failed dump, and would catch a regression.
