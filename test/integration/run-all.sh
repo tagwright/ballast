@@ -4,13 +4,13 @@
 #
 # The live integration harness aggregator (tagwright Testing
 # Standard). Runs the core end-to-end path (run.sh) and every scenario script in
-# sequence against a live Docker socket, and fails on the first failure so one
-# CI run surfaces the break. This is the single entry point the self-hosted CI
+# sequence against a live Docker socket, and fails if any of them did, so one
+# CI run surfaces every break. This is the single entry point the self-hosted CI
 # leg (ci-selfhosted.yml) and the release gate (release.yml) both call, so "the
 # harness" means one thing in one place rather than a drifting list per caller.
 #
 # All scenarios here drive the SHIPPED image (ballast:itest, built by run.sh
-# and reused) against throwaway backends (MinIO for S3, a scratch sftp
+# and reused) against throwaway backends (SeaweedFS for S3, a scratch sftp
 # container, nested Podman): every one is socket-reachable, so every one is a
 # CI gate, not operator-run. The only operator-run, LAST-RUN-attested paths are
 # the permanent-exempt bucket (a real R2 bucket, real Vanta) named in

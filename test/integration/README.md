@@ -3,8 +3,8 @@
 Real end-to-end tests of Ballast against a live Docker socket: build the
 image, stand up throwaway labeled containers with known data, drive Ballast
 through real backups, snapshot listings, and restores, diff the restored
-data against the original, and tear everything down. Eighteen scripts,
-each proving a different path:
+data against the original, and tear everything down. Each script proves a
+different path. `run-all.sh` lists and runs all of them:
 
 - **`run.sh`** — filesystem backup/restore against a local repo: a single
   labeled container with known data in a named volume, backup, snapshot
@@ -14,7 +14,19 @@ each proving a different path:
   path: a throwaway Postgres container with a known canary row, a
   `ballast.stream.db.*` labeled dump gated by `BALLAST_ENABLE_EXEC`,
   restore, byte-diff against the original dump, and a failure-path check
-  (a bogus dump command must leave no snapshot behind).
+  (a bogus dump command must leave no snapshot behind). Then two streams with
+  one file name, whose dumps all have to stay.
+- **`run-exec-timeout.sh`**: a silent and a noisy dump past their timeout, and
+  one that runs into a full disk. Each run ends, and the next service is backed
+  up.
+- **`run-interrupt.sh`**: SIGINT, SIGTERM and `docker stop` in the middle of a
+  backup with `ballast.stop=true`. The container runs again, and restic's lock is
+  gone.
+- **`run-verify-live.sh`**: `ballast verify` in files mode (whole and partial)
+  and in container mode, on the shipped image.
+- **`run-verify-partial.sh`**, **`run-restic.sh`** and
+  **`run-ensurerepo-guard.sh`** run the Go tests that need a real restic and no
+  Docker socket.
 - **`run-s3.sh`** — the restic S3 backend against a local SeaweedFS S3 gateway standing in
   for Cloudflare R2 (an S3-compatible endpoint, same code path): a user
   network, a throwaway SeaweedFS S3 server and bucket, a labeled service backed
@@ -145,6 +157,9 @@ are gitignored so they never land in the repo regardless.
 bash test/integration/run.sh              # fs backup, snapshots, restore, daemon smoke test
 bash test/integration/run.sh --skip-daemon # skip the daemon step (faster iteration)
 bash test/integration/run-stream.sh        # stream (exec-to-stdin) backup/restore + failure path
+bash test/integration/run-exec-timeout.sh  # dumps that never end
+bash test/integration/run-interrupt.sh     # a backup that is interrupted
+bash test/integration/run-verify-live.sh   # ballast verify, files and container mode
 bash test/integration/run-s3.sh            # S3 (SeaweedFS) backup/restore
 bash test/integration/run-retention.sh     # keep-last retention, prune, check
 bash test/integration/run-hooks.sh         # exec.pre/exec.post hooks + failure path
@@ -187,7 +202,8 @@ already prints in full.
   `notify.itest.yml`, `watch.itest.yml`, `splay.itest.yml`,
   `volumes.itest.yml`, `dupe.itest.yml`, `alias.itest.yml`,
   `conflict.itest.yml`, `password-secret.itest.yml`, `repo-path.itest.yml`,
-  `sftp.itest.yml`, `podman.itest.yml` — committed. Minimal configs for each script: one
+  `sftp.itest.yml`, `podman.itest.yml`, `verify-live.itest.yml`,
+  `interrupt.itest.yml`, `exec-timeout.itest.yml` — committed. Minimal configs for each script: one
   destination each (`local` for all but `run-s3.sh`, which points
   `s3test` at the S3 server container, and `run-sftp.sh`, which points `sftp`
   at the atmoz/sftp container). None configure `notifications` except
