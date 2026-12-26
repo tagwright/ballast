@@ -38,9 +38,21 @@ var (
 )
 
 // ErrCheckErrors is what an error of Check matches when the check found errors
-// in the repository, also when it was cut off after that. Any other error of
-// Check says nothing about the state of the repository.
+// in the repository, also when it was cut off after that, or could not even open the
+// repository for a damaged file. Any other error of Check says nothing about the
+// state of the repository.
 var ErrCheckErrors = errors.New("engine: the repository has errors")
+
+// Other ends of a Check.
+var (
+	// ErrNotOpened means the check could not open the repository, because the
+	// backend is down, for example, or refuses the login.
+	ErrNotOpened = errors.New("engine: the repository could not be opened")
+	// These are for Cause alone.
+	errNotLocked = errors.New("engine: the repository could not be locked")
+	errLockLost  = errors.New("engine: the lock on the repository was lost")
+	errNoVerdict = errors.New("engine: no verdict on the repository")
+)
 
 // Engine is a backup engine Ballast can drive. Implementations shell out to a
 // proven backup tool and parse its structured output. They must not lose or

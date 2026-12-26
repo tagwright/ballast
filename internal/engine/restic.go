@@ -382,40 +382,69 @@ func (r *Restic) Check(ctx context.Context, repo Repo, readData bool) error {
 		return nil
 	}
 	if rerr := (*resticError)(nil); errors.As(err, &rerr) {
-		rerr.foundErrors = foundErrors(rerr.exitCode, string(res.Stderr))
+		rerr.state = checkState(rerr.exitCode, string(res.Stderr))
 	}
 	return fmt.Errorf("engine: check: %w", err)
 }
 
-// What restic check prints on stderr. The first is its verdict, which it gives
-// only when nothing cut the check off. The second is one damaged pack, tree or
-// snapshot.
+// What restic check prints on stderr.
 var (
+	// checkVerdict is its verdict, which it gives only when nothing cut the check
+	// off.
 	checkVerdict = regexp.MustCompile(`(?m)^Fatal: repository contains errors`)
-	checkFinding = regexp.MustCompile(`(?m)^(?:pack [0-9a-f]{64}(?:: | contains | has )|error for tree |snapshot error )`)
+	// checkFinding is one damaged pack, tree or snapshot, or a damaged key or config
+	// file. restic cannot open a repository with one of the last two, so it says so
+	// in place of a verdict.
+	checkFinding = regexp.MustCompile(`(?m)^(?:pack [0-9a-f]{64}(?:: | contains | has )|error for tree |snapshot error ` +
+		`|Fatal: LoadRaw\(<key/[0-9a-f]+>\): invalid data returned|Fatal: config or key [0-9a-f]+ is damaged|Fatal: config cannot be loaded: invalid data in config file|config file has zero size)`)
+	// checkNoLock is a lock that could not be made, for another reason than a lock
+	// someone else holds. One is a damaged lock file, which says nothing about the
+	// backups.
+	checkNoLock = regexp.MustCompile(`(?m)^(?:Fatal: invalid lock file: |unable to create lock in backend: )`)
+	// checkLockLost is a lock that restic could not refresh for more than 20 minutes,
+	// after which it cancels its own work.
+	checkLockLost = regexp.MustCompile(`(?m)^(?:Fatal: failed to refresh lock in time|failed to refresh stale lock: )`)
+	// checkFatal is any other end. Up to the verdict, restic says Fatal only about a
+	// repository it could not open.
+	checkFatal = regexp.MustCompile(`(?m)^Fatal: `)
 )
 
-// foundErrors reports whether a failed restic check found errors in the
-// repository, from its exit code and all of its stderr.
+// checkState says what a failed restic check found out about the repository, from
+// its exit code and all of its stderr. nil means that the exit code, or a signal,
+// tells.
 //
-// The exit code alone does not tell. restic can exit 1 because a signal ended it
-// while it opened the repository, and a check that is cut off after it named a
-// damaged pack exits 130. What it names after the signal does not count: the
-// listing of the packs is cut off too then, and restic calls the ones it did not
-// get to missing.
-func foundErrors(exitCode int, stderr string) bool {
-	before, signalled := stderr, false
-	if at := signalReceived.FindStringIndex(stderr); at != nil {
-		before, signalled = stderr[:at[0]], true
+// The exit code alone does not. restic exits 1 for damage and for a backend it
+// cannot reach, and a check that is cut off after it named a damaged pack exits
+// 130. What it names once it has been told to stop does not count: the listing of
+// the packs is cut off too then, and restic calls the ones it did not get to
+// missing.
+func checkState(exitCode int, stderr string) error {
+	before := stderr
+	for _, stop := range []*regexp.Regexp{signalReceived, checkLockLost} {
+		if at := stop.FindStringIndex(before); at != nil {
+			before = before[:at[0]]
+		}
 	}
-	if checkVerdict.MatchString(stderr) || checkFinding.MatchString(before) {
-		return true
+	switch {
+	case checkVerdict.MatchString(stderr), checkFinding.MatchString(before):
+		return ErrCheckErrors
+	case signalReceived.MatchString(stderr):
+		return nil
+	case checkLockLost.MatchString(stderr):
+		return errLockLost
 	}
 	switch exitCode {
 	case exitNoExit, exitOK, exitCrashed, exitNoRepository, exitLocked, exitWrongPassword, exitInterrupted:
-		return false
+		return nil
+	case exitFailure:
+		if checkNoLock.MatchString(stderr) {
+			return errNotLocked
+		}
+		if checkFatal.MatchString(stderr) {
+			return ErrNotOpened
+		}
 	}
-	return !signalled
+	return errNoVerdict
 }
 
 // resticSnapshot is the shape of one entry in `restic snapshots --json`
@@ -572,13 +601,13 @@ type runResult struct {
 // ended while the command ran, it also unwraps to the context's error, so a
 // command stopped by a cancel or a timeout reports that and not "signal".
 type resticError struct {
-	command     string
-	exitCode    int
-	signalled   bool // see signalReceived
-	stderr      string
-	cause       error
-	ctxErr      error
-	foundErrors bool // set by Check, see ErrCheckErrors
+	command   string
+	exitCode  int
+	signalled bool // see signalReceived
+	stderr    string
+	cause     error
+	ctxErr    error
+	state     error // set by Check, see checkState
 }
 
 // signalReceived is what restic prints on stderr when it gets a signal, before it
@@ -586,12 +615,13 @@ type resticError struct {
 // what it was doing.
 var signalReceived = regexp.MustCompile(`signal [a-z ]+ received, cleaning up`)
 
-// restic's documented exit codes, apart from 1, which is any other failure.
-// exitNoExit is not one of them: the child was ended by a signal, or never ran.
+// restic's documented exit codes. exitFailure is any failure without a code of its
+// own. exitNoExit is not one of them: the child was ended by a signal, or never ran.
 // An error with exitOK is that restic's output did not end with it, see Cause.
 const (
 	exitNoExit        = -1
 	exitOK            = 0
+	exitFailure       = 1
 	exitCrashed       = 2
 	exitNoRepository  = 10
 	exitLocked        = 11
@@ -618,10 +648,10 @@ func (e *resticError) Unwrap() []error {
 // as with Ctrl-C in a terminal, which every process there gets.
 func (e *resticError) Is(target error) bool {
 	switch target {
-	case ErrCheckErrors:
-		return e.foundErrors
+	case ErrCheckErrors, ErrNotOpened, errNotLocked, errLockLost, errNoVerdict:
+		return e.state == target
 	case context.Canceled:
-		return e.ctxErr == nil && (e.signalled || e.exitCode == exitInterrupted)
+		return e.ctxErr == nil && e.state != errLockLost && (e.signalled || e.exitCode == exitInterrupted)
 	}
 	switch e.exitCode {
 	case exitNoRepository:
@@ -645,6 +675,14 @@ func Cause(err error) string {
 		return "there is no repository at this location"
 	case errors.Is(err, ErrWrongPassword):
 		return "the repository refused the password"
+	case errors.Is(err, ErrNotOpened):
+		return "restic could not open the repository"
+	case errors.Is(err, errNotLocked):
+		return "restic could not lock the repository"
+	case errors.Is(err, errLockLost):
+		return "restic could not keep its lock on the repository, and stopped"
+	case errors.Is(err, errNoVerdict):
+		return "restic ended without a verdict on the repository"
 	case errors.Is(err, exec.ErrWaitDelay):
 		return "restic ended without an error, but something it had started kept its output open for " + termGrace.String() + " more"
 	}

@@ -385,18 +385,27 @@ Field by field (see the schema for exact types and the null rules):
 | The repository is locked (restic exit 11) | `inconclusive` | `other` | the repository is locked by another process, and stayed locked for 2m |
 | There is no repository (exit 10) | `inconclusive` | `repo_unreachable` | there is no repository at this location |
 | The password is refused (exit 12) | `inconclusive` | `repo_unreachable` | the repository refused the password |
+| restic cannot open the repository, for example because the backend is down or refuses the login | `inconclusive` | `repo_unreachable` | restic could not open the repository |
+| restic cannot make its lock, for example because the backend takes no writes or a lock file is damaged | `inconclusive` | `other` | restic could not lock the repository |
+| restic loses its lock during the check | `inconclusive` | `other` | restic could not keep its lock on the repository, and stopped |
 | restic was killed, for example for lack of memory | `inconclusive` | `other` | restic was killed before it finished |
 | restic crashed (exit 2) | `inconclusive` | `other` | restic crashed before it finished |
 | restic exited 0, but its output did not end within 30 seconds | `inconclusive` | `other` | restic ended without an error, but something it had started kept its output open for 30s more |
 | restic did not start | `inconclusive` | `other` | restic could not be started |
+| restic ended in any other way | `inconclusive` | `other` | restic ended without a verdict on the repository |
 
 An `inconclusive` check says nothing about the state of the repository. It is
 neither a pass nor proof of damage. restic's answers set some limits:
 
-- Any exit code that is not in the table is a `fail`. A backend that cannot be
-  reached, a login the backend refuses and a damaged lock file are `check_errors`
-  too, because restic exits 1 for them as it does for damage. The `reason` has
-  what restic said.
+- A `fail` needs restic's word: its verdict that the repository contains errors, a
+  damaged or missing pack, tree or snapshot that it named, or a key or config file
+  that it calls damaged. The exit code is not enough, because restic exits 1 for
+  damage and for a backend it cannot reach.
+- When the backend goes away in the middle of a check, restic lists all it could not
+  read as errors in the repository and gives its verdict. So the record is a `fail`.
+  The `reason` then has the backend's own error, as in
+  `List(data) failed: unexpected HTTP response (403)`. Run the check again before
+  you follow any `restic repair` command in it.
 - When restic has named a damaged pack, tree or snapshot and the check is then cut
   off, the record is a `fail`. What restic names after it was told to stop does
   not count.

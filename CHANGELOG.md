@@ -116,7 +116,7 @@ those about labels, mounts and schedules.
 - `ballast snapshots` without a service lists what it can and exits 1 if anything is
   missing. It stopped at the first repository that failed.
 - `ballast check` says `inconclusive`, not `fail`, for a repository that is locked,
-  missing or refuses the password. The exit status is still not 0.
+  missing, cannot be reached or refuses the password. The exit status is still not 0.
 - The alert for such a check is titled "Ballast: integrity check did not finish", and
   one that could not start "Ballast: integrity check did not run".
 - Records keep every field and type. New values you can meet are `"retention": null` when
@@ -186,7 +186,8 @@ Verifies and checks with the wrong answer:
   and the text in `ballast.verify.expect` came after that.
 - Two verifies at the same time could remove each other's data, so a good backup was
   recorded as a bad one.
-- A check that found the repository locked was recorded as a failed repository.
+- A check that found the repository locked, or could not reach it, was recorded as a
+  failed repository.
 
 Secrets:
 

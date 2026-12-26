@@ -8,12 +8,17 @@ package check
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -78,9 +83,63 @@ func flip(t *testing.T, repo engine.Repo) {
 	}
 }
 
+// serve puts repo behind restic's REST protocol, for a backend that can fail. Once
+// fails says so for a request, it and every later one gets the answer status, or
+// has its connection cut when that is 0.
+func serve(t *testing.T, repo *engine.Repo, status int, fails func(method, path string) bool) {
+	t.Helper()
+	dir := repo.URL
+	var failed atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := strings.Trim(r.URL.Path, "/")
+		if failed.Load() || fails(r.Method, path) {
+			failed.Store(true)
+			if status == 0 {
+				panic(http.ErrAbortHandler)
+			}
+			w.WriteHeader(status)
+			return
+		}
+		kind, id, _ := strings.Cut(path, "/")
+		file := filepath.Join(dir, kind, id)
+		if kind == "data" && id != "" {
+			file = filepath.Join(dir, kind, id[:2], id)
+		}
+		switch {
+		case r.Method == http.MethodPost:
+			body, err := io.ReadAll(r.Body)
+			if err = errors.Join(err, os.WriteFile(file, body, 0o600)); err != nil {
+				t.Error(err)
+			}
+		case r.Method == http.MethodDelete:
+			_ = os.Remove(file)
+		case kind != "config" && id == "":
+			type entry struct {
+				Name string `json:"name"`
+				Size int64  `json:"size"`
+			}
+			list := []entry{}
+			_ = filepath.WalkDir(file, func(_ string, d os.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					if info, err := d.Info(); err == nil {
+						list = append(list, entry{d.Name(), info.Size()})
+					}
+				}
+				return nil
+			})
+			w.Header().Set("Content-Type", "application/vnd.x.restic.rest.v2")
+			_ = json.NewEncoder(w).Encode(list)
+		default:
+			http.ServeFile(w, r, file)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	repo.URL = "rest:" + srv.URL + "/"
+}
+
 // TestRealResticCheckRecords holds the records against what the real restic says
 // about a repository that is locked, gone, damaged or not opened with the
-// password.
+// password, and about a backend that does not answer.
 func TestRealResticCheckRecords(t *testing.T) {
 	remove := func(pattern string) func(*testing.T, *engine.Repo) {
 		return func(t *testing.T, repo *engine.Repo) {
@@ -91,13 +150,25 @@ func TestRealResticCheckRecords(t *testing.T) {
 			}
 		}
 	}
-	cut := func(pattern string) func(*testing.T, *engine.Repo) {
+	cutTo := func(size int64, pattern string) func(*testing.T, *engine.Repo) {
 		return func(t *testing.T, repo *engine.Repo) {
 			f := repoFiles(t, *repo, pattern)[0]
-			if err := errors.Join(os.Chmod(f, 0o644), os.Truncate(f, 40)); err != nil {
+			if err := errors.Join(os.Chmod(f, 0o644), os.Truncate(f, size)); err != nil {
 				t.Fatal(err)
 			}
 		}
+	}
+	cut := func(pattern string) func(*testing.T, *engine.Repo) { return cutTo(40, pattern) }
+	never := func(string, string) bool { return false }
+	always := func(string, string) bool { return true }
+	// at is the request for the file or list at path, or for any file below it.
+	at := func(method, path string) func(string, string) bool {
+		return func(m, p string) bool {
+			return m == method && (p == path || strings.HasSuffix(path, "/") && strings.HasPrefix(p, path))
+		}
+	}
+	behind := func(status int, fails func(method, path string) bool) func(*testing.T, *engine.Repo) {
+		return func(t *testing.T, repo *engine.Repo) { serve(t, repo, status, fails) }
 	}
 	const errorsFound = "restic reported errors: "
 	for _, tc := range []struct {
@@ -124,6 +195,38 @@ func TestRealResticCheckRecords(t *testing.T) {
 		// cannot tell them apart. RECORDS.md says so.
 		{"the config is gone", remove("config"), false, "inconclusive", "repo_unreachable", "there is no repository at this location: ", "exit 10"},
 		{"the keys are gone", remove("keys/*"), false, "inconclusive", "repo_unreachable", "the repository refused the password: ", "exit 12"},
+		{"the config is cut short", cutTo(10, "config"), false, "fail", "check_errors", errorsFound, "invalid data in config file"},
+		{"the config is empty", cutTo(0, "config"), false, "fail", "check_errors", errorsFound, "config file has zero size"},
+		{"a lock file is cut", func(t *testing.T, r *engine.Repo) {
+			id := strings.Repeat("0123456789abcdef", 4)
+			if err := os.WriteFile(filepath.Join(r.URL, "locks", id), []byte("not a lock"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, false, "inconclusive", "other", notLocked, "invalid lock file"},
+
+		{"behind a server", behind(200, never), true, "pass", "", "", ""},
+		{"behind a server, a byte is wrong", func(t *testing.T, r *engine.Repo) { flip(t, *r); serve(t, r, 200, never) }, true,
+			"fail", "check_errors", errorsFound, "contains"},
+		{"behind a server, the key is cut", func(t *testing.T, r *engine.Repo) { cut("keys/*")(t, r); serve(t, r, 200, never) }, false,
+			"fail", "check_errors", errorsFound, "invalid data returned"},
+		{"the backend is down", func(t *testing.T, r *engine.Repo) {
+			serve(t, r, 0, always)
+			// restic goes on trying for 15 minutes. The design before that one
+			// gives up after ten tries, with the same words.
+			r.Env = map[string]string{"RESTIC_FEATURES": "backend-error-redesign=false"}
+		}, false, "inconclusive", "repo_unreachable", notOpened, "EOF"},
+		{"the backend refuses the login", behind(401, always), false, "inconclusive", "repo_unreachable", notOpened, "401 Unauthorized"},
+		{"the backend refuses access", behind(403, always), false, "inconclusive", "repo_unreachable", notOpened, "403 Forbidden"},
+		{"the backend refuses the keys", behind(403, at("GET", "keys")), false, "inconclusive", "repo_unreachable", notOpened, "403 Forbidden"},
+		{"the backend refuses one key", behind(403, at("GET", "keys/")), false, "inconclusive", "repo_unreachable", notOpened, "403 Forbidden"},
+		{"the backend refuses the config", behind(403, at("GET", "config")), false, "inconclusive", "repo_unreachable", notOpened, "403 Forbidden"},
+		{"the backend refuses a lock", behind(403, at("POST", "locks/")), false, "inconclusive", "other", notLocked, "403 Forbidden"},
+		{"the backend stops before the snapshots", behind(403, at("GET", "snapshots")), false, "inconclusive", "other", noVerdict, "403 Forbidden"},
+		// From here on restic calls what it cannot read an error in the
+		// repository, and gives its verdict. RECORDS.md says so.
+		{"the backend stops before the index", behind(403, at("GET", "index")), false, "fail", "check_errors", errorsFound, "403 Forbidden"},
+		{"the backend stops before the packs", behind(403, at("GET", "data")), false, "fail", "check_errors", errorsFound, "403 Forbidden"},
+		{"the backend stops as the packs are read", behind(403, at("GET", "data/")), true, "fail", "check_errors", errorsFound, "403 Forbidden"},
 		{"locked", lock, false, "inconclusive", "other", "the repository is locked by another process, and stayed locked for 2m: ", "already locked"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

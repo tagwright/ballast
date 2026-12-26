@@ -113,7 +113,7 @@ func build(p Params, checkErr error, limit time.Duration, started, finished time
 		set("inconclusive", "cancelled", "the check ran out of time after "+roundLimit(limit).String())
 	case errors.Is(checkErr, context.Canceled):
 		set("inconclusive", "cancelled", "the check was cancelled before it finished")
-	case errors.Is(checkErr, engine.ErrNoRepository), errors.Is(checkErr, engine.ErrWrongPassword):
+	case errors.Is(checkErr, engine.ErrNoRepository), errors.Is(checkErr, engine.ErrWrongPassword), errors.Is(checkErr, engine.ErrNotOpened):
 		set("inconclusive", "repo_unreachable", engine.Cause(checkErr))
 	default:
 		set("inconclusive", "other", cmp.Or(engine.Cause(checkErr), "restic could not be started"))

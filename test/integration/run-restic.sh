@@ -31,8 +31,9 @@
 #   compared with the ones ballast says it does.
 #
 #   internal/check: the record of a check of a repository that is good, locked,
-#   gone, damaged or refuses the password, and of one that is cancelled at any
-#   moment. The locked one takes the two minutes ballast waits for a lock.
+#   gone, damaged, out of reach or refuses the password, and of one that is
+#   cancelled at any moment. The locked one takes the two minutes ballast waits for
+#   a lock.
 #
 #   internal/cli: which snapshot "ballast restore" takes from a repository that
 #   holds more than the files of one service, and what it says about the rest.

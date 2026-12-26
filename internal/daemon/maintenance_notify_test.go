@@ -245,6 +245,8 @@ func TestRun_ScheduledCheckAlerts(t *testing.T) {
 	}{
 		{"errors in the repository", "echo 'Fatal: repository contains errors' >&2; exit 1", failed, "fail (check_errors): restic reported errors: "},
 		{"no repository", "echo 'Fatal: repository does not exist' >&2; exit 10", unfinished, "inconclusive (repo_unreachable): there is no repository at this location: "},
+		{"a backend that refuses", "echo 'Fatal: unable to open config file: 403 Forbidden' >&2; exit 1", unfinished,
+			"inconclusive (repo_unreachable): restic could not open the repository: "},
 		{"locked", "echo 'repository is already locked' >&2; exit 11", unfinished,
 			"inconclusive (other): the repository is locked by another process, and stayed locked for 2m: "},
 		{"wrong password", "echo 'Fatal: wrong password or no key found' >&2; exit 12", unfinished, "inconclusive (repo_unreachable): the repository refused the password: "},

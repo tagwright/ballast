@@ -164,6 +164,16 @@ const (
 	packGone    = "pack 46f74c8cae1c57d06d12b5bb89e5dda618c0885149cc47b72db317587f54dd8b: does not exist"
 	packDamaged = "pack a93752ff9702782c6cb0ae61d409a6d67acd74dcfe562805271a3ae192d434c7 contains 1 errors: [blob 8e403d12: ciphertext verification failed]"
 	gotTerm     = "\rsignal terminated received, cleaning up "
+	refused     = "unexpected HTTP response (403): 403 Forbidden"
+	lockLost    = "Fatal: failed to refresh lock in time"
+)
+
+// The causes a reason opens with when a check did not get to a verdict.
+const (
+	notOpened = "restic could not open the repository: "
+	notLocked = "restic could not lock the repository: "
+	noVerdict = "restic ended without a verdict on the repository: "
+	lostLock  = "restic could not keep its lock on the repository, and stopped: "
 )
 
 // TestRun_Outcomes runs the check over a real child process for every way it can
@@ -198,14 +208,42 @@ func TestRun_Outcomes(t *testing.T) {
 			"fail", "check_errors", "restic reported errors: ", packGone},
 		{"a key file is damaged", runs, say("Fatal: LoadRaw(<key/a5a45bf701>): invalid data returned") + "exit 1",
 			"fail", "check_errors", "restic reported errors: ", "invalid data returned"},
-		{"a backend that refuses", runs, say("Fatal: unable to open config file: 403 Forbidden") + "exit 1",
-			"fail", "check_errors", "restic reported errors: ", "403 Forbidden"},
+		{"the config file is damaged", runs, say("Fatal: config or key d91e6e598f44 is damaged: ciphertext verification failed") + "exit 1",
+			"fail", "check_errors", "restic reported errors: ", "is damaged"},
+		{"the config file is empty", runs, say("config file has zero size, invalid repository?", "main.runCheck") + "exit 1",
+			"fail", "check_errors", "restic reported errors: ", "zero size"},
+		{"the backend goes in the middle", runs, say("List(data) failed: "+refused, refused, packGone, "Fatal: repository contains errors") + "exit 1",
+			"fail", "check_errors", "restic reported errors: ", "List(data) failed"},
+
+		{"a backend that refuses", runs, say("Stat(<config/>) failed: "+refused, "Fatal: unable to open config file: "+refused, "rest:https://backup.example.invalid/") + "exit 1",
+			"inconclusive", "repo_unreachable", notOpened, "403 Forbidden"},
+		{"a backend that refuses the config", runs, say("Fatal: config cannot be loaded: "+refused) + "exit 1",
+			"inconclusive", "repo_unreachable", notOpened, "403 Forbidden"},
+		{"a backend that refuses the keys", runs, say("Load(<key/8695ccdd05>, 0, 0) failed: "+refused, "Fatal: "+refused) + "exit 1",
+			"inconclusive", "repo_unreachable", notOpened, "403 Forbidden"},
+		{"a host that does not answer", runs, say("Fatal: unable to open repository at sftp:nas:/repo: unable to start the sftp session, error: EOF") + "exit 1",
+			"inconclusive", "repo_unreachable", notOpened, "sftp session"},
+		{"more tries than a reason holds", runs, "i=0; while [ $i -lt 200 ]; do echo 'Stat(<config/>) returned error, retrying after 60s: connection refused' >&2; i=$((i+1)); done; " +
+			"echo 'Fatal: unable to open config file: connection refused' >&2; exit 1",
+			"inconclusive", "repo_unreachable", notOpened, "[truncated]"},
+		{"a backend that takes no lock", runs, say("Save(<lock/16e0becbd3>) failed: "+refused, "unable to create lock in backend: "+refused) + "exit 1",
+			"inconclusive", "other", notLocked, "403 Forbidden"},
+		{"a lock file is damaged", runs, say("Fatal: invalid lock file: LoadRaw(<lock/0123456789>): invalid data returned") + "exit 1",
+			"inconclusive", "other", notLocked, "invalid lock file"},
+		{"a backend that goes before the check begins", runs, say("List(snapshot) failed: "+refused, refused) + "exit 1",
+			"inconclusive", "other", noVerdict, "List(snapshot) failed"},
 		{"an exit code of a later restic", runs, say("Fatal: something new") + "exit 13",
-			"fail", "check_errors", "restic reported errors: ", "something new"},
+			"inconclusive", "other", noVerdict, "something new"},
+		{"the lock is lost", runs, say("unable to refresh lock: "+refused, lockLost, "context canceled") + "exit 130",
+			"inconclusive", "other", lostLock, "unable to refresh lock"},
+		{"the lock is lost, and then packs are missing", runs, say("failed to refresh stale lock: "+refused, packGone, "context canceled") + "exit 130",
+			"inconclusive", "other", lostLock, "failed to refresh stale lock"},
+		{"a damaged pack, then the lock is lost", runs, say(packDamaged, lockLost, "context canceled") + "exit 130",
+			"fail", "check_errors", "restic reported errors: ", packDamaged},
 		{"more errors than a reason holds", runs, "i=0; while [ $i -lt 200 ]; do echo '" + packGone + "é' >&2; i=$((i+1)); done; exit 1",
 			"fail", "check_errors", "restic reported errors: ", "[truncated]"},
 		{"a message that is not UTF-8", runs, `printf 'Fatal: caf\351\n' >&2; exit 1`,
-			"fail", "check_errors", "restic reported errors: ", "Fatal: caf�"},
+			"inconclusive", "repo_unreachable", notOpened, "Fatal: caf�"},
 
 		{"no repository", runs, say("Fatal: repository does not exist: unable to open config file: stat /repo/config: no such file or directory") + "exit 10",
 			"inconclusive", "repo_unreachable", "there is no repository at this location: ", "stat /repo/config"},
@@ -300,6 +338,7 @@ func outcome(t *testing.T, name string, ctx context.Context, eng Engine, repo en
 	if c.Reason != nil {
 		gotCode, reason = *c.ReasonCode, *c.Reason
 	}
+	t.Logf("%s, %q: %s", c.Result, gotCode, reason)
 	if c.Result != result || gotCode != code {
 		t.Errorf("%s with %q, want %s with %q. Its reason: %s", c.Result, gotCode, result, code, reason)
 	}
