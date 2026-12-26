@@ -236,12 +236,18 @@ Field by field (see the schema for exact types and the null rules):
   part of the evidence.
 
 **Volumes in container mode.** Each named volume of the container is filled from
-the path the backup saved it under. When one is not in the snapshot, the verify is
-`inconclusive` with `other`, its `reason` names the volume, and no container is
-made. A volume that a label or `discover_exclude` leaves out of the backup, or that
-no `host_roots` entry covers, is such a volume. An empty volume that is in the
-snapshot is fine. A volume that could not be filled to the end is `inconclusive`
-too.
+the path the backup saved it under. A volume that `ballast.volumes.exclude` or
+`discover_exclude` leaves out of the backup is empty in the test, as it would be
+after a real restore. `restored.items` then has only the other volumes, and
+`dataset` names the empty ones: `<service> (volumes: /data; not backed up, empty in
+this test: /cache)`. So a pass covers only what `restored.items` lists.
+
+Any other volume that is not in the snapshot makes the verify `inconclusive` with
+`other`. The `reason` names the volume, and no container is made. That holds for a
+volume that no `host_roots` entry covers, one that `ballast.volumes` does not list,
+and one that is new since the backup. It also holds when every volume is left out.
+An empty volume that is in the snapshot is fine. A volume that could not be filled
+to the end is `inconclusive` too.
 
 **Verifies side by side.** Verifies can run at the same time. While a verify has
 anything of its own, it holds a lock on
@@ -250,7 +256,8 @@ removing what crashed ones left: scratch folders, containers and networks that
 carry the id of a verify whose lock is free, also when the container still runs.
 What has no lock file comes from a release before 00.07.01, or from a Ballast with
 another `state_dir`. It is removed once its verify began over 24 hours ago and none
-of its containers runs. The file system of `state_dir` has to support `flock`.
+of its containers runs. If one still runs after that time, it stays, and each verify
+logs a warning with its name. The file system of `state_dir` has to support `flock`.
 Where it does not, a verify is `inconclusive` with `scratch_unavailable`.
 
 **Partial verify marker.** A files-mode verify of a service with
@@ -371,6 +378,7 @@ Field by field (see the schema for exact types and the null rules):
 | The password is refused (exit 12) | `inconclusive` | `repo_unreachable` | the repository refused the password |
 | restic was killed, for example for lack of memory | `inconclusive` | `other` | restic was killed before it finished |
 | restic crashed (exit 2) | `inconclusive` | `other` | restic crashed before it finished |
+| restic exited 0, but its output did not end within 30 seconds | `inconclusive` | `other` | restic ended without an error, but something it had started kept its output open for 30s more |
 | restic did not start | `inconclusive` | `other` | restic could not be started |
 
 An `inconclusive` check says nothing about the state of the repository. It is

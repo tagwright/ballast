@@ -99,7 +99,7 @@ precedence between the two.
 | `notify.suppress` | bool | `false` | Mutes this service's alert-channel notifications: its backups, both success and failure, and its scheduled verifies. [Alerts about its labels](#alerts-about-labels) still come through. The Gatus-style telemetry/health push still runs, since it isn't an alert. |
 | `notify.on-success` | bool | `false` | Notifies this service's successful backups at Warning level instead of Info, so successes surface on channels configured to only forward warnings and errors. Failures already notify at Error and are unaffected. |
 | `verify` | bool | `false` | Bare opt-in: a service carrying any `verify.*` label (or a bare `verify`) has a backup-time manifest built for it, and can be checked with `ballast verify`. |
-| `verify.mode` | `files`, `container`, `stream-restore` | `files` | The restore mechanism. `files` restores to a scratch directory and diffs the restored tree against the backup-time manifest. `container` restores volume data into fresh scratch volumes, boots a throwaway copy of the service image with them attached on an isolated network, and runs the probe inside it. Every named volume of the container has to be in the snapshot. If one is not, as one that `volumes.exclude` leaves out, the verify is `inconclusive`. `stream-restore` restores a streamed dump to scratch, boots a throwaway container of the declared image on an isolated network, pipes the dump into the restore client on its stdin, and runs the probe there. |
+| `verify.mode` | `files`, `container`, `stream-restore` | `files` | The restore mechanism. `files` restores to a scratch directory and diffs the restored tree against the backup-time manifest. `container` restores volume data into fresh scratch volumes, boots a throwaway copy of the service image with them attached on an isolated network, and runs the probe inside it. Every named volume of the container has to be in the snapshot, except those that `volumes.exclude` or `discover_exclude` leaves out. They are empty in the test, and the record names them. If any other volume is missing, or all are left out, the verify is `inconclusive`. A volume that `volumes` does not list counts as missing until `volumes.exclude` names it. `stream-restore` restores a streamed dump to scratch, boots a throwaway container of the declared image on an isolated network, pipes the dump into the restore client on its stdin, and runs the probe there. |
 | `verify.probe` | string | unset | Shell command run in the throwaway container (`container` and `stream-restore`) or against the scratch directory (`files`); exit 0 is a pass. In `files` mode, whatever the probe left running is ended with it. Required for `container` and `stream-restore`. |
 | `verify.expect` | string | unset | Optional check on the probe's stdout. A bare value is a **literal substring** the stdout must contain; prefix with `re:` to match as a **regular expression** instead (e.g. `re:^[1-9][0-9]*$` for a row-count assertion). A bare value is never interpreted as a regex, so metacharacters in a literal expect (a version like `1.0`) match literally rather than silently broadening the match into a false pass. An explicit `re:` pattern that does not compile matches nothing (fail closed). The first 1 MiB of the output is searched. Longer output without a match there is `inconclusive`, not a fail. |
 | `verify.timeout` | Go duration | `10m` | Wall clock for the whole verify, including image pull and container start. `ballast verify --timeout <dur>` overrides it for a single invocation. |
@@ -146,20 +146,24 @@ precedence between the two.
     the second run warns too.
   - A second host that runs twice before the first one runs again looks the same
     as a rebuilt host, so its second run passes and applies retention. It still
-    deletes no snapshot of a host that may be in use, and the log names the ones
-    it kept. Ballast looks at the last five gaps between that host's backups, and
-    counts a day for each one that is missing. A host may be in use until 1.5
-    times the longest gap has passed since its last backup.
+    deletes no snapshot that can be from a host that may be in use, and the log
+    names the ones it kept. Those are the ones with that host's tag, and every one
+    without a host tag. Ballast looks at the last five gaps between that host's
+    backups, and counts a day for each one that is missing. A host may be in use
+    until 1.5 times the longest gap has passed since its last backup.
   - After that time its snapshots come under the policy of the host that still
-    runs. That is how a rebuilt host cleans up. It also happens to a host that is
+    runs, and so do those without a host tag. That is how a rebuilt host cleans up. It also happens to a host that is
     in use but has been off, or has saved nothing, for that long.
   - Two hosts that have the same `state_dir`, because it was copied or is shared,
     have one identity, and Ballast does not see them as two.
   - A Ballast container without a volume for `state_dir` has a new identity each
     time it is created. A one-off `ballast backup` in such a container always
     looks like a rebuilt host, so it never deletes old snapshots.
-  - Snapshots from before Ballast tagged them with a host are not checked, and
-    neither is a host that still runs such a version.
+  - Snapshots from before version 00.07.01 have no host tag. Until another host
+    saves a snapshot with one, retention treats them as this host's own.
+  - Ballast cannot see a host that still runs an earlier version, or that has not
+    run since its upgrade. Another host's policy can delete all of that host's
+    snapshots. So give a second host its own path before its first run.
 - **A run keeps the snapshot it has just saved.** If the clock was ahead once, an
   older snapshot can have a later time, and the policy then keeps that one and not
   the new one. The run keeps both and passes with a Warning that names the one
