@@ -4,8 +4,10 @@
 package verify
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -293,14 +295,17 @@ func TestSweepOfOneVerify(t *testing.T) {
 		fault   func(*fakeRuntime)
 		gone    bool
 		locked  bool // whether its lock file is there afterwards
+		warns   bool // whether the log names its container
 	}{
 		{name: "it is running", lock: "held", stopped: true, locked: true},
 		{name: "it is running since long ago", id: long, lock: "held", stopped: true, locked: true},
 		{name: "it crashed", lock: "free", stopped: true, gone: true},
 		{name: "it crashed, and its container goes on", lock: "free", gone: true},
 		{name: "a release without lock files left it", id: long, lock: "none", stopped: true, gone: true},
-		{name: "no lock file, and its container runs", id: long, lock: "none"},
+		{name: "no lock file, and its container runs", id: long, lock: "none", warns: true},
 		{name: "no lock file, and it began a moment ago", lock: "none", stopped: true},
+		{name: "no lock file, it began a moment ago, and its container runs", lock: "none"},
+		{name: "it is running since long ago, and so is its container", id: long, lock: "held", locked: true},
 		{name: "not a verify id", id: "true", lock: "free", stopped: true, locked: true},
 		{name: "an id that leads elsewhere", id: "../../elsewhere", lock: "none", stopped: true},
 		{name: "a container cannot be removed", lock: "free", stopped: true, fault: func(rt *fakeRuntime) { rt.removeContErr = errors.New("busy") }, locked: true},
@@ -309,6 +314,8 @@ func TestSweepOfOneVerify(t *testing.T) {
 			spec, d := filesFixture(t, discovery.VerifySpec{})
 			rt := d.Runtime.(*fakeRuntime)
 			rt.stopped = tc.stopped
+			var logs bytes.Buffer
+			d.Logger = slog.New(slog.NewTextHandler(&logs, nil))
 			if tc.id == "" {
 				tc.id = newULID()
 			}
@@ -335,6 +342,9 @@ func TestSweepOfOneVerify(t *testing.T) {
 			}
 			if _, err := os.Stat(dir + ".lock"); (err == nil) != tc.locked {
 				t.Errorf("its lock file: %v, want it there: %v", err, tc.locked)
+			}
+			if named := strings.Contains(logs.String(), "level=WARN") && strings.Contains(logs.String(), "c-"+tc.id) && strings.Contains(logs.String(), "2016-"); tc.fault == nil && (named != tc.warns || !tc.warns && logs.Len() > 0) {
+				t.Errorf("the log names the container and when it began: %v, want %v, and nothing else: %s", named, tc.warns, logs.String())
 			}
 		})
 	}

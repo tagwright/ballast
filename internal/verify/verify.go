@@ -589,8 +589,16 @@ func (r *run) sweepOrphans(ctx context.Context) {
 //
 // Without a lock file it was a verify of a release that had none, or it belongs
 // to a ballast with another state dir, and could be running right now. It counts
-// as ended when it began long ago and none of its containers runs.
+// as ended when it began long ago and none of its containers runs. One that does
+// is named in the log, because it can be a database with a copy of the live data
+// that nothing else would ever mention.
 func (r *run) sweepOrphan(ctx context.Context, prov runtime.Provisioner, id string, began time.Time, left *remains) {
+	var running []string
+	for _, c := range left.containers {
+		if c.State == "running" {
+			running = append(running, firstNonEmpty(c.Name, c.ID))
+		}
+	}
 	lock, err := os.OpenFile(r.lockPath(id), os.O_RDWR, 0)
 	switch {
 	case err == nil:
@@ -602,7 +610,9 @@ func (r *run) sweepOrphan(ctx context.Context, prov runtime.Provisioner, id stri
 		return
 	case time.Since(began) < orphanAge:
 		return
-	case slices.ContainsFunc(left.containers, func(c runtime.Container) bool { return c.State == "running" }):
+	case len(running) > 0:
+		r.log.Warn("verify: a container of an old verify still runs. It is left alone, because another ballast may use it. If none does, remove it by hand",
+			"containers", running, "verify_id", id, "began", rfc3339(began))
 		return
 	}
 
