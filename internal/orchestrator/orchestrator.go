@@ -323,10 +323,8 @@ func runHook(ctx context.Context, rt runtime.Runtime, containerID string, hook *
 	code, err := execout.Copy(hctx, io.Discard, handle)
 	oc.exit = failedExit(code, err)
 	oc.duration = time.Since(start)
-	switch {
-	case errors.Is(err, execout.ErrUnfinished):
-		oc.err = err
-	case err != nil:
+	oc.err = err
+	if code != 0 && !errors.Is(err, execout.ErrUnfinished) {
 		oc.err = fmt.Errorf("non-zero exit: %w", err)
 	}
 	return oc, oc.err

@@ -7,7 +7,7 @@ toolchain go1.26.12
 require (
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/spf13/cobra v1.10.2
-	github.com/tagwright/core v0.10.0
+	github.com/tagwright/core v0.10.1
 	github.com/tagwright/courier v0.4.0
 	gopkg.in/yaml.v3 v3.0.1
 )

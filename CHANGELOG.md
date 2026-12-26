@@ -143,6 +143,9 @@ Lost or unusable backups:
 - **Backups with nothing in them: a mount whose source is a symlink.** Only the link was
   saved, with none of the data. Snapshots from before this release still have only the
   link.
+- **Half a dump kept as a good one.** When the connection to the container engine dropped
+  during a dump, the part that had arrived was saved and the run passed. The run now
+  fails and that snapshot is deleted.
 - A negative `ballast.retention.*` value was ignored without a word, so the other labels
   could delete what it was meant to keep.
 - After the clock had been ahead, retention could delete the snapshot the run had just

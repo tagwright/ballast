@@ -70,6 +70,7 @@ type execBehavior struct {
 	noisy  bool   // writes stdout until its connection breaks
 	silent bool   // never writes and never ends
 	out    string // written first
+	cut    bool   // the connection drops while the command still runs
 }
 
 func (f *fakeDocker) add(s string) {
@@ -153,8 +154,15 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.Copy(io.Discard, c)
 		}
 	case strings.Contains(p, "/exec/e") && strings.HasSuffix(p, "/json"):
-		// What a real engine answers for a command that is still running, too:
-		// no exit code yet reads as 0.
+		var id int
+		_, _ = fmt.Sscanf(p[strings.Index(p, "/exec/e"):], "/exec/e%d/json", &id)
+		f.mu.Lock()
+		cut := f.behavior(f.cmds[id]).cut
+		f.mu.Unlock()
+		if cut {
+			fmt.Fprint(w, `{"ID":"e","ExitCode":null,"Running":true}`)
+			return
+		}
 		fmt.Fprint(w, `{"ID":"e","ExitCode":0,"Running":false}`)
 	case strings.HasSuffix(p, "/containers/c1/stop"):
 		f.add("stop")
@@ -433,20 +441,22 @@ func TestStreamEngineFailsFirst(t *testing.T) {
 
 // The end of a cut-off dump looks like a normal end of input to restic, which
 // saves it as a good snapshot. The run must fail and delete that snapshot, for
-// a timeout and for a cancel, and say so when the delete fails.
+// a timeout, a cancel and a lost connection, and say so when the delete fails.
 func TestCutDumpSnapshotIsDeleted(t *testing.T) {
 	for name, tc := range map[string]struct {
 		cancel bool
 		forget string
-		want   error
+		want   error // nil when the connection is lost
 	}{
 		"timeout":                    {false, "", context.DeadlineExceeded},
 		"cancel":                     {true, "", context.Canceled},
 		"timeout, the delete fails":  {false, "echo 'Fatal: repository is gone' >&2; exit 1", context.DeadlineExceeded},
 		"cancel, the delete is slow": {true, "sleep 2", context.Canceled},
+		"the connection is lost":     {false, "", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
-			fd := &fakeDocker{execs: map[string]execBehavior{"dump": {silent: true, out: "half a dump"}}}
+			lost := tc.want == nil
+			fd := &fakeDocker{execs: map[string]execBehavior{"dump": {silent: !lost, cut: lost, out: "half a dump"}}}
 			eng, calls := fakeRestic(t, readsToEOF, tc.forget)
 			d := interruptDeps(t, fd.serve(t), eng)
 			spec := interruptSpec("db")
@@ -455,12 +465,15 @@ func TestCutDumpSnapshotIsDeleted(t *testing.T) {
 			defer cancel()
 			if tc.cancel {
 				time.AfterFunc(time.Second, cancel)
-			} else {
+			} else if !lost {
 				spec.Streams[0].Timeout = time.Second
 			}
 
 			err := runWithin(t, 15*time.Second, ctx, spec, d)
-			if !errors.Is(err, tc.want) {
+			if lost && (err == nil || !strings.Contains(err.Error(), "the connection to the engine ended") || strings.Contains(err.Error(), "non-zero")) {
+				t.Fatalf("run error = %v, want one that says the connection ended, and names no exit code", err)
+			}
+			if !lost && !errors.Is(err, tc.want) {
 				t.Fatalf("run error = %v, want one that wraps %v", err, tc.want)
 			}
 			if got := calls(); !contains(got, "forget "+testSnapshotID) {

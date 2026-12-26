@@ -317,7 +317,7 @@ func runStreamBackup(ctx context.Context, spec *discovery.BackupSpec, stream dis
 	oc.exit = failedExit(code, dumpErr)
 
 	if dumpErr != nil {
-		oc.err = streamError(dumpErr, backupErr)
+		oc.err = streamError(code, dumpErr, backupErr)
 		// res.SnapshotID can be set even when backupErr is non-nil:
 		// engine.Restic.Backup parses a real summary out of stdout regardless
 		// of its own error, for exactly this reason.
@@ -344,8 +344,8 @@ func runStreamBackup(ctx context.Context, spec *discovery.BackupSpec, stream dis
 // cut because the engine stopped first is the engine's failure. When the time
 // ran out or the run was cancelled, the engine's own words come along, since
 // it can have failed before that while the dump sat silent.
-func streamError(dumpErr, backupErr error) error {
-	if !errors.Is(dumpErr, execout.ErrUnfinished) {
+func streamError(code int, dumpErr, backupErr error) error {
+	if code != 0 && !errors.Is(dumpErr, execout.ErrUnfinished) {
 		return fmt.Errorf("dump exited non-zero: %w", dumpErr)
 	}
 	if backupErr == nil {
