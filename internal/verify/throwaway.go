@@ -188,12 +188,12 @@ func findDumpFile(scratchDir string) (path string, size uint64, err error) {
 // writeTar streams a tar archive of srcDir's contents (entries relative to
 // srcDir) into w, preserving file modes and ownership so a restored data
 // directory extracts into a volume with the uids the source carried. It is the
-// producer half of the tar-into-volume populate used by container mode.
-func writeTar(w io.Writer, srcDir string) error {
+// producer half of the tar-into-volume populate used by container mode, and
+// returns how many regular files it wrote. An archive gets its end only when all
+// of srcDir is in it.
+func writeTar(w io.Writer, srcDir string) (files uint64, err error) {
 	tw := tar.NewWriter(w)
-	defer tw.Close()
-
-	return filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(srcDir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -234,9 +234,16 @@ func writeTar(w io.Writer, srcDir string) error {
 			return oerr
 		}
 		defer f.Close()
-		_, cerr := io.Copy(tw, f)
-		return cerr
+		if _, err := io.Copy(tw, f); err != nil {
+			return err
+		}
+		files++
+		return nil
 	})
+	if err != nil {
+		return files, err
+	}
+	return files, tw.Close()
 }
 
 // shellQuote single-quotes s for safe interpolation into a "sh -c" command.

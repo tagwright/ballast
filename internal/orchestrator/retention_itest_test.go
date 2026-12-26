@@ -297,17 +297,23 @@ func (r *realRepo) restored(id string) map[string]string {
 	r.t.Helper()
 	target := r.t.TempDir()
 	r.restic("restore", id, "--target", target)
+	return filesIn(r.t, target)
+}
+
+// filesIn is what the files below dir hold, by their path in it.
+func filesIn(t *testing.T, dir string) map[string]string {
+	t.Helper()
 	files := map[string]string{}
-	err := filepath.WalkDir(target, func(p string, e os.DirEntry, err error) error {
+	err := filepath.WalkDir(dir, func(p string, e os.DirEntry, err error) error {
 		if err != nil || !e.Type().IsRegular() {
 			return err
 		}
 		b, err := os.ReadFile(p)
-		files[strings.TrimPrefix(p, target)] = string(b)
+		files[strings.TrimPrefix(p, dir)] = string(b)
 		return err
 	})
 	if err != nil {
-		r.t.Fatal(err)
+		t.Fatal(err)
 	}
 	return files
 }
@@ -826,6 +832,64 @@ func (r *realRepo) verify(host, loses string) *record.Verify {
 	return v
 }
 
+// diskRuntime is an engine whose volumes are folders. tar fills them for real, and
+// a probe finds them under the path of their mount.
+type diskRuntime struct {
+	*runtimetest.Runtime
+	dir     string
+	volumes map[string]string // folder by the path it is mounted at
+}
+
+func (d *diskRuntime) CreateContainer(ctx context.Context, spec runtime.ContainerSpec) (string, error) {
+	for _, m := range spec.Mounts {
+		d.volumes[m.Destination] = filepath.Join(d.dir, m.Volume)
+		if err := os.MkdirAll(d.volumes[m.Destination], 0o755); err != nil {
+			return "", err
+		}
+	}
+	return d.Runtime.CreateContainer(ctx, spec)
+}
+
+func (d *diskRuntime) Exec(ctx context.Context, _ string, spec runtime.ExecSpec) (*runtime.ExecHandle, error) {
+	script := spec.Cmd[2]
+	for path, folder := range d.volumes {
+		script = strings.ReplaceAll(script, path, folder)
+	}
+	cmd := exec.CommandContext(ctx, "sh", "-c", script)
+	cmd.Stdin = spec.Stdin
+	out, err := cmd.Output()
+	return &runtime.ExecHandle{Stdout: bytes.NewReader(out), Wait: func() (int, error) { return cmd.ProcessState.ExitCode(), err }}, nil
+}
+
+// verifyVolumes is a container-mode verify of the newest snapshot. It returns the
+// files each volume had for the probe as well.
+func (r *realRepo) verifyVolumes(host string) (*record.Verify, map[string]string) {
+	r.t.Helper()
+	spec, c, d := r.service(host, nil)
+	repo, err := BuildRepo(spec, d.Config, d.Resolver)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	rt := &diskRuntime{Runtime: runtimetest.New(), dir: r.t.TempDir(), volumes: map[string]string{}}
+	v, err := verify.Run(context.Background(), spec, c, "latest", verify.Deps{Runtime: rt, Engine: d.Engine.(*engine.Restic), Repo: repo,
+		StateDir: d.StateDir, HostID: d.HostID, HostRoots: d.Config.HostRoots, Trigger: "schedule"})
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	line, _ := json.Marshal(v)
+	r.t.Logf("verify %s", line)
+	if leaks := rt.Leaked(); len(leaks) != 0 {
+		r.t.Errorf("leaked: %v", leaks)
+	}
+	files := map[string]string{}
+	for path, folder := range rt.volumes {
+		for name, body := range filesIn(r.t, folder) {
+			files[path+name] = body
+		}
+	}
+	return v, files
+}
+
 // verdict is the result of a verify and its reason code, if there is one.
 func verdict(v *record.Verify) string {
 	if v.ReasonCode == nil {
@@ -975,5 +1039,62 @@ func TestRealResticVerifyOfAnEarlierRelease(t *testing.T) {
 		if v := r.verify("a", ""); verdict(v) != "inconclusive other" || len(v.Restored.Items) != 0 && !slices.Equal(v.Restored.Items, []string{r.path("srv/current")}) {
 			t.Errorf("include %q: verify = %s of %v, want inconclusive, and the link itself", include, verdict(v), v.Restored.Items)
 		}
+	}
+}
+
+// A container-mode verify of a service that has two volumes, one of them behind a
+// symlink, and a dump that is saved after them. It boots on the files the backup
+// saved, and never on less.
+func TestRealResticContainerVerify(t *testing.T) {
+	r := newRealRepo(t)
+	r.file("srv/app/sub/g", "second")
+	r.file("disk/v1/m", "one")
+	r.file("disk/v2/m", "two")
+	link := func(to string) {
+		_ = os.Remove(r.path("srv/media"))
+		if err := os.Symlink(to, r.path("srv/media")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link("/mnt/disk/v1")
+	r.mounts = []runtime.Mount{
+		{Type: runtime.MountVolume, Name: "app", Source: "/srv/app", Destination: "/data"},
+		{Type: runtime.MountVolume, Name: "media", Source: "/srv/media", Destination: "/media"},
+	}
+	r.labels = map[string]string{"ballast.verify.mode": "container", "ballast.verify.image": "app:1", "ballast.verify.probe": "cat /data/f /media/m",
+		"ballast.verify.expect": "firstone", "ballast.stream.db.command": "dump-db", "ballast.stream.db.filename": "db.sql"}
+	rec := r.passes("a", true, map[string]string{"dump-db": "rows"})
+	link("/mnt/disk/v2")
+
+	v, files := r.verifyVolumes("a")
+	want := map[string]string{"/data/f": "first", "/data/sub/g": "second", "/media/m": "one"}
+	if verdict(v) != "pass" || *v.SnapshotID != *rec.SnapshotID || v.Checked["files"] != 3 || !reflect.DeepEqual(files, want) {
+		t.Errorf("verify = %s of %s with %v, the volumes had %v; want a pass of %s with 3 files, %v", verdict(v), *v.SnapshotID, v.Checked, files, *rec.SnapshotID, want)
+	}
+
+	// The probe would pass on any volumes from here on.
+	r.labels["ballast.verify.probe"], r.labels["ballast.verify.expect"] = "true", ""
+	r.mounts = append(r.mounts, runtime.Mount{Type: runtime.MountVolume, Name: "new", Source: "/srv/new", Destination: "/new"})
+	if err := os.MkdirAll(r.path("srv/new"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := r.verifyVolumes("a"); verdict(v) != "inconclusive other" || !strings.Contains(*v.Reason, "volume new for /new is not in snapshot") {
+		t.Errorf("a volume added since the backup: verify = %s %v, want inconclusive, and its name", verdict(v), v.Reason)
+	}
+	r.passes("a", true, map[string]string{"dump-db": "rows"})
+	if v, _ := r.verifyVolumes("a"); verdict(v) != "pass" || v.Checked["files"] != 3 {
+		t.Errorf("an empty volume that was saved: verify = %s of %v, want a pass of 3 files", verdict(v), v.Checked)
+	}
+	r.labels["ballast.volumes"] = "app,new"
+	if v, _ := r.verifyVolumes("a"); verdict(v) != "inconclusive other" || !strings.Contains(*v.Reason, "volume media for /media is not backed up") {
+		t.Errorf("a volume that a label leaves out: verify = %s %v, want inconclusive, and its name", verdict(v), v.Reason)
+	}
+
+	// An earlier release saved the link and not the data.
+	r.labels["ballast.volumes"] = "app,media"
+	r.mounts = r.mounts[:2]
+	r.restic("backup", "--host", "app", "--tag", "ballast,fs", r.path("srv/app"), r.path("srv/media"))
+	if v, _ := r.verifyVolumes("a"); verdict(v) != "inconclusive other" || !strings.Contains(*v.Reason, "a symlink at "+r.path("srv/media")) {
+		t.Errorf("a snapshot of an earlier release: verify = %s %v, want inconclusive, and the link", verdict(v), v.Reason)
 	}
 }

@@ -22,7 +22,8 @@
 #   files-mode verify of a backup: a good one
 #   passes, with excludes, a cache folder or a Latin-1 name too, one that lost a
 #   file does not, and a mount that is a symlink is looked for where the snapshot
-#   has it.
+#   has it. And a container-mode verify, on a stand-in runtime: it boots on the
+#   volumes the backup saved, or not at all.
 #
 #   internal/manifest: which files restic leaves out for a pattern or a cache tag,
 #   compared with the ones ballast says it does.
@@ -69,7 +70,7 @@ fi
 # Every test this scenario must see pass.
 REQUIRED_TESTS="TestRealResticLockCancelPathsBackup TestRealResticLockCancelStdinBackup TestRealResticLockCancelRestore TestRealResticLockCancelPrune TestRealResticLockKilledPruneIsCleared TestRealResticLockForeignFreshLockSurvives TestRealResticLockWaitsForLiveLock TestRealResticForgetPlanThenDelete
 TestRealResticSharedFilenameKeepsEveryDump TestRealResticKeepTagsAloneKeepsTheNewest TestRealResticKeepTagsOverAPolicyOfNothing TestRealResticNegativeValueDeletesNothing TestRealResticSymlinkedMountIsRestored TestRealResticVolumeBelowALinkedFolder TestRealResticUnreadableLinkSavesTheRest TestRealResticTwoHostsKeepEverySnapshot TestRealResticOverlappingBackupsKeepEverySnapshot TestRealResticSwappedOrderKeepsEverySnapshot TestRealResticSecondHostInTheDaytime TestRealResticRebuiltHost TestRealResticRebuiltHostCleansUp TestRealResticClockWasAhead TestRealResticFirstRunAfterAnUpgrade
-TestRealResticExcludes TestRealResticFilesVerify TestRealResticExcludesWithoutAListing TestRealResticVerifyAfterTheLinkMoved TestRealResticVerifyOfAnEarlierRelease"
+TestRealResticExcludes TestRealResticFilesVerify TestRealResticExcludesWithoutAListing TestRealResticVerifyAfterTheLinkMoved TestRealResticVerifyOfAnEarlierRelease TestRealResticContainerVerify"
 
 log() { printf '\n=== %s ===\n' "$1"; }
 

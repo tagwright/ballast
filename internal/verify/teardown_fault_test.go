@@ -53,6 +53,7 @@ func containerModeFixture(t *testing.T) (*discovery.BackupSpec, *fakeRuntime, *f
 		Expect:     "re:^[1-9][0-9]*$",
 		Env:        map[string]string{"POSTGRES_PASSWORD": "boot"},
 	})
+	spec.Paths, spec.Sources = []string{dataDir}, []string{dataDir}
 	return spec, rt, eng, stateDir
 }
 

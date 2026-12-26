@@ -183,7 +183,7 @@ func TestLiveContainerModeNginx(t *testing.T) {
 	spec := &discovery.BackupSpec{
 		Service: "web", ContainerID: "web", ContainerName: "web",
 		Destination: "local", RepoPath: "web",
-		Paths: []string{src},
+		Paths: []string{src}, Sources: []string{src},
 		Verify: discovery.VerifySpec{
 			Configured: true,
 			Mode:       discovery.VerifyModeContainer,

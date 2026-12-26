@@ -84,7 +84,7 @@ func (r *run) runStreamRestore() {
 	dumpName := filepath.Base(dumpPath)
 	r.v.Restored = record.Restored{Kind: "stream", Items: []string{dumpName}}
 	r.v.Dataset = streamDataset(r.spec.Service, vspec.DataEngine, dumpName)
-	r.v.Checked["files"] = 0
+	r.v.Checked["files"] = 1
 	r.v.Checked["bytes"] = dumpSize
 
 	netID, err := prov.CreateNetwork(r.vctx, runtime.NetworkSpec{Name: netName, Labels: r.labels()})

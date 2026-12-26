@@ -49,6 +49,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -529,14 +530,32 @@ func (r *run) sweepOrphanScratch(ctx context.Context) {
 
 // --- snapshot resolution ---------------------------------------------------
 
-// resolveSnapshot lists the repository's snapshots and picks the one snapshotReq
-// names: the most recent when "latest", or the one whose id has snapshotReq as a
-// prefix. It records the resolved id and time on the record. A listing failure
+// snapshotKind tells by the tags every backup sets what a snapshot holds: "fs"
+// for the files of the service, "stream" for one of its dumps, and "" for a
+// snapshot that has neither tag.
+func snapshotKind(s engine.Snapshot) string {
+	kind := ""
+	for _, tag := range s.Tags {
+		if strings.HasPrefix(tag, "stream=") {
+			return "stream"
+		}
+		if tag == "fs" {
+			kind = "fs"
+		}
+	}
+	return kind
+}
+
+// resolveSnapshot lists the repository's snapshots and picks the one
+// snapshotReq names: the most recent when "latest", or the one whose id has
+// snapshotReq as a prefix. A backup saves the files of a service and each of
+// its streams on their own, so the most recent is the most recent of the kind
+// the mode restores. Only when no snapshot says its kind is it the most recent
+// of all. It records the resolved id and time on the record. A listing failure
 // is a backup-engine/repository error (the repository could not be listed or
 // opened), classified "other" -- deliberately NOT "runtime_unavailable", which
-// names only a missing container-runtime provisioning capability and misdirected
-// #896 triage when a restic repo-open error borrowed it. On no match it returns
-// snapshot_missing. ok is true only when a snapshot was resolved.
+// names only a missing container-runtime provisioning capability. On no match it
+// returns snapshot_missing. ok is true only when a snapshot was resolved.
 func (r *run) resolveSnapshot(snapshotReq string) (engine.Snapshot, bool) {
 	snaps, err := r.d.Engine.Snapshots(r.vctx, r.d.Repo)
 	if err != nil {
@@ -552,10 +571,22 @@ func (r *run) resolveSnapshot(snapshotReq string) (engine.Snapshot, bool) {
 	var chosen engine.Snapshot
 	found := false
 	if snapshotReq == "" || snapshotReq == "latest" {
+		want, holds := "fs", "the files of the service"
+		if r.spec.Verify.Mode == discovery.VerifyModeStreamRestore {
+			want, holds = "stream", "a stream"
+		}
+		tagged := slices.ContainsFunc(snaps, func(s engine.Snapshot) bool { return snapshotKind(s) != "" })
 		for _, s := range snaps {
+			if tagged && snapshotKind(s) != want {
+				continue
+			}
 			if !found || s.Time.After(chosen.Time) {
 				chosen, found = s, true
 			}
+		}
+		if !found {
+			r.inconclusive("snapshot_missing", fmt.Sprintf("no snapshot in the repository holds %s, which mode %s restores", holds, r.spec.Verify.Mode))
+			return engine.Snapshot{}, false
 		}
 	} else {
 		for _, s := range snaps {

@@ -6,11 +6,13 @@ package verify
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -25,9 +27,13 @@ import (
 // without a real repository.
 type fakeEngine struct {
 	snaps      []engine.Snapshot
-	snapsErr   error             // when set, Snapshots returns it (a repo open/list failure)
-	files      map[string][]byte // absolute source path -> content, laid down under Target
+	snapsErr   error                        // when set, Snapshots returns it (a repo open/list failure)
+	files      map[string][]byte            // absolute source path -> content, laid down under Target
+	snapFiles  map[string]map[string][]byte // the files of each snapshot by id, when they differ
+	links      map[string]string            // symlinks in the snapshot, by their absolute path
+	dirs       []string                     // empty folders Restore lays down beside files
 	restoreErr error
+	onRestore  func(engine.RestoreRequest) // runs once the files are there
 
 	// List fault knobs (zero value injects nothing). listErr makes List fail;
 	// listBlock makes it wait for its context to end and return that error, the
@@ -107,7 +113,11 @@ func (f *fakeEngine) Restore(_ context.Context, req engine.RestoreRequest) error
 	if f.restoreErr != nil {
 		return f.restoreErr
 	}
-	for abs, content := range f.files {
+	files := f.files
+	if f.snapFiles != nil {
+		files = f.snapFiles[req.SnapshotID]
+	}
+	for abs, content := range files {
 		if len(req.Include) > 0 && !includedBy(req.Include, abs) {
 			continue
 		}
@@ -118,6 +128,20 @@ func (f *fakeEngine) Restore(_ context.Context, req engine.RestoreRequest) error
 		if err := os.WriteFile(dst, content, 0o644); err != nil {
 			return err
 		}
+	}
+	for _, dir := range f.dirs {
+		if err := os.MkdirAll(filepath.Join(req.Target, dir), 0o755); err != nil {
+			return err
+		}
+	}
+	for abs, to := range f.links {
+		dst := filepath.Join(req.Target, abs)
+		if err := errors.Join(os.MkdirAll(filepath.Dir(dst), 0o755), os.Symlink(to, dst)); err != nil {
+			return err
+		}
+	}
+	if f.onRestore != nil {
+		f.onRestore(req)
 	}
 	return nil
 }
@@ -170,10 +194,39 @@ type fakeRuntime struct {
 
 	createdNets, createdVols, createdConts []string
 	removedNets, removedVols, removedConts []string
+	labels                                 map[string]map[string]string // of each container and network, by name
+
+	onCreate func(name string)           // runs once a container or volume is there
+	onExec   func(spec runtime.ExecSpec) // runs before a command
+	stopped  bool                        // containers read "exited" and not "running"
+	execErr  error                       // every Exec fails to start
+	stdins   []string                    // what each command had on its stdin
+	noDrain  bool                        // commands end without reading their stdin
 }
 
+// List has the service's container and every throwaway that is there.
 func (f *fakeRuntime) List(context.Context) ([]runtime.Container, error) {
-	return []runtime.Container{f.container}, nil
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	state := "running"
+	if f.stopped {
+		state = "exited"
+	}
+	out := []runtime.Container{f.container}
+	for _, name := range f.createdConts {
+		if !slices.Contains(f.removedConts, name) {
+			out = append(out, runtime.Container{ID: name, Name: name, State: state, Labels: f.labels[name]})
+		}
+	}
+	return out, nil
+}
+
+// label keeps the labels of an object that was created. f.mu is held.
+func (f *fakeRuntime) label(name string, labels map[string]string) {
+	if f.labels == nil {
+		f.labels = map[string]map[string]string{}
+	}
+	f.labels[name] = labels
 }
 func (f *fakeRuntime) Inspect(_ context.Context, id string) (runtime.Container, error) {
 	// Used by the idempotent container teardown when a remove errors: a "gone"
@@ -196,10 +249,19 @@ func (f *fakeRuntime) Restart(context.Context, string) error                    
 func (f *fakeRuntime) Close() error                                               { return nil }
 
 func (f *fakeRuntime) Exec(_ context.Context, _ string, spec runtime.ExecSpec) (*runtime.ExecHandle, error) {
+	if f.onExec != nil {
+		f.onExec(spec)
+	}
+	if f.execErr != nil {
+		return nil, f.execErr
+	}
 	// Drain any stdin (a dump import) to mimic the real adapter closing the
-	// write side after copying.
-	if spec.Stdin != nil {
-		_, _ = io.Copy(io.Discard, spec.Stdin)
+	// write side after copying. As there, a read error stays in here.
+	if spec.Stdin != nil && !f.noDrain {
+		in, _ := io.ReadAll(spec.Stdin)
+		f.mu.Lock()
+		f.stdins = append(f.stdins, string(in))
+		f.mu.Unlock()
 	}
 	cmd := ""
 	if len(spec.Cmd) > 0 {
@@ -268,6 +330,7 @@ func (f *fakeRuntime) CreateNetwork(_ context.Context, spec runtime.NetworkSpec)
 		return "", f.createNetErr
 	}
 	f.createdNets = append(f.createdNets, spec.Name)
+	f.label(spec.Name, spec.Labels)
 	return spec.Name, nil
 }
 func (f *fakeRuntime) RemoveNetwork(_ context.Context, id string) error {
@@ -280,6 +343,9 @@ func (f *fakeRuntime) RemoveNetwork(_ context.Context, id string) error {
 	return nil
 }
 func (f *fakeRuntime) CreateVolume(_ context.Context, spec runtime.VolumeSpec) (string, error) {
+	if f.onCreate != nil {
+		defer f.onCreate(spec.Name)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.createVolErr != nil {
@@ -298,6 +364,9 @@ func (f *fakeRuntime) RemoveVolume(_ context.Context, name string) error {
 	return nil
 }
 func (f *fakeRuntime) CreateContainer(_ context.Context, spec runtime.ContainerSpec) (string, error) {
+	if f.onCreate != nil {
+		defer f.onCreate(spec.Name)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.createContErr != nil {
@@ -305,6 +374,7 @@ func (f *fakeRuntime) CreateContainer(_ context.Context, spec runtime.ContainerS
 	}
 	id := spec.Name
 	f.createdConts = append(f.createdConts, id)
+	f.label(id, spec.Labels)
 	return id, nil
 }
 func (f *fakeRuntime) RemoveContainer(_ context.Context, id string, _ bool) error {
@@ -324,7 +394,9 @@ func (f *fakeRuntime) ListNetworks(context.Context) ([]runtime.Network, error) {
 	defer f.mu.Unlock()
 	var nets []runtime.Network
 	for _, n := range f.createdNets {
-		nets = append(nets, runtime.Network{Name: n, ID: n, Internal: true})
+		if !slices.Contains(f.removedNets, n) {
+			nets = append(nets, runtime.Network{Name: n, ID: n, Internal: true, Labels: f.labels[n]})
+		}
 	}
 	return nets, nil
 }

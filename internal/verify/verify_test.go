@@ -4,13 +4,19 @@
 package verify
 
 import (
+	"archive/tar"
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"reflect"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -461,7 +467,7 @@ func TestStreamRestorePass(t *testing.T) {
 	if v.Result != "pass" {
 		t.Fatalf("Result=%q reason=%q", v.Result, deref(v.Reason))
 	}
-	if v.Assertion != "probe_expect" || v.Checked["rows"] != 417 {
+	if v.Assertion != "probe_expect" || v.Checked["rows"] != 417 || v.Checked["files"] != 1 {
 		t.Errorf("assertion=%q checked=%v", v.Assertion, v.Checked)
 	}
 	if !v.Environment.NetworkIsolated || v.Environment.Kind != "throwaway-container" {
@@ -622,6 +628,7 @@ func TestContainerModePass(t *testing.T) {
 		Expect:     "re:^[1-9][0-9]*$",
 		Env:        map[string]string{"POSTGRES_PASSWORD": "boot"},
 	})
+	spec.Paths, spec.Sources = []string{dataDir}, []string{dataDir}
 
 	v := mustRun(t, spec, c, baseDeps(eng, rt, stateDir))
 	emit(t, "container-pass", v)
@@ -637,6 +644,261 @@ func TestContainerModePass(t *testing.T) {
 	}
 	if leaks := rt.leaked(); len(leaks) != 0 {
 		t.Errorf("leaked throwaway objects: %v", leaks)
+	}
+}
+
+// tarFiles reads what a volume was filled with: each file's content by its name,
+// and a folder's by its name with a slash. A cut archive is an error.
+func tarFiles(t *testing.T, archive string) map[string]string {
+	t.Helper()
+	got := map[string]string{}
+	for tr := tar.NewReader(strings.NewReader(archive)); ; {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return got
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got[h.Name] = string(body)
+	}
+}
+
+// A container-mode verify passes only on the volumes of the service, as the
+// snapshot has them. The probe here never looks at the data, like pg_isready, so
+// nothing but the verify itself can notice that a volume booted empty.
+func TestContainerModeVolumes(t *testing.T) {
+	const data, media = "/var/lib/docker/volumes/data/_data", "/var/lib/docker/volumes/media/_data"
+	const seenData, seenMedia = "/host/volumes/data/_data", "/host/volumes/media/_data"
+	live := t.TempDir() // the service's own data, which no verify may take for restored
+	if err := errors.Join(os.Mkdir(filepath.Join(live, "in"), 0o755), os.WriteFile(filepath.Join(live, "in", "f"), []byte("live"), 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string][]byte{seenData + "/a": []byte("a"), seenData + "/sub/b": []byte("b"), seenMedia + "/c": []byte("c")}
+	dump := map[string][]byte{"/db.sql": []byte("dump")}
+	snap := func(id string, hour int, tags ...string) engine.Snapshot {
+		return engine.Snapshot{ID: id, Time: baseTime.Add(time.Duration(hour) * time.Hour), Tags: tags}
+	}
+	fs, stream := snap("f5f5f5f5", 1, "ballast", "service=db", "fs"), snap("d0d0d0d0", 2, "ballast", "service=db", "stream=db")
+
+	for _, tc := range []struct {
+		name    string
+		snaps   []engine.Snapshot
+		ask     string            // "latest" when empty
+		seen    map[string]string // the path the backup saw each volume under, both when nil
+		links   map[string]string // what the manifest says of them
+		snapped map[string][]byte // the files of the snapshot, when they are not the usual ones
+		linked  map[string]string // symlinks in the snapshot
+		dirs    []string
+		tags    []string // the labels' own
+		id      string
+		result  string
+		code    string
+		reason  string
+		files   uint64
+		volumes []map[string]string
+		pulled  bool // for one that is not a pass: whether anything was restored
+	}{
+		{name: "a dump came after the files", snaps: []engine.Snapshot{fs, stream}, id: "f5f5f5f5", result: "pass", files: 3,
+			volumes: []map[string]string{{"a": "a", "sub/": "", "sub/b": "b"}, {"c": "c"}}},
+		{name: "the user has a tag that reads like a kind", snaps: []engine.Snapshot{fs, snap("d0d0d0d0", 2, "fs", "ballast", "stream=db")}, id: "f5f5f5f5", result: "pass", files: 3},
+		{name: "only dumps", snaps: []engine.Snapshot{stream}, result: "inconclusive", code: "snapshot_missing",
+			reason: "no snapshot in the repository holds the files of the service, which mode container restores"},
+		{name: "no snapshot says its kind", snaps: []engine.Snapshot{snap("01d01d01", 1), snap("f5f5f5f5", 2)}, id: "f5f5f5f5", result: "pass", files: 3},
+		{name: "a dump asked for by its id", snaps: []engine.Snapshot{fs, stream}, ask: "d0d0", id: "d0d0d0d0", result: "inconclusive", code: "other",
+			reason: "volume data for /data is not in snapshot d0d0d0d0: it has nothing at " + seenData, pulled: true},
+		{name: "a volume without files", snaps: []engine.Snapshot{fs}, snapped: map[string][]byte{seenData + "/a": []byte("a")}, dirs: []string{seenMedia}, id: "f5f5f5f5",
+			result: "pass", files: 1, volumes: []map[string]string{{"a": "a"}, {}}},
+		{name: "a volume that is not in the snapshot", snaps: []engine.Snapshot{fs}, snapped: map[string][]byte{seenData + "/a": []byte("a")}, id: "f5f5f5f5",
+			result: "inconclusive", code: "other", reason: "volume media for /media is not in snapshot f5f5f5f5: it has nothing at " + seenMedia, pulled: true},
+		{name: "a volume that is not backed up", snaps: []engine.Snapshot{fs}, seen: map[string]string{data: seenData}, id: "f5f5f5f5",
+			result: "inconclusive", code: "other", reason: "volume media for /media is not backed up: a label or discover_exclude leaves it out, or no host_roots entry covers " + media},
+		{name: "a volume behind a symlink", snaps: []engine.Snapshot{fs}, seen: map[string]string{data: seenData, media: "/host/volumes/link"},
+			links: map[string]string{"/host/volumes/link": seenMedia}, id: "f5f5f5f5", result: "pass", files: 3, volumes: []map[string]string{{"a": "a", "sub/": "", "sub/b": "b"}, {"c": "c"}}},
+		{name: "the snapshot of an earlier release has the symlink", snaps: []engine.Snapshot{fs}, snapped: map[string][]byte{seenData + "/a": []byte("a")},
+			linked: map[string]string{seenMedia: live}, id: "f5f5f5f5",
+			result: "inconclusive", code: "other", reason: "volume media for /media is not in snapshot f5f5f5f5: it has a symlink at " + seenMedia + " and not the data behind it", pulled: true},
+		{name: "a symlink above the volume leads out of the restore", snaps: []engine.Snapshot{fs}, snapped: map[string][]byte{seenData + "/a": []byte("a")},
+			seen: map[string]string{data: seenData, media: "/host/volumes/out/in"}, linked: map[string]string{"/host/volumes/out": live}, id: "f5f5f5f5",
+			result: "inconclusive", code: "other", reason: "volume media for /media is not in snapshot f5f5f5f5: /host/volumes/out/in cannot be followed inside the restored files: ", pulled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, rt, eng, stateDir := containerModeFixture(t)
+			rt.container.Mounts = []runtime.Mount{
+				{Type: runtime.MountVolume, Name: "media", Source: media, Destination: "/media"},
+				{Type: runtime.MountVolume, Name: "data", Source: data, Destination: "/data"},
+			}
+			if tc.seen == nil {
+				tc.seen = map[string]string{data: seenData, media: seenMedia}
+			}
+			spec.Paths, spec.Sources = nil, nil
+			for source, seen := range tc.seen {
+				spec.Paths, spec.Sources = append(spec.Paths, seen), append(spec.Sources, source)
+			}
+			eng.snaps, eng.links, eng.dirs = tc.snaps, tc.linked, tc.dirs
+			eng.snapFiles = map[string]map[string][]byte{"f5f5f5f5": files, "d0d0d0d0": dump}
+			if tc.snapped != nil {
+				eng.snapFiles["f5f5f5f5"] = tc.snapped
+			}
+			if tc.links != nil {
+				stageManifestRoots(t, stateDir, spec.Service, tc.id, nil, nil)
+				body, err := json.Marshal(manifest.Manifest{Record: manifest.Record, Links: tc.links})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(stateDir, "manifests", spec.Service, "run1.json"), body, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			v, err := Run(context.Background(), spec, rt.container, tc.ask, baseDeps(eng, rt, stateDir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v.Result != tc.result || tc.code != "" && deref(v.ReasonCode) != tc.code || !strings.HasPrefix(deref(v.Reason), tc.reason) {
+				t.Errorf("result=%s code=%s reason=%q, want %s %s %q", v.Result, deref(v.ReasonCode), deref(v.Reason), tc.result, tc.code, tc.reason)
+			}
+			if got := deref(v.SnapshotID); got != tc.id && !(tc.id == "" && v.SnapshotID == nil) {
+				t.Errorf("snapshot %s, want %s", got, tc.id)
+			}
+			if v.Checked["files"] != tc.files {
+				t.Errorf("checked = %v, want %d files", v.Checked, tc.files)
+			}
+			for i, want := range tc.volumes {
+				if i >= len(rt.stdins) {
+					t.Fatalf("%d volumes were filled, want %d", len(rt.stdins), len(tc.volumes))
+				}
+				if got := tarFiles(t, rt.stdins[i]); !maps.Equal(got, want) {
+					t.Errorf("volume %d was filled with %v, want %v", i, got, want)
+				}
+			}
+			if v.Result != "pass" {
+				if made := len(rt.createdNets) + len(rt.createdConts) + len(rt.createdVols); made != 0 {
+					t.Errorf("%d objects were made before it was seen that a volume is missing", made)
+				}
+				if pulled := len(eng.restores) != 0; pulled != tc.pulled {
+					t.Errorf("a restore ran: %v, want %v", pulled, tc.pulled)
+				}
+			}
+			if leaks := rt.leaked(); len(leaks) != 0 {
+				t.Errorf("leaked: %v", leaks)
+			}
+		})
+	}
+}
+
+// The newest snapshot is the newest of the kind the mode restores, whichever was
+// saved last, and one of the other kind never stands in for it.
+func TestLatestIsOfTheKindTheModeRestores(t *testing.T) {
+	stream := func(t *testing.T) (*discovery.BackupSpec, Deps) {
+		rt := &fakeRuntime{execs: streamExecs("417", 0)}
+		return streamSpec("svc"), baseDeps(streamEngine(), rt, t.TempDir())
+	}
+	files := func(t *testing.T) (*discovery.BackupSpec, Deps) {
+		return filesFixture(t, discovery.VerifySpec{Probe: "true"})
+	}
+	for name, tc := range map[string]struct {
+		mode    func(*testing.T) (*discovery.BackupSpec, Deps)
+		kinds   string // of the snapshots, oldest first
+		want    string // the id of the one it takes, which is its place
+		missing string
+	}{
+		"files, then a dump":                  {files, "fs stream=db", "0", ""},
+		"files, a dump, files":                {files, "fs stream=db fs", "2", ""},
+		"dumps alone, for files":              {files, "stream=db stream=x", "", "no snapshot in the repository holds the files of the service, which mode files restores"},
+		"a dump, then files, for a stream":    {stream, "stream=db fs", "0", ""},
+		"two dumps, for a stream":             {stream, "stream=db stream=x", "1", ""},
+		"files alone, for a stream":           {stream, "fs", "", "no snapshot in the repository holds a stream, which mode stream-restore restores"},
+		"no kind at all, for a stream":        {stream, "other other", "1", ""},
+		"one with a kind and a newer without": {files, "fs other", "0", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec, d := tc.mode(t)
+			eng := d.Engine.(*fakeEngine)
+			eng.snaps = nil
+			for i, tag := range strings.Fields(tc.kinds) {
+				eng.snaps = append(eng.snaps, engine.Snapshot{ID: fmt.Sprint(i), Time: baseTime.Add(time.Duration(i) * time.Hour), Tags: []string{"ballast", tag}})
+			}
+			slices.Reverse(eng.snaps)
+			v := mustRun(t, spec, runtime.Container{}, d)
+			if tc.missing != "" {
+				if v.Result != "inconclusive" || deref(v.ReasonCode) != "snapshot_missing" || deref(v.Reason) != tc.missing || v.SnapshotID != nil {
+					t.Errorf("result=%s code=%s reason=%q snapshot=%s, want snapshot_missing %q", v.Result, deref(v.ReasonCode), deref(v.Reason), deref(v.SnapshotID), tc.missing)
+				}
+				return
+			}
+			if v.Result != "pass" || deref(v.SnapshotID) != tc.want {
+				t.Errorf("result=%s %s of snapshot %s, want a pass of %s", v.Result, deref(v.Reason), deref(v.SnapshotID), tc.want)
+			}
+		})
+	}
+}
+
+// A volume that was filled in part is no volume, whatever tar's exit says, and
+// nothing that filled it goes on.
+func TestContainerModeVolumeNotFilled(t *testing.T) {
+	for name, tc := range map[string]struct {
+		fault   func(*fakeRuntime, *fakeEngine, *discovery.BackupSpec)
+		code    string
+		reason  string
+		archive bool // whether tar had something to read
+	}{
+		"the restored files cannot all be read": {func(_ *fakeRuntime, eng *fakeEngine, _ *discovery.BackupSpec) {
+			// Deeper than a path can be long, so that root cannot read it either.
+			eng.onRestore = func(req engine.RestoreRequest) {
+				in, err := os.OpenRoot(filepath.Join(req.Target, "/var/lib/docker/volumes/appdata/_data"))
+				if err == nil {
+					err = in.MkdirAll(strings.Repeat(strings.Repeat("d", 200)+"/", 25)+"end", 0o755)
+				}
+				if err != nil {
+					t.Error(err)
+				}
+			}
+		}, "restore_failed", "file name too long", true},
+		"tar cannot start": {func(rt *fakeRuntime, _ *fakeEngine, _ *discovery.BackupSpec) {
+			rt.execErr = errors.New("no such container")
+		}, "restore_failed", "no such container", false},
+		"tar ends early, with exit 0": {func(rt *fakeRuntime, _ *fakeEngine, _ *discovery.BackupSpec) {
+			rt.noDrain = true
+		}, "restore_failed", "tar ended before it had all of the restored files", false},
+		"tar fails": {func(rt *fakeRuntime, _ *fakeEngine, _ *discovery.BackupSpec) {
+			rt.execs[0].exit = 2
+		}, "restore_failed", "tar extract exited 2", true},
+		"tar hangs": {func(rt *fakeRuntime, _ *fakeEngine, spec *discovery.BackupSpec) {
+			rt.noDrain, rt.execs[0].hangs, rt.execs[0].stderr = true, true, "ERROR: jane@example.invalid"
+			spec.Verify.Timeout = time.Second
+		}, "restore_timeout", "the copy into the scratch volume for /var/lib/postgresql/data was cut off: the verify ran out of time after 1s", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			spec, rt, eng, stateDir := containerModeFixture(t)
+			tc.fault(rt, eng, spec)
+			v := mustRun(t, spec, rt.container, baseDeps(eng, rt, stateDir))
+			if v.Result != "inconclusive" || deref(v.ReasonCode) != tc.code || !strings.Contains(deref(v.Reason), tc.reason) {
+				t.Errorf("result=%s code=%s reason=%q, want inconclusive %s %q", v.Result, deref(v.ReasonCode), deref(v.Reason), tc.code, tc.reason)
+			}
+			if !strings.HasPrefix(deref(v.Reason), "the copy into the scratch volume for /var/lib/postgresql/data ") || strings.Contains(deref(v.Reason), "jane") {
+				t.Errorf("reason = %q, want it to name the volume and not what tar printed", deref(v.Reason))
+			}
+			if v.Checked["files"] != 0 {
+				t.Errorf("checked = %v, want no files", v.Checked)
+			}
+			if leaks := rt.leaked(); len(leaks) != 0 || !v.ScratchDestroyed {
+				t.Errorf("leaked: %v, scratch %v", leaks, deref(v.ScratchDestroyErr))
+			}
+			stacks := make([]byte, 1<<20)
+			if stacks = stacks[:goruntime.Stack(stacks, true)]; bytes.Contains(stacks, []byte("verify.writeTar")) {
+				t.Error("the goroutine that reads the restored files goes on after the verify")
+			}
+			if tc.archive != (len(rt.stdins) == 1 && len(rt.stdins[0]) > 0) {
+				t.Errorf("tar read %d archives, want one: %v", len(rt.stdins), tc.archive)
+			}
+			if end := strings.Repeat("\x00", 1024); tc.archive && strings.HasSuffix(rt.stdins[0], end) == strings.HasPrefix(name, "the restored") {
+				t.Error("an archive has to end like one when all of the files are in it, and only then")
+			}
+		})
 	}
 }
 
