@@ -612,6 +612,97 @@ func TestPostHookWithTimeoutZeroIsGivenUpOn(t *testing.T) {
 	})
 }
 
+// fullDisk is an engine that saves nothing.
+type fullDisk struct{ okEngine }
+
+func (fullDisk) Backup(context.Context, engine.BackupRequest) (engine.BackupResult, error) {
+	return engine.BackupResult{}, errors.New("disk full")
+}
+
+// A post-hook that fails or hangs can leave the service locked or in maintenance.
+// The one notification of the run says so, next to whatever else it has to say, and
+// is not an Info. The run itself ends as it would have.
+func TestNotificationTellsOfAFailedPostHook(t *testing.T) {
+	const leftBehind = " The service may still be in the state exec.pre left it in."
+	hang := make(chan struct{})
+	defer close(hang)
+	fails := runtimetest.ExecResult{Match: "maintenance off", Exit: 3}
+	hangs := runtimetest.ExecResult{Match: "maintenance off", Block: hang}
+	const exit3, gaveUp = " exec.post failed: non-zero exit: runtimetest: command exited 3.", " exec.post failed: gave up on the command before it ended (it may still be running in the container): context deadline exceeded."
+	for _, tc := range []struct {
+		name  string
+		post  runtimetest.ExecResult
+		noPre bool
+		stop  bool // ballast.stop, and the container is down
+		held  bool // no old snapshots are deleted
+		fails bool // the backup does
+		mute  bool
+		level courier.Level
+		title string
+		ends  string // of the text
+	}{
+		{name: "it works", level: courier.LevelInfo, title: "Backup OK: app", ends: "."},
+		{name: "it fails", post: fails, level: courier.LevelWarning, title: "Backup OK, exec.post failed: app", ends: exit3 + leftBehind},
+		{name: "it hangs", post: hangs, level: courier.LevelWarning, title: "Backup OK, exec.post failed: app", ends: gaveUp + leftBehind},
+		{name: "no exec.pre", post: fails, noPre: true, level: courier.LevelWarning, title: "Backup OK, exec.post failed: app", ends: exit3},
+		{name: "with other warnings", post: fails, stop: true, held: true, level: courier.LevelWarning,
+			title: "Backup OK, container not running, exec.post failed, no old snapshots deleted: app", ends: exit3 + leftBehind + " No old snapshots were deleted. A label is wrong."},
+		{name: "the backup fails", post: fails, fails: true, level: courier.LevelError, title: "Backup FAILED: app", ends: "disk full." + exit3 + leftBehind},
+		{name: "the backup fails, and it works", fails: true, level: courier.LevelError, title: "Backup FAILED: app", ends: "disk full"},
+		{name: "notifications are off", post: fails, mute: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := runtimetest.New()
+			rt.Containers = []runtime.Container{{ID: "c1", Name: "app", State: "running"}}
+			if tc.post.Match != "" {
+				rt.ExecResults = []runtimetest.ExecResult{tc.post}
+			}
+			var eng engine.Engine = okEngine{}
+			if tc.fails {
+				eng = fullDisk{}
+			}
+			d := interruptDeps(t, rt, eng)
+			notifier, sent := captureNotifier(t)
+			d.Notifier = notifier
+			spec := interruptSpec("app")
+			spec.Paths, spec.NotifySuppress = []string{t.TempDir()}, tc.mute
+			spec.ExecPost = &discovery.HookSpec{Command: "maintenance off", Timeout: 100 * time.Millisecond}
+			if !tc.noPre {
+				spec.ExecPre = &discovery.HookSpec{Command: "maintenance on", Timeout: time.Minute}
+			}
+			if tc.stop {
+				spec.Stop, rt.Containers[0].State = true, "exited"
+			}
+			if tc.held {
+				spec.RetentionHeld = []string{"A label is wrong."}
+			}
+
+			if err := RunBackup(context.Background(), spec, d); (err != nil) != tc.fails {
+				t.Errorf("RunBackup: %v, want an error: %v", err, tc.fails)
+			}
+			if rec := readRunRecord(t, d.StateDir, "app"); (rec.Exit != 0) != tc.fails {
+				t.Errorf("record exit = %d, want a failed run: %v", rec.Exit, tc.fails)
+			}
+			if tc.mute {
+				if len(sent.sent) != 0 {
+					t.Errorf("notify.suppress is set, and the run sent %+v", sent.sent)
+				}
+				return
+			}
+			if len(sent.sent) != 1 {
+				t.Fatalf("notifications = %+v, want one", sent.sent)
+			}
+			n := sent.sent[0]
+			if n.Level != tc.level || n.Title != tc.title || !strings.HasSuffix(n.Body, tc.ends) {
+				t.Errorf("%q at %v: %q\nwant %q at %v, and a text that ends with %q", n.Title, n.Level, n.Body, tc.title, tc.level, tc.ends)
+			}
+			if told := strings.Count(n.Title+n.Body, "exec.post failed"); tc.post.Match == "" && told != 0 {
+				t.Errorf("a hook that worked is said to have failed: %+v", n)
+			}
+		})
+	}
+}
+
 // Whatever goes wrong once a stop has been asked for, the container is asked
 // to start again.
 func TestStoppedContainerIsAlwaysStarted(t *testing.T) {

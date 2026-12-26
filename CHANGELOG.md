@@ -87,8 +87,11 @@ those about labels, mounts and schedules.
   uses it, after the snapshot is taken. It was ignored.
 - `ballast.stop` no longer starts a container that was already stopped. The backup runs,
   and the notification is a Warning that says the container is down.
-- A hook or a dump that never ends fails its run at its timeout. The command may go on
-  in the container.
+- An `exec.pre` or a dump that never ends fails its run at its timeout. The command may
+  go on in the container.
+- When `exec.post` fails or never ends, the run still passes, and the notification is a
+  Warning titled "Backup OK, exec.post failed". It was a plain "Backup OK". The service
+  may still be in the state `exec.pre` left it in, such as a maintenance mode.
 - Containers made by `docker compose run` are never backed up.
 - When a running and a stopped container have the same service name, the running one is
   backed up.

@@ -128,7 +128,7 @@ func (d Deps) logger() *slog.Logger {
 //  8. retention (forget), spec.Retention or the global default, unless it could
 //     delete what it should not, see checkHosts and BackupSpec.RetentionHeld
 //  9. exec.post, unconditionally, even when ctx has ended; its own failure
-//     only warns
+//     does not fail the run, but makes the notification a warning
 //  10. report the outcome to beacon, both Notify and Report
 //
 // Every step after the first failure is skipped except exec.post and the
@@ -352,7 +352,8 @@ func failedExit(code int, err error) int {
 // notify at LevelError either way. A run that found its ballast.stop container
 // down says so, and is a LevelWarning when it succeeded: a ballast killed in the
 // middle of a backup leaves a service down, and a plain "Backup OK" hides that.
-// So is one that deleted no old snapshots, since they pile up until the reason
+// So is one whose exec.post failed, since the service can still be locked or in
+// maintenance then, and one that deleted no old snapshots, since they pile up until the reason
 // is gone, and one whose own snapshot the policy did not keep.
 func reportOutcome(ctx context.Context, d Deps, spec *discovery.BackupSpec, out *runOutcome, runErr error, elapsed time.Duration, log *slog.Logger) {
 	if d.Notifier == nil {
@@ -387,21 +388,34 @@ func reportOutcome(ctx context.Context, d Deps, spec *discovery.BackupSpec, out 
 		message = runErr.Error()
 	}
 	title := "Backup OK"
+	var warnings []string // in full sentences
 	if out.downState != "" {
 		title += ", container not running"
-		n.Body += fmt.Sprintf(" The container is not running (%s), and ballast did not start it. An interrupted backup can leave a container stopped. Start it if it should be running.", out.downState)
+		warnings = append(warnings, fmt.Sprintf("The container is not running (%s), and ballast did not start it. An interrupted backup can leave a container stopped. Start it if it should be running.", out.downState))
+	}
+	if out.post != nil && out.post.err != nil {
+		title += ", exec.post failed"
+		warnings = append(warnings, fmt.Sprintf("exec.post failed: %v.", out.post.err))
+		if out.pre != nil {
+			warnings = append(warnings, "The service may still be in the state exec.pre left it in.")
+		}
 	}
 	if len(out.held) > 0 {
 		title += ", no old snapshots deleted"
-		n.Body += " No old snapshots were deleted. " + strings.Join(out.held, " ")
+		warnings = append(append(warnings, "No old snapshots were deleted."), out.held...)
 	}
 	if len(out.overtaken) > 0 {
 		title += ", another snapshot has a later time"
-		n.Body += " " + strings.Join(out.overtaken, " ")
+		warnings = append(warnings, out.overtaken...)
 	}
-	if ok && title != "Backup OK" {
-		n.Title = title + ": " + spec.Service
-		n.Level = courier.LevelWarning
+	if len(warnings) > 0 {
+		if ok {
+			n.Title = title + ": " + spec.Service
+			n.Level = courier.LevelWarning
+		} else {
+			n.Body += "."
+		}
+		n.Body += " " + strings.Join(warnings, " ")
 	}
 
 	if !spec.NotifySuppress {
