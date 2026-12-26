@@ -107,7 +107,10 @@ snapshot is not in the manifest. For each file an exclude covers, Ballast looks
 in the new snapshot, and leaves the file out only when it is not there. A file
 that is missing from the snapshot for any other reason stays in the manifest,
 and the verify of that snapshot fails. That includes a file that was created
-after the snapshot and before the manifest. `ballast.stop` prevents that. When
+after the snapshot and before the manifest. `ballast.stop` prevents that. A
+folder an exclude covers does not have to be readable: Ballast passes over what
+it cannot read there, as in a mount that no longer answers. A mount itself is
+never excluded, whatever a pattern or a cache tag beside it says. When
 the snapshot cannot be listed, no manifest is recorded. The same happens when
 two file names differ only in bytes that are not valid UTF-8 and the snapshot
 has just one of them.
@@ -172,7 +175,10 @@ Field by field (see the schema for exact types and the null rules):
   `remote` and `requested_by` to `<who>`; without it the local CLI path records
   `manual` and a null `requested_by`.
 - `snapshot_requested` is the `--snapshot` argument as given (`latest` or an
-  id); `snapshot_id` and `snapshot_time` are the snapshot actually resolved and
+  id). `latest` is the newest snapshot of what the mode restores: the files of
+  the service for `files` and `container`, and a stream for `stream-restore`. A
+  repository that has none of that kind gives `snapshot_missing`. An id is taken
+  as given. `snapshot_id` and `snapshot_time` are the snapshot actually resolved and
   restored, `null` only when none could be resolved (`snapshot_missing`).
 - `mode` is the one closed enum on this seam: `files`, `container`, or
   `stream-restore`.
@@ -213,7 +219,9 @@ Field by field (see the schema for exact types and the null rules):
   files-mode probe that ended while a process it had started kept its output
   open: the output is read for 5 more seconds.
 - `checked` is an open integer map; `files`, `bytes`, `rows` are documented
-  keys, and any other (`documents`, `objects`, ...) is permitted. `rows` is set
+  keys, and any other (`documents`, `objects`, ...) is permitted. `files` counts
+  the entries of the manifest in files mode, the regular files put into the
+  volumes in container mode, and is 1 for the dump of a stream. `rows` is set
   when the probe printed one whole number and nothing else.
 - `manifest_compare` is the files-mode diff against the backup-time manifest
   (`entries_expected`, `entries_matched`, `mismatched`, `missing`, `extra`),
@@ -225,6 +233,24 @@ Field by field (see the schema for exact types and the null rules):
 - `scratch_destroyed` and `scratch_destroy_error` report the teardown: a leaked
   scratch copy of production data is a finding in its own right, so cleanup is
   part of the evidence.
+
+**Volumes in container mode.** Each named volume of the container is filled from
+the path the backup saved it under. When one is not in the snapshot, the verify is
+`inconclusive` with `other`, its `reason` names the volume, and no container is
+made. A volume that a label or `discover_exclude` leaves out of the backup, or that
+no `host_roots` entry covers, is such a volume. An empty volume that is in the
+snapshot is fine. A volume that could not be filled to the end is `inconclusive`
+too.
+
+**Verifies side by side.** Verifies can run at the same time. While a verify has
+anything of its own, it holds a lock on
+`<state_dir>/verify-scratch/ballast-verify-<verify_id>.lock`. Each verify starts by
+removing what crashed ones left: scratch folders, containers and networks that
+carry the id of a verify whose lock is free, also when the container still runs.
+What has no lock file comes from a release before 00.07.01, or from a Ballast with
+another `state_dir`. It is removed once its verify began over 24 hours ago and none
+of its containers runs. The file system of `state_dir` has to support `flock`.
+Where it does not, a verify is `inconclusive` with `scratch_unavailable`.
 
 **Partial verify marker.** A files-mode verify of a service with
 `verify.include` or `verify.include-newest` restores one path of the snapshot,
@@ -246,7 +272,7 @@ the link leads when the verify runs. The manifest says where the data was. Witho
 a manifest that says so, the path is used as it is when the snapshot has it, and
 otherwise the link as it is now, if the snapshot has what it leads to. A snapshot
 from a release before 00.07.01 has the link itself and none of the data, so its
-verify is `inconclusive`.
+verify is `inconclusive`. This holds in files mode and in container mode.
 
 A files-mode verify without a probe is `inconclusive` with `other` when the
 snapshot has no linked manifest, and when the manifest has no entry. There is
