@@ -54,7 +54,7 @@ func (r *run) runStreamRestore() {
 	// inconclusive before any restore work (matching the golden fixtures).
 	if err := prov.PullImage(r.vctx, image); err != nil {
 		code := r.ctxReasonCode(err, "other", "image_unavailable")
-		r.inconclusive(code, fmt.Sprintf("pull %s: %v", image, err))
+		r.inconclusive(code, fmt.Sprintf("pull %s: %s", image, r.because(err)))
 		return
 	}
 
@@ -72,7 +72,7 @@ func (r *run) runStreamRestore() {
 	r.v.RestoreDurationMs = durMs(r.d.Now().Sub(restoreStart))
 	if err != nil {
 		code := r.ctxReasonCode(err, "restore_timeout", "restore_failed")
-		r.inconclusive(code, fmt.Sprintf("restore snapshot %s: %v", snap.ID, err))
+		r.inconclusive(code, fmt.Sprintf("restore snapshot %s: %s", snap.ID, r.because(err)))
 		return
 	}
 
@@ -90,7 +90,7 @@ func (r *run) runStreamRestore() {
 	netID, err := prov.CreateNetwork(r.vctx, runtime.NetworkSpec{Name: netName, Labels: r.labels()})
 	if err != nil {
 		code := r.ctxReasonCode(err, "other", "scratch_unavailable")
-		r.inconclusive(code, fmt.Sprintf("create isolated network: %v", err))
+		r.inconclusive(code, "create isolated network: "+r.because(err))
 		return
 	}
 	r.addNetworkTeardown(prov, netID)
@@ -111,7 +111,7 @@ func (r *run) runStreamRestore() {
 	}
 	if err != nil {
 		code := r.ctxReasonCode(err, "other", "other")
-		r.inconclusive(code, fmt.Sprintf("create/start throwaway container: %v", err))
+		r.inconclusive(code, "create/start throwaway container: "+r.because(err))
 		return
 	}
 

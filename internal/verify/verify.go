@@ -42,6 +42,7 @@
 package verify
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -397,16 +398,34 @@ func (r *run) ctxReasonCode(err error, timeoutCode, fallback string) string {
 	return fallback
 }
 
-// notFinished says in plain words why a command of the verify did not get to its
-// end, for the reason next to the code ctxReasonCode gives.
-func (r *run) notFinished(what string, err error) string {
+// cutOff says in plain words what ended the verify before err came about, or ""
+// when nothing did.
+func (r *run) cutOff(err error) string {
 	switch r.ctxReasonCode(err, "timeout", "") {
 	case "cancelled":
-		return what + " was cut off: the verify was cancelled"
+		return "the verify was cancelled"
 	case "timeout":
-		return fmt.Sprintf("%s was cut off: the verify ran out of time after %s", what, r.timeout)
+		return fmt.Sprintf("the verify ran out of time after %s", r.timeout)
+	}
+	return ""
+}
+
+// notFinished says why a command of the verify did not get to its end, for the
+// reason next to the code ctxReasonCode gives.
+func (r *run) notFinished(what string, err error) string {
+	if cause := r.cutOff(err); cause != "" {
+		return what + " was cut off: " + cause
 	}
 	return fmt.Sprintf("%s could not be run to its end: %v", what, err)
+}
+
+// because is err as a reason gives it: the cause in plain words first, where one
+// is known.
+func (r *run) because(err error) string {
+	if cause := cmp.Or(r.cutOff(err), engine.Cause(err)); cause != "" {
+		return cause + ": " + err.Error()
+	}
+	return err.Error()
 }
 
 // --- teardown registration helpers ----------------------------------------
@@ -638,7 +657,7 @@ func (r *run) resolveSnapshot(snapshotReq string) (engine.Snapshot, bool) {
 	snaps, err := r.d.Engine.Snapshots(r.vctx, r.d.Repo)
 	if err != nil {
 		code := r.ctxReasonCode(err, "other", "other")
-		r.inconclusive(code, fmt.Sprintf("list snapshots: %v", err))
+		r.inconclusive(code, "list snapshots: "+r.because(err))
 		return engine.Snapshot{}, false
 	}
 	if len(snaps) == 0 {

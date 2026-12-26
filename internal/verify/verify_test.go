@@ -591,6 +591,84 @@ func TestStreamRestoreHungCommand(t *testing.T) {
 	}
 }
 
+// Every step that can end a verify without a verdict says what it did and why it
+// could not, in plain words, before the message of the engine or the runtime.
+func TestInconclusiveNamesTheCause(t *testing.T) {
+	const (
+		late   = "the verify ran out of time after 1h0m0s: "
+		locked = "the repository is locked by another process, and stayed locked for 2m: "
+	)
+	timedOut := fmt.Errorf("the message: %w", context.DeadlineExceeded)
+	isLocked := fmt.Errorf("the message: %w", engine.ErrLocked)
+	type fakes struct {
+		eng *fakeEngine
+		rt  *fakeRuntime
+	}
+	for _, tc := range []struct {
+		name   string
+		mode   discovery.VerifyMode
+		fault  func(fakes)
+		code   string
+		reason string
+	}{
+		{"the list, locked", discovery.VerifyModeContainer, func(f fakes) { f.eng.snapsErr = isLocked }, "other", "list snapshots: " + locked},
+		{"the list, no repository", discovery.VerifyModeStreamRestore, func(f fakes) { f.eng.snapsErr = fmt.Errorf("the message: %w", engine.ErrNoRepository) },
+			"other", "list snapshots: there is no repository at this location: "},
+		{"the list, password", discovery.VerifyModeContainer, func(f fakes) { f.eng.snapsErr = fmt.Errorf("the message: %w", engine.ErrWrongPassword) },
+			"other", "list snapshots: the repository refused the password: "},
+		{"the list, late", discovery.VerifyModeContainer, func(f fakes) { f.eng.snapsErr = timedOut }, "other", "list snapshots: " + late},
+		{"the restore, locked", discovery.VerifyModeContainer, func(f fakes) { f.eng.restoreErr = isLocked }, "restore_failed", "restore snapshot %s: " + locked},
+		{"the restore, late", discovery.VerifyModeContainer, func(f fakes) { f.eng.restoreErr = timedOut }, "restore_timeout", "restore snapshot %s: " + late},
+		{"the restore of a dump, late", discovery.VerifyModeStreamRestore, func(f fakes) { f.eng.restoreErr = timedOut }, "restore_timeout", "restore snapshot %s: " + late},
+		{"the image, late", discovery.VerifyModeContainer, func(f fakes) { f.rt.pullErr = timedOut }, "other", "pull postgres:16: " + late},
+		{"the image for a dump, late", discovery.VerifyModeStreamRestore, func(f fakes) { f.rt.pullErr = timedOut }, "other", "pull postgres:16: " + late},
+		{"the network, late", discovery.VerifyModeContainer, func(f fakes) { f.rt.createNetErr = timedOut }, "other", "create isolated network: " + late},
+		{"the network for a dump, late", discovery.VerifyModeStreamRestore, func(f fakes) { f.rt.createNetErr = timedOut }, "other", "create isolated network: " + late},
+		{"the volume, late", discovery.VerifyModeContainer, func(f fakes) { f.rt.createVolErr = timedOut }, "other",
+			"create scratch volume for /var/lib/postgresql/data: " + late},
+		{"the volume, for another reason", discovery.VerifyModeContainer, func(f fakes) { f.rt.createVolErr = errors.New("the message") }, "scratch_unavailable",
+			"create scratch volume for /var/lib/postgresql/data: "},
+		{"the container, late", discovery.VerifyModeContainer, func(f fakes) { f.rt.createContErr = timedOut }, "other", "create/start populator container: " + late},
+		{"the container for a dump, late", discovery.VerifyModeStreamRestore, func(f fakes) { f.rt.createContErr = timedOut }, "other", "create/start throwaway container: " + late},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, rt, eng, stateDir := containerModeFixture(t)
+			if tc.mode == discovery.VerifyModeStreamRestore {
+				spec, eng = streamSpec("app-db"), streamEngine()
+			}
+			spec.Verify.Timeout = time.Hour
+			tc.fault(fakes{eng, rt})
+			v := mustRun(t, spec, rt.container, baseDeps(eng, rt, stateDir))
+			want := strings.ReplaceAll(tc.reason, "%s", deref(v.SnapshotID)) + "the message"
+			if v.Result != "inconclusive" || deref(v.ReasonCode) != tc.code || !strings.HasPrefix(deref(v.Reason), want) {
+				t.Errorf("%s %s with the reason %q, want inconclusive %s with %q", v.Result, deref(v.ReasonCode), deref(v.Reason), tc.code, want)
+			}
+		})
+	}
+
+	t.Run("the restore in files mode, late", func(t *testing.T) {
+		f := newPSC(t, true)
+		f.eng.restoreErr = timedOut
+		v := f.run(t)
+		if want := "restore snapshot " + deref(v.SnapshotID) + ": the verify ran out of time after "; deref(v.ReasonCode) != "restore_timeout" || !strings.HasPrefix(deref(v.Reason), want) {
+			t.Errorf("%s with the reason %q, want restore_timeout with %q", deref(v.ReasonCode), deref(v.Reason), want)
+		}
+	})
+	t.Run("cancelled", func(t *testing.T) {
+		spec, rt, eng, stateDir := containerModeFixture(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		eng.snapsErr = fmt.Errorf("the message: %w", context.Canceled)
+		v, err := Run(ctx, spec, rt.container, "latest", baseDeps(eng, rt, stateDir))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "list snapshots: the verify was cancelled: the message"; deref(v.ReasonCode) != "cancelled" || !strings.HasPrefix(deref(v.Reason), want) {
+			t.Errorf("%s with the reason %q, want cancelled with %q", deref(v.ReasonCode), deref(v.Reason), want)
+		}
+	})
+}
+
 type errImagePull struct{}
 
 func (errImagePull) Error() string { return "registry mirror unreachable" }
@@ -1551,6 +1629,9 @@ func TestPartialListFaultsSurface(t *testing.T) {
 		}
 		emit(t, "partial-list-timeout", v)
 		wantInconclusiveNoRestore(t, f, v, "restore_timeout")
+		if want := `for verify.include-newest "/backups/20??-??-??": the verify ran out of time after 30ms: `; !strings.Contains(deref(v.Reason), want) {
+			t.Errorf("reason = %q, want it to hold %q", deref(v.Reason), want)
+		}
 	})
 	t.Run("cancelled", func(t *testing.T) {
 		f := newPSC(t, true)
@@ -1564,6 +1645,9 @@ func TestPartialListFaultsSurface(t *testing.T) {
 		}
 		emit(t, "partial-list-cancelled", v)
 		wantInconclusiveNoRestore(t, f, v, "cancelled")
+		if want := `for verify.include-newest "/backups/20??-??-??": the verify was cancelled: `; !strings.Contains(deref(v.Reason), want) {
+			t.Errorf("reason = %q, want it to hold %q", deref(v.Reason), want)
+		}
 	})
 }
 

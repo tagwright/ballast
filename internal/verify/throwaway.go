@@ -121,7 +121,7 @@ func (r *run) confirmIsolated(netName string) (proceed bool) {
 	nets, err := insp.ListNetworks(r.vctx)
 	if err != nil {
 		code := r.ctxReasonCode(err, "other", "other")
-		r.inconclusive(code, fmt.Sprintf("cannot confirm throwaway network isolation: list networks: %v", err))
+		r.inconclusive(code, "cannot confirm throwaway network isolation: list networks: "+r.because(err))
 		return false
 	}
 	for _, n := range nets {

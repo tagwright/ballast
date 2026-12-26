@@ -76,7 +76,7 @@ func (r *run) runContainer() {
 
 	if err := prov.PullImage(r.vctx, image); err != nil {
 		code := r.ctxReasonCode(err, "other", "image_unavailable")
-		r.inconclusive(code, fmt.Sprintf("pull %s: %v", image, err))
+		r.inconclusive(code, fmt.Sprintf("pull %s: %s", image, r.because(err)))
 		return
 	}
 
@@ -94,7 +94,7 @@ func (r *run) runContainer() {
 	r.v.RestoreDurationMs = durMs(r.d.Now().Sub(restoreStart))
 	if err != nil {
 		code := r.ctxReasonCode(err, "restore_timeout", "restore_failed")
-		r.inconclusive(code, fmt.Sprintf("restore snapshot %s: %v", snap.ID, err))
+		r.inconclusive(code, fmt.Sprintf("restore snapshot %s: %s", snap.ID, r.because(err)))
 		return
 	}
 	r.v.Checked["files"] = 0
@@ -111,7 +111,7 @@ func (r *run) runContainer() {
 	netID, err := prov.CreateNetwork(r.vctx, runtime.NetworkSpec{Name: netName, Labels: r.labels()})
 	if err != nil {
 		code := r.ctxReasonCode(err, "other", "scratch_unavailable")
-		r.inconclusive(code, fmt.Sprintf("create isolated network: %v", err))
+		r.inconclusive(code, "create isolated network: "+r.because(err))
 		return
 	}
 	r.addNetworkTeardown(prov, netID)
@@ -127,7 +127,7 @@ func (r *run) runContainer() {
 		created, verr := prov.CreateVolume(r.vctx, runtime.VolumeSpec{Name: volName, Labels: r.labels()})
 		if verr != nil {
 			code := r.ctxReasonCode(verr, "other", "scratch_unavailable")
-			r.inconclusive(code, fmt.Sprintf("create scratch volume: %v", verr))
+			r.inconclusive(code, fmt.Sprintf("create scratch volume for %s: %s", m.Destination, r.because(verr)))
 			return
 		}
 		r.addVolumeTeardown(prov, created)
@@ -151,7 +151,7 @@ func (r *run) runContainer() {
 	}
 	if err != nil {
 		code := r.ctxReasonCode(err, "other", "other")
-		r.inconclusive(code, fmt.Sprintf("create/start populator container: %v", err))
+		r.inconclusive(code, "create/start populator container: "+r.because(err))
 		return
 	}
 
@@ -185,7 +185,7 @@ func (r *run) runContainer() {
 	}
 	if err != nil {
 		code := r.ctxReasonCode(err, "other", "other")
-		r.inconclusive(code, fmt.Sprintf("create/start throwaway container: %v", err))
+		r.inconclusive(code, "create/start throwaway container: "+r.because(err))
 		return
 	}
 

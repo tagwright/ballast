@@ -86,7 +86,7 @@ func (r *run) runFiles() {
 	r.v.RestoreDurationMs = durMs(r.d.Now().Sub(restoreStart))
 	if err != nil {
 		code := r.ctxReasonCode(err, "restore_timeout", "restore_failed")
-		r.inconclusive(code, fmt.Sprintf("restore snapshot %s: %v", snap.ID, err))
+		r.inconclusive(code, fmt.Sprintf("restore snapshot %s: %s", snap.ID, r.because(err)))
 		return
 	}
 
@@ -375,7 +375,7 @@ func (r *run) selectPartial(label, value, snapshotID string) (selection, bool) {
 	err := r.d.Engine.List(r.vctx, r.d.Repo, snapshotID, dir, func(n engine.Node) { nodes = append(nodes, n) })
 	if err != nil {
 		code := r.ctxReasonCode(err, "restore_timeout", "other")
-		r.inconclusive(code, fmt.Sprintf("list %s in snapshot %s for %s %q: %v", dir, snapshotID, label, value, err))
+		r.inconclusive(code, fmt.Sprintf("list %s in snapshot %s for %s %q: %s", dir, snapshotID, label, value, r.because(err)))
 		return selection{}, false
 	}
 
