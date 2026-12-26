@@ -1,7 +1,7 @@
 # Enforceability layer
 
 These are the CI-enforceable checks the [tagwright Testing Standard][std]
-calls its enforceability layer (task #552). They turn four of the standard's
+calls its enforceability layer. They turn four of the standard's
 rules from prose into gates that re-run on every CI, so the rule fails the
 build the moment it stops being true rather than living in someone's memory.
 

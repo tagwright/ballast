@@ -1,5 +1,5 @@
 # Wiring-package statement-coverage floors for ballast (Testing Standard
-# enforceability layer, task #552). Format: "<package> <floor-percent>", one
+# enforceability layer). Format: "<package> <floor-percent>", one
 # per line, blank lines and #-comments ignored.
 #
 # Scoped to the WIRING packages only — the socket-event-to-effect layer where

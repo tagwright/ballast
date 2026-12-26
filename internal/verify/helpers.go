@@ -138,7 +138,7 @@ const readyPollInterval = 500 * time.Millisecond
 // or it could be the cut that satisfies a "$" or a "\b".
 func expectMatches(expect, stdout string, cut bool) bool {
 	s := strings.TrimSpace(stdout)
-	// #519: regex is opt-in via a "re:" prefix; a bare expect is a LITERAL
+	// Regex is opt-in via a "re:" prefix; a bare expect is a LITERAL
 	// substring. The old "try to compile expect as a regex, else substring"
 	// silently gave regex meaning to any expect that happened to be a valid
 	// regex (almost all strings are), so a literal-intended expect like "1.0"

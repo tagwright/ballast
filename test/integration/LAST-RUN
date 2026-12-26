@@ -1,4 +1,4 @@
-# Live integration harness attestation (tagwright Testing Standard, task #548).
+# Live integration harness attestation (tagwright Testing Standard).
 #
 # This file records the last full operator-run of the harness. The CI-gated
 # scenarios (everything in run-all.sh) are re-run by the release job at the tag

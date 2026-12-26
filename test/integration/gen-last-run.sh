@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 techgaud
 #
-# Regenerates test/integration/LAST-RUN (tagwright Testing Standard, task #548).
+# Regenerates test/integration/LAST-RUN (tagwright Testing Standard).
 # The operator runs the harness (or at least the operator-run bucket) and then
 # runs this to stamp the attestation with the current HEAD sha and today's date.
 # The release job's check-last-run.sh asserts that sha equals the tag being

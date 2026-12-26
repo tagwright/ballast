@@ -10,7 +10,7 @@ import (
 	"github.com/tagwright/core/runtime"
 )
 
-// #600(b): an unrecognized suffix under Ballast's namespace is a typo or a
+// An unrecognized suffix under Ballast's namespace is a typo or a
 // forward-version label. Ballast neither silently ignores it (the operator
 // would never learn their label did nothing) nor skips the service over it (a
 // typo must never cost a working backup). Instead Discover records it on

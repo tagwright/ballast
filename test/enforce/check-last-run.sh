@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 techgaud
 #
-# Enforces the live-harness LAST-RUN attestation (tagwright Testing Standard,
-# task #548). Two modes:
+# Enforces the live-harness LAST-RUN attestation (tagwright Testing
+# Standard). Two modes:
 #
 #   check-last-run.sh              (enforce leg, every CI)
 #       LAST-RUN must exist and be well-formed. If it names any operator-run

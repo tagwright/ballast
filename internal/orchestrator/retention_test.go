@@ -33,7 +33,7 @@ import (
 )
 
 // ParseRetentionPolicy is Level-1 pure arithmetic that decides which backups
-// survive a forget pass (task #620). A wrong parse is silent data loss on the
+// survive a forget pass. A wrong parse is silent data loss on the
 // day a restore matters, so these test the parse by invariant over the input
 // space, not a single happy example: every recognized key, the string keys
 // (within, keep-tags), and every malformed-input path failing closed rather than

@@ -40,7 +40,7 @@ func (okEngine) Restore(context.Context, engine.RestoreRequest) error { return n
 func (okEngine) Name() string                                         { return "restic" }
 func (okEngine) Version(context.Context) string                       { return "0.19.1" }
 
-// TestRunBackupSteps_FailedRestartSurfaces is the #598 regression: when a
+// TestRunBackupSteps_FailedRestartSurfaces pins a bug that was fixed: when a
 // container ballast stopped for a consistent backup fails to restart, that
 // failure must SURFACE in the run outcome (a non-nil error, which becomes a
 // non-zero exit + error in the run record), not be swallowed as a silent
@@ -60,10 +60,10 @@ func TestRunBackupSteps_FailedRestartSurfaces(t *testing.T) {
 
 	err := runBackupSteps(context.Background(), spec, engine.Repo{URL: "/repos"}, d, slog.New(slog.NewTextHandler(io.Discard, nil)), out)
 	if err == nil {
-		t.Fatal("#598: a failed container restart after ballast.stop did not surface (silent success)")
+		t.Fatal("a failed container restart after ballast.stop did not surface (silent success)")
 	}
 	if !strings.Contains(err.Error(), "restart") {
-		t.Fatalf("#598: surfaced error does not name the restart failure: %v", err)
+		t.Fatalf("surfaced error does not name the restart failure: %v", err)
 	}
 	if !out.stopped {
 		t.Fatal("out.stopped should be true (the container was stopped for backup)")

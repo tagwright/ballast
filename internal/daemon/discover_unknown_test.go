@@ -15,7 +15,7 @@ import (
 	"github.com/tagwright/ballast/internal/schedule"
 )
 
-// #600(b): a container carrying an unrecognized ballast label suffix must be
+// A container carrying an unrecognized ballast label suffix must be
 // backed up under its recognized labels AND draw a loud operator alert naming
 // the suffix. This is the warn-and-continue contract that replaced the earlier
 // fail-closed skip: a typo must never silently cost a working backup, but it

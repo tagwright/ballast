@@ -210,14 +210,15 @@ func TestLiveContainerModeNginx(t *testing.T) {
 	assertNoItestLeftovers(t, rt)
 }
 
-// TestLiveDiscoverBackupThenVerifySameRepo is the end-to-end detection guard for
-// #896. It drives a real restic backup and a real restic verify off discovery
-// of the SAME labelled container, and asserts the verify targets the repository
+// TestLiveDiscoverBackupThenVerifySameRepo is the end-to-end guard against a
+// verify that looks in another repository than the one the backup wrote. It drives
+// a real restic backup and a real restic verify off discovery of the SAME labelled
+// container, and asserts the verify targets the repository
 // the backup wrote (equal repo_id) and finds the snapshot the backup produced
 // (equal, non-null snapshot_id). The other verify itests hand-seed the
 // repository and hand-build the BackupSpec, so they never exercise discovery ->
 // repoID -> BuildRepo on both sides and cannot catch a verify against a service
-// that was never backed up -- the exact shape of #896, where verify listed a
+// that was never backed up -- the bug this caught, where verify listed a
 // repo that the backup never created and mislabelled the resulting restic error.
 //
 // Files mode is used so no image is pulled: a files-mode verify never execs into
@@ -317,14 +318,14 @@ func TestLiveDiscoverBackupThenVerifySameRepo(t *testing.T) {
 	}
 	t.Logf("verify result=%s reason=%v repo_id=%s snapshot_id=%v", v.Result, deref(v.Reason), v.RepoID, v.SnapshotID)
 
-	// The #896 core: verify must target the repository the backup wrote and find
+	// The core of it: verify must target the repository the backup wrote and find
 	// its snapshot. A service-resolution mismatch (verify pointed at a repo that
 	// was never backed up) breaks one or both of these.
 	if v.RepoID != runRec.RepoID {
 		t.Errorf("verify repo_id %q != backup repo_id %q: verify targeted a different repository than the backup wrote", v.RepoID, runRec.RepoID)
 	}
 	if v.SnapshotID == nil {
-		t.Fatalf("verify resolved no snapshot: result=%s reason=%v -- the #896 symptom of verifying an un-backed-up service", v.Result, deref(v.Reason))
+		t.Fatalf("verify resolved no snapshot: result=%s reason=%v -- what a verify of a service that was never backed up looks like", v.Result, deref(v.Reason))
 	}
 	if *v.SnapshotID != *runRec.SnapshotID {
 		t.Errorf("verify snapshot_id %q != backup snapshot_id %q", *v.SnapshotID, *runRec.SnapshotID)

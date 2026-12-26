@@ -179,7 +179,7 @@ type fakeRuntime struct {
 	pullErr   error
 	execs     []execResult
 
-	// Provisioner fault knobs (zero value injects nothing), added for #680 so a
+	// Provisioner fault knobs (zero value injects nothing), so a
 	// wiring test can force a create or a teardown-remove to fail and assert the
 	// failure surfaces rather than being swallowed. A failed remove is NOT
 	// recorded as removed, so leaked() reflects the object still being present.

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 techgaud
 #
-# docs/TESTING.md gate-check (Testing Standard enforceability layer, #552).
+# docs/TESTING.md gate-check (Testing Standard enforceability layer).
 #
 # Asserts every test name and file path docs/TESTING.md cites actually exists
 # in the tree, so the honest-reporting doc cannot rot into citing renamed

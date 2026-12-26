@@ -31,14 +31,13 @@ import (
 	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
-// #599: a scheduled prune or integrity check runs in the scheduler goroutine
+// A scheduled prune or integrity check runs in the scheduler goroutine
 // with no exit code, so beacon is the ONLY operator-facing surface for its
 // failure. maintenance.go used to route those failures to log.Error alone,
 // which meant an operator watching beacon alerts never heard that a scheduled
 // prune failed or that a scheduled integrity check (repository-corruption
-// detection) failed. That is the #598/#655 silent-failure class, and the
-// charter says a failure must be loud. These tests lock in that each
-// maintenance failure branch now also reaches the notifier at Error level.
+// detection) failed. That is a silent failure, and a failure must be loud. These
+// tests lock in that each maintenance failure branch now also reaches the notifier at Error level.
 
 // maintCapture records every notification a beacon channel delivers to it, so
 // a test can assert a maintenance failure reached the operator-facing notifier.
@@ -205,7 +204,7 @@ func TestScheduledPruneFailure_SurfacesToNotifier(t *testing.T) {
 // TestScheduledCheckFailure_SurfacesToNotifier proves a scheduled integrity
 // check that cannot even build its repo (the BuildRepo failure branch) reaches
 // the notifier at Error level. This is the corruption-detection job, so a
-// silent failure here is the sharpest #599 case.
+// silent failure here is the worst of them.
 func TestScheduledCheckFailure_SurfacesToNotifier(t *testing.T) {
 	notifier, cap := captureNotifier(t)
 

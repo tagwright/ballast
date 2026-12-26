@@ -146,9 +146,9 @@ var (
 // always satisfy both -- the compile-time assertions above pin that -- so this
 // can only fire if a ballast-side wrapper drops one of the optional methods,
 // surfacing the skew once, by name, at startup, instead of as a per-verify
-// runtime_unavailable inconclusive that reads like a data problem. It would NOT
-// have caught #896, whose failing record was files mode and never touched a
-// provisioner; it is the defensive fix for a future wrapper.
+// runtime_unavailable inconclusive that reads like a data problem. It guards
+// against a future wrapper only: a files-mode verify never touches a provisioner,
+// so it says nothing about one that fails.
 func requireRuntimeCapabilities(rt runtime.Runtime) error {
 	if _, ok := rt.(runtime.Provisioner); !ok {
 		return fmt.Errorf("runtime %T does not implement runtime.Provisioner (PullImage/CreateContainer/CreateNetwork/CreateVolume and teardown), which ballast verify container and stream-restore modes require", rt)

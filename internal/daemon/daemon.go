@@ -5,7 +5,7 @@
 // backup daemon: it loads config, resolves secrets, builds the notifier, the
 // runtime, and the engine, runs an initial discovery pass, watches the
 // container socket for lifecycle changes, and drives the scheduler until its
-// context is cancelled. The CLI (a separate task) calls Run as its daemon
+// context is cancelled. The CLI calls Run as its daemon
 // entry point.
 package daemon
 
@@ -32,7 +32,7 @@ import (
 // cfg.Socket nor DOCKER_HOST names a socket path.
 const defaultDockerSocket = "/var/run/docker.sock"
 
-// Deps carries run's collaborators. It is the testable seam (task #549): Run
+// Deps carries run's collaborators. It is the testable seam: Run
 // builds Deps from the config file and the environment, then hands off to run;
 // a wiring test builds Deps directly with fakes (a core/runtime/runtimetest
 // Runtime, a fake engine, a fake clock) and calls run to drive the real
@@ -255,8 +255,8 @@ func buildRuntime(cfg *config.Config) (runtime.Runtime, error) {
 // compile-time assertions in internal/cli pin that for the whole module), so
 // this only fires if a ballast-side wrapper drops one of the optional methods,
 // surfacing the skew once, by name, at boot -- the airlock daemon uses the same
-// startup pattern for its own NetworkInspector requirement. It would NOT have
-// caught #896; it is the defensive fix for a future wrapper.
+// startup pattern for its own NetworkInspector requirement. It guards
+// against a future wrapper only.
 func requireRuntimeCapabilities(rt runtime.Runtime) error {
 	if _, ok := rt.(runtime.Provisioner); !ok {
 		return fmt.Errorf("runtime %T does not implement runtime.Provisioner (PullImage/CreateContainer/CreateNetwork/CreateVolume and teardown), which ballast verify container and stream-restore modes require", rt)

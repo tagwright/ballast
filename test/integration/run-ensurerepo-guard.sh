@@ -6,7 +6,7 @@
 # against a real restic repository, that EnsureRepo's would-init guard
 # (Repo.GuardInit) both auto-initializes a genuinely new service and refuses
 # to re-initialize when the guard says no, leaving no fresh repository behind.
-# This is the regression safeguard from task #231: a destination that has
+# This guards against a loss that would go unseen: a destination that has
 # vanished for a service that has backed up before must fail loudly rather than
 # be silently re-created empty.
 #

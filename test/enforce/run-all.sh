@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 techgaud
 #
-# Runs every enforceability-layer check (Testing Standard, task #552) and
+# Runs every enforceability-layer check (Testing Standard) and
 # reports a single pass/fail. Runs all of them even if an earlier one fails, so
 # one CI run surfaces every problem at once. The Go-dependent checks (coverage,
 # deadcode) need the toolchain; the text checks (skip budget, TESTING.md,

@@ -58,7 +58,7 @@ func (benignEngine) Restore(context.Context, engine.RestoreRequest) error { retu
 func (benignEngine) Name() string                                         { return "benign" }
 
 // TestRun_InjectedDumpFailureSurfaces is the exemplar Level 2 wiring test for
-// the Testing Standard (#549/#550): it drives ballast through its real
+// the Testing Standard: it drives ballast through its real
 // production entry seam, run(Deps), with the canonical fake runtime, injects a
 // failure on a runtime operation (the stream dump exec), and asserts that
 // failure SURFACES in the run record as a non-zero exit with an error, never a

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 techgaud
 #
-# Wiring-package coverage floor (Testing Standard enforceability layer, #552).
+# Wiring-package coverage floor (Testing Standard enforceability layer).
 #
 # For each "<package> <floor-percent>" line in coverage-floor.txt, runs the
 # package's unit tests with coverage and fails if statement coverage is below

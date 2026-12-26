@@ -26,7 +26,7 @@ import (
 // mount to restore, an engine that materializes one restored file, and exec
 // results that make the tar populate, the readiness poll, and the probe all
 // succeed. A test then sets a fault knob on the returned runtime and asserts the
-// failure surfaces. It is the shared setup for the #680 restore-sandbox
+// failure surfaces. It is the shared setup for the restore-sandbox
 // provisioner fault tests.
 func containerModeFixture(t *testing.T) (*discovery.BackupSpec, *fakeRuntime, *fakeEngine, string) {
 	t.Helper()
@@ -68,7 +68,7 @@ func containerModeFixture(t *testing.T) (*discovery.BackupSpec, *fakeRuntime, *f
 // --- teardown-remove faults: a failed removal of a scratch object must be
 // recorded as a possible leak of restored data, never a silent success --------
 
-// TestContainerMode_ScratchVolumeRemovalFailureSurfaces (#680): when the scratch
+// TestContainerMode_ScratchVolumeRemovalFailureSurfaces: when the scratch
 // volume holding a copy of restored production data cannot be removed, the
 // verify record must report scratch_destroyed=false with the failure, so the
 // leak is loud even though the probe itself passed.
@@ -82,14 +82,14 @@ func TestContainerMode_ScratchVolumeRemovalFailureSurfaces(t *testing.T) {
 		t.Fatalf("probe should still pass; Result=%q reason=%q", v.Result, deref(v.Reason))
 	}
 	if v.ScratchDestroyed {
-		t.Fatal("#680: a failed scratch-volume removal was recorded as fully destroyed (silent leak)")
+		t.Fatal("a failed scratch-volume removal was recorded as fully destroyed (silent leak)")
 	}
 	if v.ScratchDestroyErr == nil || !strings.Contains(*v.ScratchDestroyErr, "volume") {
-		t.Fatalf("#680: scratch_destroy_err does not name the volume removal failure: %v", deref(v.ScratchDestroyErr))
+		t.Fatalf("scratch_destroy_err does not name the volume removal failure: %v", deref(v.ScratchDestroyErr))
 	}
 }
 
-// TestContainerMode_ScratchNetworkRemovalFailureSurfaces (#680): a failed
+// TestContainerMode_ScratchNetworkRemovalFailureSurfaces: a failed
 // removal of the isolated throwaway network is likewise recorded, not swallowed.
 func TestContainerMode_ScratchNetworkRemovalFailureSurfaces(t *testing.T) {
 	spec, rt, eng, stateDir := containerModeFixture(t)
@@ -98,14 +98,14 @@ func TestContainerMode_ScratchNetworkRemovalFailureSurfaces(t *testing.T) {
 	v := mustRun(t, spec, rt.container, baseDeps(eng, rt, stateDir))
 
 	if v.ScratchDestroyed {
-		t.Fatal("#680: a failed throwaway-network removal was recorded as fully destroyed (silent)")
+		t.Fatal("a failed throwaway-network removal was recorded as fully destroyed (silent)")
 	}
 	if v.ScratchDestroyErr == nil || !strings.Contains(*v.ScratchDestroyErr, "network") {
-		t.Fatalf("#680: scratch_destroy_err does not name the network removal failure: %v", deref(v.ScratchDestroyErr))
+		t.Fatalf("scratch_destroy_err does not name the network removal failure: %v", deref(v.ScratchDestroyErr))
 	}
 }
 
-// TestContainerMode_ThrowawayContainerRemovalFailureSurfaces (#680): a failed
+// TestContainerMode_ThrowawayContainerRemovalFailureSurfaces: a failed
 // removal of the throwaway container surfaces when the container is still
 // present. This exercises the idempotent teardown's "is it already gone?"
 // branch: a genuine removal failure (container still present) must be surfaced,
@@ -118,17 +118,17 @@ func TestContainerMode_ThrowawayContainerRemovalFailureSurfaces(t *testing.T) {
 	v := mustRun(t, spec, rt.container, baseDeps(eng, rt, stateDir))
 
 	if v.ScratchDestroyed {
-		t.Fatal("#680: a failed throwaway-container removal (container still present) was recorded as destroyed (silent leak)")
+		t.Fatal("a failed throwaway-container removal (container still present) was recorded as destroyed (silent leak)")
 	}
 	if v.ScratchDestroyErr == nil || !strings.Contains(*v.ScratchDestroyErr, "container") {
-		t.Fatalf("#680: scratch_destroy_err does not name the container removal failure: %v", deref(v.ScratchDestroyErr))
+		t.Fatalf("scratch_destroy_err does not name the container removal failure: %v", deref(v.ScratchDestroyErr))
 	}
 }
 
 // --- create faults: a failed create of a sandbox object must surface as a
 // non-pass verdict AND must not leak whatever was already created -------------
 
-// TestContainerMode_CreateNetworkFailureSurfaces (#680): a failed isolated
+// TestContainerMode_CreateNetworkFailureSurfaces: a failed isolated
 // network create aborts the verify as inconclusive (never a silent pass) and
 // leaks nothing, since nothing was created before it.
 func TestContainerMode_CreateNetworkFailureSurfaces(t *testing.T) {
@@ -138,17 +138,17 @@ func TestContainerMode_CreateNetworkFailureSurfaces(t *testing.T) {
 	v := mustRun(t, spec, rt.container, baseDeps(eng, rt, stateDir))
 
 	if v.Result != "inconclusive" {
-		t.Fatalf("#680: a failed network create did not surface; Result=%q (want inconclusive)", v.Result)
+		t.Fatalf("a failed network create did not surface; Result=%q (want inconclusive)", v.Result)
 	}
 	if v.Reason == nil || !strings.Contains(*v.Reason, "network") {
-		t.Fatalf("#680: reason does not name the network create failure: %v", deref(v.Reason))
+		t.Fatalf("reason does not name the network create failure: %v", deref(v.Reason))
 	}
 	if leaks := rt.leaked(); len(leaks) != 0 {
-		t.Fatalf("#680: leaked throwaway objects after a create-network failure: %v", leaks)
+		t.Fatalf("leaked throwaway objects after a create-network failure: %v", leaks)
 	}
 }
 
-// TestContainerMode_CreateVolumeFailureTearsDownNetwork (#680): a failed scratch
+// TestContainerMode_CreateVolumeFailureTearsDownNetwork: a failed scratch
 // volume create aborts as inconclusive, and the isolated network created just
 // before it must still be torn down. This is the partial-create case where a
 // silent leak would be easiest, so it is asserted directly: leaked() must be
@@ -160,13 +160,13 @@ func TestContainerMode_CreateVolumeFailureTearsDownNetwork(t *testing.T) {
 	v := mustRun(t, spec, rt.container, baseDeps(eng, rt, stateDir))
 
 	if v.Result != "inconclusive" {
-		t.Fatalf("#680: a failed volume create did not surface; Result=%q (want inconclusive)", v.Result)
+		t.Fatalf("a failed volume create did not surface; Result=%q (want inconclusive)", v.Result)
 	}
 	if leaks := rt.leaked(); len(leaks) != 0 {
-		t.Fatalf("#680: the network created before the volume-create failure leaked: %v", leaks)
+		t.Fatalf("the network created before the volume-create failure leaked: %v", leaks)
 	}
 	if !v.ScratchDestroyed {
-		t.Fatalf("#680: teardown of the already-created network did not complete: %v", deref(v.ScratchDestroyErr))
+		t.Fatalf("teardown of the already-created network did not complete: %v", deref(v.ScratchDestroyErr))
 	}
 }
 

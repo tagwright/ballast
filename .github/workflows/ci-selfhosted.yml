@@ -1,5 +1,5 @@
-# The live integration harness as a CI gate (tagwright Testing Standard, task
-# #548). This runs on the self-hosted tagwright runner (labels tagwright,dind,
+# The live integration harness as a CI gate (tagwright Testing
+# Standard). This runs on the self-hosted tagwright runner (labels tagwright,dind,
 # self-hosted) whose jobs talk to an ISOLATED privileged dind over TLS
 # (DOCKER_HOST/DOCKER_TLS_VERIFY/DOCKER_CERT_PATH are injected by the runner
 # container, not set here), NEVER the production socket. The harness builds the

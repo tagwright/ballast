@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 techgaud
 #
-# Dead-code gate (Testing Standard enforceability layer, task #552).
+# Dead-code gate (Testing Standard enforceability layer).
 #
 # Runs golang.org/x/tools/cmd/deadcode (pinned) rooted at the real main, and
 # fails on any function unreachable from the production entrypoint. This

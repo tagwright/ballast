@@ -6,7 +6,7 @@ on:
       - 'v*'
 
 jobs:
-  # The load-bearing gate (tagwright Testing Standard, task #548): the release
+  # The load-bearing gate (tagwright Testing Standard): the release
   # runs the live harness itself, at the exact tag it is publishing, on the
   # self-hosted runner, and refuses to publish if it fails. It also asserts the
   # LAST-RUN operator attestation matches this tag. publish `needs` it, so a red

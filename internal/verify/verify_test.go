@@ -1110,7 +1110,7 @@ func TestSnapshotMissing(t *testing.T) {
 	}
 }
 
-// --- reason-code classification (#896) ------------------------------------
+// --- reason-code classification -------------------------------------------
 
 // baseOnlyRuntime exposes only the core runtime.Runtime method set. A type
 // assertion to runtime.Provisioner or runtime.NetworkInspector against it
@@ -1119,11 +1119,11 @@ func TestSnapshotMissing(t *testing.T) {
 // concrete method set narrow.
 type baseOnlyRuntime struct{ runtime.Runtime }
 
-// TestResolveSnapshotErrorNotRuntimeUnavailable pins the #896 fix: a restic
+// TestResolveSnapshotErrorNotRuntimeUnavailable pins a bug that was fixed: a restic
 // repo open/list failure is a backup-engine/repository error, classified
 // "other", and never runtime_unavailable (which names only a missing
 // container-runtime provisioning capability). Reusing runtime_unavailable here
-// is what misdirected #896 triage toward the provisioner.
+// once sent the search for a broken repository toward the provisioner.
 func TestResolveSnapshotErrorNotRuntimeUnavailable(t *testing.T) {
 	stateDir := t.TempDir()
 	eng := &fakeEngine{snapsErr: errRepoMissing{}}
@@ -1177,7 +1177,7 @@ func TestProvisionerAbsentIsRuntimeUnavailable(t *testing.T) {
 }
 
 // errRepoMissing mimics restic's "repository does not exist" as returned from
-// Snapshots when the repo was never created (the #896 shape).
+// Snapshots when the repo was never created (a service that was never backed up).
 type errRepoMissing struct{}
 
 func (errRepoMissing) Error() string {

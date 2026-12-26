@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 techgaud
 #
-# Skip-budget gate (Testing Standard enforceability layer, task #552).
+# Skip-budget gate (Testing Standard enforceability layer).
 #
 # Counts t.Skip / t.Skipf / t.SkipNow calls across the test tree, split into
 # two buckets by build tag, and enforces:

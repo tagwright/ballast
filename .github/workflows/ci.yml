@@ -32,7 +32,7 @@ jobs:
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
 
-      # Enforceability layer (Testing Standard, task #552): skip budget,
+      # Enforceability layer (Testing Standard): skip budget,
       # wiring-package coverage floor, deadcode, and the docs/TESTING.md
       # gate-check. All static / go-test-level, so they run here on the
       # hosted leg, not the self-hosted runner (which is reserved for the

@@ -5,7 +5,7 @@ package verify
 
 import "testing"
 
-// TestExpectMatches is the #519 regression: a bare expect is a LITERAL
+// TestExpectMatches pins a bug that was fixed: a bare expect is a LITERAL
 // substring (never accidentally a regex), and regex is opt-in via "re:".
 func TestExpectMatches(t *testing.T) {
 	cases := []struct {
@@ -14,7 +14,7 @@ func TestExpectMatches(t *testing.T) {
 		want        bool
 		cut         bool // out is only the start of the output
 	}{
-		// #519 false-pass cases: a literal expect must NOT match a different
+		// What once passed by mistake: a literal expect must NOT match a different
 		// string just because it is also a valid regex.
 		{"literal dot does not match any-char", "1.0", "1X0", false, false},
 		{"bare dot does not match unrelated output", ".", "garbage-unrelated", false, false},

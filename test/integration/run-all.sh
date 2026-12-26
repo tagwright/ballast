@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 techgaud
 #
-# The live integration harness aggregator (tagwright Testing Standard, task
-# #548). Runs the core end-to-end path (run.sh) and every scenario script in
+# The live integration harness aggregator (tagwright Testing
+# Standard). Runs the core end-to-end path (run.sh) and every scenario script in
 # sequence against a live Docker socket, and fails on the first failure so one
 # CI run surfaces the break. This is the single entry point the self-hosted CI
 # leg (ci-selfhosted.yml) and the release gate (release.yml) both call, so "the
