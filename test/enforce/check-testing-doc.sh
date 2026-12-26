@@ -89,7 +89,8 @@ while IFS= read -r tok; do
   # within-a-single-path-segment glob so directory-glob citations
   # (`internal/discovery/*_test.go`) resolve against the tracked file list.
   esc="$(printf '%s' "$tok" | sed -e 's/\./\\./g' -e 's#\*#[^/]*#g')"
-  if ! printf '%s\n' "$files" | grep -qE "(^|/)${esc}$"; then
+  # No pipe: under pipefail an early match can kill the writer and read as a miss.
+  if ! grep -qE "(^|/)${esc}$" <<<"$files"; then
     missing="${missing}  path:  ${tok}"$'\n'
   fi
 done <<EOF
