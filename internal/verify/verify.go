@@ -46,17 +46,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/record"
+	"github.com/tagwright/ballast/internal/ulid"
 	"github.com/tagwright/core/runtime"
 )
 
@@ -170,6 +173,7 @@ type run struct {
 
 	timeout    time.Duration // effective wall clock: the label value, or Deps.TimeoutOverride when set
 	scratchDir string
+	lock       *os.File // held while anything of this verify exists, see takeLock
 }
 
 // Run verifies snapshotReq (an id or "latest") of spec's repository per spec's
@@ -240,8 +244,9 @@ func (r *run) recoverPanic() {
 
 // teardownAll runs every registered cleanup action on a context detached from
 // the verify's own, so cleanup happens even after a timeout or cancellation,
-// and records whether the scratch was fully destroyed.
+// and records whether the scratch was fully destroyed. The lock goes last.
 func (r *run) teardownAll() {
+	defer func() { r.releaseLock(r.v.ScratchDestroyed) }()
 	if len(r.td.actions) == 0 {
 		r.v.ScratchDestroyed = true
 		r.v.ScratchDestroyErr = nil
@@ -431,9 +436,53 @@ func (r *run) plannedScratchDir(verifyID string) string {
 	return filepath.Join(r.scratchRoot(), scratchDirPrefix+verifyID)
 }
 
+// lockPath is the lock file of a verify, beside its scratch directory.
+func (r *run) lockPath(verifyID string) string {
+	return r.plannedScratchDir(verifyID) + ".lock"
+}
+
+// takeLock makes the lock file of this verify and locks it, which tells the
+// sweep of every other verify with the same state dir that this one is still
+// running. The kernel frees the lock when the process ends, however it ends. The
+// file gets its name only once it is locked, so no sweep finds it free before.
+func (r *run) takeLock() error {
+	f, err := os.CreateTemp(r.scratchRoot(), ".lock-*")
+	if err != nil {
+		return err
+	}
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		err = os.Rename(f.Name(), r.lockPath(r.v.VerifyID))
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		_ = f.Close()
+		return fmt.Errorf("lock %s: %w", r.lockPath(r.v.VerifyID), err)
+	}
+	r.lock = f
+	return nil
+}
+
+// releaseLock frees the lock, and removes its file when nothing of the verify is
+// left. A file that stays, and is free, has the next sweep take up what is left.
+func (r *run) releaseLock(clean bool) {
+	if r.lock == nil {
+		return
+	}
+	if clean {
+		if err := os.Remove(r.lockPath(r.v.VerifyID)); err != nil {
+			r.log.Warn("verify: remove the lock file", "service", r.spec.Service, "verify_id", r.v.VerifyID, "error", err)
+		}
+	}
+	_ = r.lock.Close()
+}
+
+// makeScratchDir makes the first object of every mode, so it takes the lock.
 func (r *run) makeScratchDir() error {
 	root := r.scratchRoot()
 	if err := os.MkdirAll(root, 0o700); err != nil {
+		return err
+	}
+	if err := r.takeLock(); err != nil {
 		return err
 	}
 	dir := r.plannedScratchDir(r.v.VerifyID)
@@ -450,81 +499,110 @@ func (r *run) makeScratchDir() error {
 	return nil
 }
 
-// sweepOrphans removes throwaway objects a crashed prior run left behind. It is
-// conservative so it never disturbs a concurrent live verify: it removes only
-// containers that carry our label and are not currently running, and attempts
-// to remove labelled networks (RemoveNetwork fails harmlessly on a network a
-// live verify still has attached). Named scratch volumes cannot be enumerated
-// through the runtime interface, so a hard crash (SIGKILL) can leak one; the
-// per-run teardown removes them on every softer exit path.
+// orphanAge is how old a verify without a lock file has to be before its objects
+// count as left behind.
+const orphanAge = 24 * time.Hour
+
+// remains is what the sweep finds of one verify.
+type remains struct {
+	containers []runtime.Container
+	networks   []runtime.Network
+	dir        bool
+}
+
+// sweepOrphans removes what crashed verifies left behind: containers, networks
+// and scratch directories, which hold a copy of production data. It goes by the
+// verify id each of them carries, and leaves alone what has no such id. Named
+// scratch volumes cannot be enumerated through the runtime interface, so a hard
+// crash (SIGKILL) can leak one. The per-run teardown removes them on every softer
+// exit path.
 func (r *run) sweepOrphans(ctx context.Context) {
 	prov, ok := r.d.Runtime.(runtime.Provisioner)
 	if !ok {
 		return
 	}
-	if conts, err := r.d.Runtime.List(ctx); err == nil {
-		for _, c := range conts {
-			if _, tagged := c.Labels[labelKey]; !tagged {
-				continue
-			}
-			if c.State == "running" {
-				continue
-			}
-			if err := prov.RemoveContainer(ctx, c.ID, true); err != nil {
-				r.log.Debug("verify: orphan container sweep", "container", c.ID, "error", err)
-			}
+	found := map[string]*remains{}
+	of := func(id string) *remains {
+		if found[id] == nil {
+			found[id] = &remains{}
+		}
+		return found[id]
+	}
+	conts, err := r.d.Runtime.List(ctx)
+	if err != nil {
+		return // nothing says what is still running
+	}
+	for _, c := range conts {
+		if id, tagged := c.Labels[labelKey]; tagged {
+			of(id).containers = append(of(id).containers, c)
 		}
 	}
 	if insp, ok := r.d.Runtime.(runtime.NetworkInspector); ok {
-		if nets, err := insp.ListNetworks(ctx); err == nil {
-			for _, n := range nets {
-				if _, tagged := n.Labels[labelKey]; !tagged {
-					continue
-				}
-				if err := prov.RemoveNetwork(ctx, n.ID); err != nil {
-					r.log.Debug("verify: orphan network sweep", "network", n.ID, "error", err)
-				}
+		nets, _ := insp.ListNetworks(ctx) // one that is missed holds no data, and goes once it is orphanAge old
+		for _, n := range nets {
+			if id, tagged := n.Labels[labelKey]; tagged {
+				of(id).networks = append(of(id).networks, n)
 			}
 		}
 	}
-	// A hard crash (SIGKILL) leaves the restored dump on disk because no teardown
-	// ran. Remove any scratch dir whose verify id no longer has a throwaway object,
-	// so a copy of restored production data never outlives the run that made it. A
-	// scratch whose throwaway is still present (a live verify, or an orphan still
-	// running that a controller's scoped-prefix sweep has yet to force-remove) is
-	// preserved, the same running-object correlation the container sweep trusts.
-	r.sweepOrphanScratch(ctx)
+	entries, _ := os.ReadDir(r.scratchRoot()) // there is none before the first verify
+	for _, e := range entries {
+		id, ours := strings.CutPrefix(e.Name(), scratchDirPrefix)
+		if !ours {
+			continue
+		}
+		if e.IsDir() {
+			of(id).dir = true
+		} else if id, ours = strings.CutSuffix(id, ".lock"); ours {
+			of(id)
+		}
+	}
+	for id, left := range found {
+		if began, ok := ulid.Time(id); ok {
+			r.sweepOrphan(ctx, prov, id, began, left)
+		}
+	}
 }
 
-// sweepOrphanScratch removes leftover scratch directories under scratchRoot whose
-// verify id has no throwaway container still present. It is the recovery for a
-// SIGKILL between makeScratchDir and the deferred teardown: on every softer exit
-// teardownAll already removes the scratch.
-func (r *run) sweepOrphanScratch(ctx context.Context) {
-	root := r.scratchRoot()
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return // no scratch root yet, nothing to sweep
+// sweepOrphan removes what is left of the verify id, unless it can still be
+// running. One that holds its lock is. One whose lock is free has ended, and
+// everything it left goes, a container that still runs included.
+//
+// Without a lock file it was a verify of a release that had none, or it belongs
+// to a ballast with another state dir, and could be running right now. It counts
+// as ended when it began long ago and none of its containers runs.
+func (r *run) sweepOrphan(ctx context.Context, prov runtime.Provisioner, id string, began time.Time, left *remains) {
+	lock, err := os.OpenFile(r.lockPath(id), os.O_RDWR, 0)
+	switch {
+	case err == nil:
+		defer lock.Close()
+		if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+			return
+		}
+	case !errors.Is(err, fs.ErrNotExist):
+		return
+	case time.Since(began) < orphanAge:
+		return
+	case slices.ContainsFunc(left.containers, func(c runtime.Container) bool { return c.State == "running" }):
+		return
 	}
-	live := map[string]bool{}
-	if conts, lerr := r.d.Runtime.List(ctx); lerr == nil {
-		for _, c := range conts {
-			if id, ok := c.Labels[labelKey]; ok {
-				live[id] = true
-			}
-		}
+
+	var errs []error
+	for _, c := range left.containers {
+		errs = append(errs, prov.RemoveContainer(ctx, c.ID, true))
 	}
-	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), scratchDirPrefix) {
-			continue
-		}
-		vid := strings.TrimPrefix(e.Name(), scratchDirPrefix)
-		if live[vid] {
-			continue
-		}
-		if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
-			r.log.Debug("verify: orphan scratch sweep", "dir", e.Name(), "error", err)
-		}
+	for _, n := range left.networks {
+		errs = append(errs, prov.RemoveNetwork(ctx, n.ID))
+	}
+	if left.dir {
+		errs = append(errs, os.RemoveAll(r.plannedScratchDir(id)))
+	}
+	if err := errors.Join(errs...); err != nil {
+		r.log.Warn("verify: could not remove everything a crashed verify left behind, the next verify tries again", "verify_id", id, "error", err)
+		return // and its lock file stays, as the proof that it has ended
+	}
+	if lock != nil {
+		_ = os.Remove(lock.Name())
 	}
 }
 

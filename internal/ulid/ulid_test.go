@@ -6,6 +6,7 @@ package ulid
 import (
 	"regexp"
 	"testing"
+	"time"
 )
 
 // frozen is the ulid pattern from schema/ballast/common.v1.json.
@@ -19,6 +20,25 @@ func TestNewMatchesFrozenPattern(t *testing.T) {
 		}
 		if !frozen.MatchString(id) {
 			t.Fatalf("id %q does not match frozen ulid pattern", id)
+		}
+	}
+}
+
+func TestTime(t *testing.T) {
+	before := time.Now().Truncate(time.Millisecond)
+	id, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := Time(id); !ok || got.Before(before) || got.After(time.Now()) {
+		t.Errorf("Time(%q) = %v, %v, want now", id, got, ok)
+	}
+	if got, ok := Time("01ARZ3NDEKTSV4RRFFQ69G5FAV"); !ok || got.UnixMilli() != 1469922850259 {
+		t.Errorf("Time of the example in the ULID spec = %d, %v, want 1469922850259", got.UnixMilli(), ok)
+	}
+	for _, id := range []string{"", "true", "81ARZ3NDEKTSV4RRFFQ69G5FAV", "01ARZ3NDEKTSV4RRFFQ69G5FAU", "../../../../../../../etc/x", "01ARZ3NDEKTSV4RRFFQ69G5FA\u00c9"} {
+		if _, ok := Time(id); ok {
+			t.Errorf("Time took %q for a ULID", id)
 		}
 	}
 }

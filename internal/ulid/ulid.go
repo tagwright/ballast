@@ -14,6 +14,7 @@ package ulid
 import (
 	"crypto/rand"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -40,6 +41,24 @@ func New() (string, error) {
 	}
 
 	return encode(b), nil
+}
+
+// Time returns when id was made, and false when id is not a ULID.
+func Time(id string) (time.Time, bool) {
+	if len(id) != 26 || id[0] > '7' {
+		return time.Time{}, false
+	}
+	var ms int64
+	for i, c := range id {
+		digit := strings.IndexRune(crockford, c)
+		if digit < 0 {
+			return time.Time{}, false
+		}
+		if i < 10 { // 50 bits, of which the first two are always zero
+			ms = ms<<5 | int64(digit)
+		}
+	}
+	return time.UnixMilli(ms), true
 }
 
 // encode renders the 16 bytes as 26 Crockford base32 characters. 128 bits
