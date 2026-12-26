@@ -368,6 +368,7 @@ type backupEngine struct {
 	planning  func()               // runs while the old snapshots are looked for
 	snapshots func() ([]engine.Snapshot, error)
 	restore   func(context.Context) error
+	maintain  func(ctx context.Context, repo string) error // is a prune or a check
 
 	mu             sync.Mutex
 	began          map[string][]time.Time
@@ -405,18 +406,25 @@ func (e *backupEngine) PlanForget(context.Context, engine.Repo, engine.Retention
 	return engine.ForgetPlan{Keep: []engine.Snapshot{{ID: "0123abcd", Time: time.Now()}}}, nil
 }
 
-func (e *backupEngine) Prune(context.Context, engine.Repo) error {
+func (e *backupEngine) Prune(ctx context.Context, repo engine.Repo) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	e.prunes++
-	return nil
+	e.mu.Unlock()
+	return e.maintained(ctx, repo)
 }
 
-func (e *backupEngine) Check(context.Context, engine.Repo, bool) error {
+func (e *backupEngine) Check(ctx context.Context, repo engine.Repo, _ bool) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	e.checks++
-	return nil
+	e.mu.Unlock()
+	return e.maintained(ctx, repo)
+}
+
+func (e *backupEngine) maintained(ctx context.Context, repo engine.Repo) error {
+	if e.maintain == nil {
+		return nil
+	}
+	return e.maintain(ctx, filepath.Base(repo.URL))
 }
 
 func (e *backupEngine) Snapshots(context.Context, engine.Repo) ([]engine.Snapshot, error) {

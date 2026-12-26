@@ -193,7 +193,7 @@ func run(ctx context.Context, d Deps) error {
 		return fmt.Errorf("daemon: initial discovery: %w", err)
 	}
 
-	scheduleMaintenance(sched, reg, deps, logger)
+	scheduleMaintenance(sched, reg, deps, logger, out)
 
 	watchDone := make(chan struct{})
 	go func() {

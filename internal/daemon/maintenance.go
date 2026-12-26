@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -73,13 +74,14 @@ func workingSchedules(cfg *config.Config, sched *schedule.Scheduler, log *slog.L
 // service (deduplicated by destination+repo path, since several services
 // can never share a repo path within one destination, but the same
 // distination/path pair should still only be pruned or checked once per
-// tick) and run the corresponding engine operation on each.
-func scheduleMaintenance(sched *schedule.Scheduler, reg *registry, deps orchestrator.Deps, log *slog.Logger) {
+// tick) and run the corresponding engine operation on each. Once ctx ends they
+// start on no further repository, and what ctx itself cut short is no alert.
+func scheduleMaintenance(sched *schedule.Scheduler, reg *registry, deps orchestrator.Deps, log *slog.Logger, notifier sender) {
 	if err := sched.Add(schedule.Job{
 		Name:     pruneJob,
 		Schedule: deps.Config.PruneSchedule,
 		Run: func(ctx context.Context) {
-			runMaintenance(ctx, "prune", reg, deps, log, deps.Engine.Prune)
+			runMaintenance(ctx, "prune", reg, deps, log, notifier, deps.Engine.Prune)
 		},
 	}); err != nil {
 		log.Error("daemon: schedule prune failed", "error", err)
@@ -89,7 +91,7 @@ func scheduleMaintenance(sched *schedule.Scheduler, reg *registry, deps orchestr
 		Name:     checkJob,
 		Schedule: deps.Config.CheckSchedule,
 		Run: func(ctx context.Context) {
-			runCheckMaintenance(ctx, reg, deps, log)
+			runCheckMaintenance(ctx, reg, deps, log, notifier)
 		},
 	}); err != nil {
 		log.Error("daemon: schedule check failed", "error", err)
@@ -104,27 +106,32 @@ func scheduleMaintenance(sched *schedule.Scheduler, reg *registry, deps orchestr
 // "metadata": the cheap structural check, NOT a --read-data pass, and NOT a
 // restore test. The check itself always runs; only the evidence write is gated
 // on a state dir and a stable host identity being available.
-func runCheckMaintenance(ctx context.Context, reg *registry, deps orchestrator.Deps, log *slog.Logger) {
+func runCheckMaintenance(ctx context.Context, reg *registry, deps orchestrator.Deps, log *slog.Logger, notifier sender) {
 	seen := make(map[string]bool)
 
 	for _, spec := range reg.specs() {
+		if ctx.Err() != nil {
+			return
+		}
 		key := spec.Destination + "\x00" + spec.RepoPath
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		runCheckOne(ctx, spec, deps, log)
+		runCheckOne(ctx, spec, deps, log, notifier)
 	}
 }
 
 // runCheckOne builds spec's repo, runs one metadata integrity check, logs the
-// outcome exactly as the generic maintenance path did, and writes the record.
-func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestrator.Deps, log *slog.Logger) {
+// outcome, and writes the record. Anything but a pass is an Error notification
+// with the reason of the record. Only a check that the daemon's own stop cut off
+// sends none, since its outcome says nothing about the repository.
+func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestrator.Deps, log *slog.Logger, notifier sender) {
 	repo, err := orchestrator.BuildRepo(spec, deps.Config, deps.Resolver)
 	if err != nil {
 		log.Error("daemon: maintenance failed", "action", "check", "service", spec.Service, "error", err)
-		notify(log, deps.Notifier, courier.LevelError, "Ballast: integrity check failed",
-			fmt.Sprintf("scheduled check for %s failed: %v", spec.Service, err))
+		notify(log, notifier, courier.LevelError, "Ballast: integrity check did not run",
+			fmt.Sprintf("Scheduled check of %s did not run: %v", spec.Service, err))
 		return
 	}
 
@@ -142,19 +149,19 @@ func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestra
 		ReadData:    false,
 	})
 
-	// Preserve the maintenance path's existing log lines: a pass is a completed
-	// maintenance action, a non-pass is a failed one (with the reason as the
-	// error), and neither stops the sweep over the other repositories.
+	// A non-pass does not stop the sweep over the other repositories.
 	if c.Result == "pass" {
 		log.Info("daemon: maintenance completed", "action", "check", "service", spec.Service)
 	} else {
-		reason := c.Result
-		if c.Reason != nil {
-			reason = *c.Reason
+		log.Error("daemon: maintenance failed", "action", "check", "service", spec.Service, "result", c.Result, "error", *c.Reason)
+		title := "Ballast: integrity check did not finish"
+		if c.Result == "fail" {
+			title = "Ballast: integrity check failed"
 		}
-		log.Error("daemon: maintenance failed", "action", "check", "service", spec.Service, "error", reason)
-		notify(log, deps.Notifier, courier.LevelError, "Ballast: integrity check failed",
-			fmt.Sprintf("scheduled check for %s failed: %s", spec.Service, reason))
+		if ctx.Err() == nil || *c.ReasonCode != "cancelled" {
+			notify(log, notifier, courier.LevelError, title,
+				fmt.Sprintf("Scheduled check of %s: %s (%s): %s", spec.Service, c.Result, *c.ReasonCode, *c.Reason))
+		}
 	}
 
 	// Write the evidence when a state dir and a stable host identity are both
@@ -171,10 +178,13 @@ func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestra
 
 // runMaintenance runs do against every distinct (destination, repo path)
 // pair among reg's currently known services.
-func runMaintenance(ctx context.Context, action string, reg *registry, deps orchestrator.Deps, log *slog.Logger, do func(ctx context.Context, repo engine.Repo) error) {
+func runMaintenance(ctx context.Context, action string, reg *registry, deps orchestrator.Deps, log *slog.Logger, notifier sender, do func(ctx context.Context, repo engine.Repo) error) {
 	seen := make(map[string]bool)
 
 	for _, spec := range reg.specs() {
+		if ctx.Err() != nil {
+			return
+		}
 		key := spec.Destination + "\x00" + spec.RepoPath
 		if seen[key] {
 			continue
@@ -183,7 +193,10 @@ func runMaintenance(ctx context.Context, action string, reg *registry, deps orch
 
 		if err := runMaintenanceOne(ctx, action, spec, deps, log, do); err != nil {
 			log.Error("daemon: maintenance failed", "action", action, "service", spec.Service, "error", err)
-			notify(log, deps.Notifier, courier.LevelError, "Ballast: maintenance failed",
+			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+				return
+			}
+			notify(log, notifier, courier.LevelError, "Ballast: maintenance failed",
 				fmt.Sprintf("scheduled %s for %s failed: %v", action, spec.Service, err))
 		} else {
 			log.Info("daemon: maintenance completed", "action", action, "service", spec.Service)

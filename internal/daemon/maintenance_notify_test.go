@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -26,6 +27,7 @@ import (
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/orchestrator"
+	"github.com/tagwright/ballast/internal/record"
 )
 
 // #599: a scheduled prune or integrity check runs in the scheduler goroutine
@@ -181,7 +183,7 @@ func TestScheduledPruneFailure_SurfacesToNotifier(t *testing.T) {
 	// BuildRepo succeeds (a valid destination, master-derived password, no
 	// secret env), so the failure lands on the engine op itself.
 	failPrune := func(context.Context, engine.Repo) error { return errors.New("prune boom") }
-	runMaintenance(context.Background(), "prune", reg, deps, discardLog(), failPrune)
+	runMaintenance(context.Background(), "prune", reg, deps, discardLog(), notifier, failPrune)
 
 	notes := cap.notifications()
 	if len(notes) != 1 {
@@ -217,7 +219,7 @@ func TestScheduledCheckFailure_SurfacesToNotifier(t *testing.T) {
 	}
 	spec := &discovery.BackupSpec{Service: "svc", Destination: "gone", RepoPath: "svc"}
 
-	runCheckOne(context.Background(), spec, deps, discardLog())
+	runCheckOne(context.Background(), spec, deps, discardLog(), notifier)
 
 	notes := cap.notifications()
 	if len(notes) != 1 {
@@ -229,6 +231,136 @@ func TestScheduledCheckFailure_SurfacesToNotifier(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(n.Title+n.Body), "check") {
 		t.Errorf("check-failure notification (%q / %q) should name the check action", n.Title, n.Body)
+	}
+}
+
+// TestRun_ScheduledCheckAlerts runs a scheduled check through the daemon, over a
+// real child process, for the ways it can end. Anything but a pass is an Error
+// with the reason the record has, and only errors in the repository are called a
+// failed check.
+func TestRun_ScheduledCheckAlerts(t *testing.T) {
+	const failed, unfinished = "Ballast: integrity check failed", "Ballast: integrity check did not finish"
+	for _, tc := range []struct {
+		name, script, title, opens string
+	}{
+		{"errors in the repository", "echo 'Fatal: repository contains errors' >&2; exit 1", failed, "fail (check_errors): restic reported errors: "},
+		{"no repository", "echo 'Fatal: repository does not exist' >&2; exit 10", unfinished, "inconclusive (repo_unreachable): there is no repository at this location: "},
+		{"locked", "echo 'repository is already locked' >&2; exit 11", unfinished,
+			"inconclusive (other): the repository is locked by another process, and stayed locked for 2m: "},
+		{"wrong password", "echo 'Fatal: wrong password or no key found' >&2; exit 12", unfinished, "inconclusive (repo_unreachable): the repository refused the password: "},
+		{"killed", "kill -9 $$", unfinished, "inconclusive (other): restic was killed before it finished: "},
+		{"pass", "exit 0", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			bin := filepath.Join(t.TempDir(), "restic")
+			if err := os.WriteFile(bin, []byte("#!/bin/sh\ncase \"$1\" in check) "+tc.script+";; esac\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			notifier, sent := captureNotifier(t)
+			cfg := volumeConfig(stateDir, "@every 900h")
+			cfg.PruneSchedule, cfg.CheckSchedule = "@every 900h", "@every 1s"
+			stop := startDeps(Deps{Runtime: newScriptedRuntime(volumeContainer("app", map[string]string{"ballast.enable": "true", "ballast.password-secret": "pw"})),
+				Engine: engine.NewRestic(bin), Notifier: notifier, Logger: discardLog(), Config: cfg,
+				Resolver: func(string) (string, error) { return "synthetic", nil }})
+			var records []string
+			waitUntil(t, 20*time.Second, func() bool {
+				records, _ = filepath.Glob(filepath.Join(stateDir, "checks", "app", "*.json"))
+				return len(records) > 0 && (tc.title == "" || len(sent.alerts()) > 0)
+			}, "no check record, or no alert")
+			if err := stop(); err != nil {
+				t.Error(err)
+			}
+			if tc.title == "" {
+				checkAlerts(t, sent)
+				return
+			}
+			data, err := os.ReadFile(records[0])
+			var c record.Check
+			if err := errors.Join(err, json.Unmarshal(data, &c)); err != nil || c.Reason == nil {
+				t.Fatalf("no record with a reason: %v\n%s", err, data)
+			}
+			if n := sent.alerts()[0]; n.Level != courier.LevelError || n.Title != tc.title ||
+				!strings.HasPrefix(n.Body, "Scheduled check of app: "+tc.opens) || !strings.HasSuffix(n.Body, *c.Reason) {
+				t.Errorf("alert %+v, want an Error %q with %q and the reason of the record, %q", n, tc.title, tc.opens, *c.Reason)
+			}
+		})
+	}
+}
+
+// TestRun_StopDuringMaintenance stops the daemon while a prune or a check is on
+// the third of five repositories, with a channel that never answers. It starts on
+// no further one and is gone within the time its alerts get. What the stop cut
+// short is no alert. What had failed before it is one, also when the stop came
+// before the command ended.
+func TestRun_StopDuringMaintenance(t *testing.T) {
+	cutShort := func(ctx context.Context) error {
+		<-ctx.Done()
+		return fmt.Errorf("signal: terminated: %w", ctx.Err())
+	}
+	for _, tc := range []struct {
+		name   string
+		check  bool // or a prune
+		first  error
+		third  func(context.Context) error
+		alerts int
+	}{
+		{"prune", false, nil, cutShort, 0},
+		{"check", true, nil, cutShort, 0},
+		{"prune, the first one failed", false, errors.New("no space left on device"), cutShort, 1},
+		{"check, the first one failed", true, fmt.Errorf("a pack is gone: %w", engine.ErrCheckErrors), cutShort, 1},
+		{"check, with errors found before the stop", true, nil, func(ctx context.Context) error {
+			return fmt.Errorf("a pack is gone: %w: %w", engine.ErrCheckErrors, cutShort(ctx))
+		}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				hold := make(chan struct{})
+				sent.hold = hold
+				cfg := volumeConfig(stateDir, "@every 900h")
+				cfg.PruneSchedule, cfg.CheckSchedule = "@every 1h", "@every 900h"
+				if tc.check {
+					cfg.PruneSchedule, cfg.CheckSchedule = cfg.CheckSchedule, cfg.PruneSchedule
+				}
+				var containers []runtime.Container
+				for _, name := range []string{"one", "two", "three", "four", "five"} {
+					containers = append(containers, volumeContainer(name, map[string]string{"ballast.enable": "true"}))
+				}
+				begun := 0
+				eng := &backupEngine{maintain: func(ctx context.Context, _ string) error {
+					switch begun++; begun {
+					case 1:
+						return tc.first
+					case 3:
+						return tc.third(ctx)
+					}
+					return ctx.Err()
+				}}
+				var logs syncBuffer
+				stop := startDeps(Deps{Runtime: newScriptedRuntime(containers...), Engine: eng, Notifier: notifier,
+					Logger: slog.New(slog.NewTextHandler(&logs, nil)), Config: cfg})
+				time.Sleep(time.Hour + time.Second)
+				synctest.Wait()
+
+				start := time.Now()
+				if err := stop(); err != nil {
+					t.Error(err)
+				}
+				if took := time.Since(start); took > notifyDrain {
+					t.Errorf("the daemon took %v to stop, want at most %v", took, notifyDrain)
+				}
+				if begun != 3 {
+					t.Errorf("%d repositories were started on, want 3", begun)
+				}
+				if n := strings.Count(logs.String(), "before this notification was delivered"); n != tc.alerts {
+					t.Errorf("%d alerts were on their way, want %d:\n%s", n, tc.alerts, logs.String())
+				}
+				close(hold)
+				time.Sleep(2 * notifyGiveUp) // the last send ends, so the bubble can
+			})
+		})
 	}
 }
 
