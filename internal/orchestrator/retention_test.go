@@ -876,10 +876,17 @@ func TestOwnSnapshotIsNeverDeleted(t *testing.T) {
 	}
 }
 
-// A user's own tag that only looks like a host's is not a second host.
+// A user's own tag that looks like a host's is not a second host, not even when
+// it holds a valid identity.
 func TestTagThatIsNoHost(t *testing.T) {
-	if got, err := hostRuns(t, hourly("aaa"), map[string]string{"ballast.tags": "host_id=nas,host_id="}); strings.Join(got, "") != "fff" {
-		t.Errorf("the runs ended %s (%v), want fff", got, err)
+	for _, tags := range []string{"host_id=nas,host_id=", "host_id=h_cccc3333"} {
+		if got, err := hostRuns(t, hourly("aaa"), map[string]string{"ballast.tags": tags}); strings.Join(got, "") != "fff" {
+			t.Errorf("with the tags %s the runs ended %s (%v), want fff", tags, got, err)
+		}
+	}
+	// Two hosts that both have the tag are still two hosts.
+	if got, err := hostRuns(t, hourly("ababab"), map[string]string{"ballast.tags": "host_id=h_cccc3333"}); strings.Join(got, "") != "fhFFFF" {
+		t.Errorf("the runs of two hosts ended %s (%v), want fhFFFF", got, err)
 	}
 }
 

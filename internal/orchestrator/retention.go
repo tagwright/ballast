@@ -153,8 +153,9 @@ const hostTag = "host_id="
 
 // snapshotHost returns the identity in a snapshot's host tag, or "" when it has
 // none. A tag of the user's own that has no valid identity in it does not count.
+// The user's tags come before ballast's, so the last one that fits counts.
 func snapshotHost(s engine.Snapshot) string {
-	for _, tag := range s.Tags {
+	for _, tag := range slices.Backward(s.Tags) {
 		if id, ok := strings.CutPrefix(tag, hostTag); ok && hostid.Valid(id) {
 			return id
 		}
