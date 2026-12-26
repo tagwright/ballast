@@ -12,7 +12,7 @@ import (
 
 // version is overridden at build time via -ldflags "-X main.version=...".
 // It defaults to the tree's current VERSION.
-var version = "00.07.00"
+var version = "00.07.01"
 
 func main() {
 	if err := cli.Execute(version); err != nil {

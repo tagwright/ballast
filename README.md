@@ -105,6 +105,7 @@ Images are published to `ghcr.io/tagwright/ballast` automatically when a
 its source is. `latest` is the newest of them, and `ballast --version` says which.
 The restic in the image is restic's own release, unchanged. `restic version` names
 it, and its source is on [restic's release page](https://github.com/restic/restic/releases).
+[CHANGELOG.md](CHANGELOG.md) says what changed in each release.
 
 ## Podman
 

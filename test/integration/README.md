@@ -9,7 +9,8 @@ different path. `run-all.sh` lists and runs all of them:
 - **`run.sh`** — filesystem backup/restore against a local repo: a single
   labeled container with known data in a named volume, backup, snapshot
   listing, restore, byte-diff, and (unless skipped) a daemon scheduler
-  smoke test.
+  smoke test. Before that it checks the license texts and the source label of
+  the image it built.
 - **`run-stream.sh`** — the docker-exec-stdout-piped-into-`restic --stdin`
   path: a throwaway Postgres container with a known canary row, a
   `ballast.stream.db.*` labeled dump gated by `BALLAST_ENABLE_EXEC`,
