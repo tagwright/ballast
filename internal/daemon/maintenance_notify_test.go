@@ -625,14 +625,17 @@ func (r *slowRemoval) RemoveContainer(ctx context.Context, id string, force bool
 
 // TestRun_StopDuringTheTeardown stops the daemon after a scheduled verify has
 // its verdict and before it has cleaned up. The stop did not make the verdict, so
-// a verdict that is bad is still an Error.
+// a verdict that is bad is still an Error. A channel that never answers does not
+// hold up the stop for longer than the alerts get, and the log then has the Error.
 func TestRun_StopDuringTheTeardown(t *testing.T) {
 	for name, tc := range map[string]struct {
-		exit int
-		want []alert
+		exit  int
+		hangs bool // the channel
+		want  []alert
 	}{
-		"fail": {exit: 1, want: []alert{{courier.LevelError, []string{"restore test failed", "app", "probe_failed", "probe exited 1"}}}},
-		"pass": {},
+		"fail":                                {exit: 1, want: []alert{{courier.LevelError, []string{"restore test failed", "app", "probe_failed", "probe exited 1"}}}},
+		"pass":                                {},
+		"fail, and the channel never answers": {exit: 1, hangs: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			stateDir := t.TempDir()
@@ -643,9 +646,15 @@ func TestRun_StopDuringTheTeardown(t *testing.T) {
 					"ballast.verify.mode": "stream-restore", "ballast.verify.restore": "import", "ballast.verify.probe": "count"})),
 					began: make(chan struct{}), goOn: make(chan struct{})}
 				rt.ExecResults = []runtimetest.ExecResult{{Match: "count", Exit: tc.exit}}
-				stop := startDeps(Deps{Runtime: rt, Engine: &dumpEngine{}, Notifier: notifier, Logger: discardLog(),
+				hold := make(chan struct{})
+				if tc.hangs {
+					sent.hold = hold
+				}
+				var logs syncBuffer
+				stop := startDeps(Deps{Runtime: rt, Engine: &dumpEngine{}, Notifier: notifier, Logger: slog.New(slog.NewTextHandler(&logs, nil)),
 					Config: volumeConfig(stateDir, "@daily")})
 				<-rt.began
+				start := time.Now()
 				stopped := make(chan error)
 				go func() { stopped <- stop() }()
 				synctest.Wait()
@@ -653,7 +662,15 @@ func TestRun_StopDuringTheTeardown(t *testing.T) {
 				if err := <-stopped; err != nil {
 					t.Error(err)
 				}
+				if took := time.Since(start); took > notifyDrain {
+					t.Errorf("the daemon took %v to stop, want at most %v", took, notifyDrain)
+				}
 				checkAlerts(t, sent, tc.want...)
+				if undelivered := strings.Contains(logs.String(), "before this notification was delivered") && strings.Contains(logs.String(), "Scheduled verify of app: fail (probe_failed)"); undelivered != tc.hangs {
+					t.Errorf("the log has the alert that did not get out: %v, want %v:\n%s", undelivered, tc.hangs, logs.String())
+				}
+				close(hold)
+				time.Sleep(2 * notifyGiveUp) // the last send ends, so the bubble can
 				if records, _ := filepath.Glob(filepath.Join(stateDir, "verifies", "app", "*.json")); len(records) != 1 {
 					t.Errorf("%d verify records, want 1", len(records))
 				}

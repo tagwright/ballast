@@ -490,7 +490,7 @@ func TestScheduledVerifyLooksBehindASymlinkedMount(t *testing.T) {
 	rt, eng := runtimetest.New(), &listingEngine{}
 	rt.Containers = []runtime.Container{c}
 	runScheduledVerify(context.Background(), orchestrator.Deps{Runtime: rt, Engine: eng, Config: cfg, StateDir: cfg.StateDir,
-		HostID: "h_0000000000000000", Resolver: func(string) (string, error) { return "synthetic-password", nil }}, spec, discardLog())
+		HostID: "h_0000000000000000", Resolver: func(string) (string, error) { return "synthetic-password", nil }}, spec, discardLog(), nil)
 	if want := []string{filepath.Join(dir, "disk/photos")}; !slices.Equal(eng.listed, want) {
 		t.Errorf("the verify listed %v, want %v", eng.listed, want)
 	}

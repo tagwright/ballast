@@ -42,7 +42,7 @@ func (r *registry) scheduleVerify(sched *schedule.Scheduler, deps orchestrator.D
 		Name:     verifyJobName(spec.Service),
 		Schedule: spec.Verify.Schedule,
 		Run: func(ctx context.Context) {
-			runScheduledVerify(ctx, deps, spec, log)
+			runScheduledVerify(ctx, deps, spec, log, notifier)
 		},
 	})
 	if err != nil {
@@ -63,10 +63,10 @@ func (r *registry) scheduleVerify(sched *schedule.Scheduler, deps orchestrator.D
 // cut off sends nothing either, since its outcome says nothing about the backup.
 // One that had its verdict before the stop does, even when the stop came while it
 // cleaned up.
-func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *discovery.BackupSpec, log *slog.Logger) {
+func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *discovery.BackupSpec, log *slog.Logger, notifier sender) {
 	alert := func(title, body string) {
 		if !spec.NotifySuppress {
-			notify(log, deps.Notifier, courier.LevelError, title, body)
+			notify(log, notifier, courier.LevelError, title, body)
 		}
 	}
 	const notRun = "Ballast: restore test did not run"
