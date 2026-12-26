@@ -880,7 +880,7 @@ func TestLatestIsOfTheKindTheModeRestores(t *testing.T) {
 	}
 	for name, tc := range map[string]struct {
 		mode    func(*testing.T) (*discovery.BackupSpec, Deps)
-		kinds   string // of the snapshots, oldest first
+		kinds   string // of the snapshots, oldest first, behind a tag of the user's own and a plus
 		want    string // the id of the one it takes, which is its place
 		missing string
 	}{
@@ -892,13 +892,21 @@ func TestLatestIsOfTheKindTheModeRestores(t *testing.T) {
 		"files alone, for a stream":           {stream, "fs", "", "no snapshot in the repository holds a stream, which mode stream-restore restores"},
 		"no kind at all, for a stream":        {stream, "other other", "1", ""},
 		"one with a kind and a newer without": {files, "fs other", "0", ""},
+
+		"files with the user's tag of a dump":               {files, "stream=live+fs", "0", ""},
+		"files with the user's tag of a dump, for a stream": {stream, "stream=db stream=live+fs", "0", ""},
+		"a dump with the user's tag of files, for files":    {files, "fs fs+stream=db", "0", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			spec, d := tc.mode(t)
 			eng := d.Engine.(*fakeEngine)
 			eng.snaps = nil
 			for i, tag := range strings.Fields(tc.kinds) {
-				eng.snaps = append(eng.snaps, engine.Snapshot{ID: fmt.Sprint(i), Time: baseTime.Add(time.Duration(i) * time.Hour), Tags: []string{"ballast", tag}})
+				tags := []string{"ballast", tag}
+				if own, kind, ok := strings.Cut(tag, "+"); ok {
+					tags = []string{own, "ballast", kind}
+				}
+				eng.snaps = append(eng.snaps, engine.Snapshot{ID: fmt.Sprint(i), Time: baseTime.Add(time.Duration(i) * time.Hour), Tags: tags})
 			}
 			slices.Reverse(eng.snaps)
 			v := mustRun(t, spec, runtime.Container{}, d)

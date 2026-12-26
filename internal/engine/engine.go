@@ -15,6 +15,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -213,6 +215,19 @@ type Snapshot struct {
 	Tags     []string
 	Paths    []string
 	Hostname string
+}
+
+// Kind returns the tag that says what the snapshot holds: "fs" for the files of
+// the service, "stream=<id>" for one of its dumps, and "" when it has neither. A
+// run makes at most one of each kind. The tags of the user's own come before
+// ballast's, so the last one that fits counts.
+func (s Snapshot) Kind() string {
+	for _, tag := range slices.Backward(s.Tags) {
+		if tag == "fs" || strings.HasPrefix(tag, "stream=") {
+			return tag
+		}
+	}
+	return ""
 }
 
 // Node is one entry in a snapshot's file tree.

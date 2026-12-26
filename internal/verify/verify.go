@@ -627,22 +627,6 @@ func (r *run) sweepOrphan(ctx context.Context, prov runtime.Provisioner, id stri
 
 // --- snapshot resolution ---------------------------------------------------
 
-// snapshotKind tells by the tags every backup sets what a snapshot holds: "fs"
-// for the files of the service, "stream" for one of its dumps, and "" for a
-// snapshot that has neither tag.
-func snapshotKind(s engine.Snapshot) string {
-	kind := ""
-	for _, tag := range s.Tags {
-		if strings.HasPrefix(tag, "stream=") {
-			return "stream"
-		}
-		if tag == "fs" {
-			kind = "fs"
-		}
-	}
-	return kind
-}
-
 // resolveSnapshot lists the repository's snapshots and picks the one
 // snapshotReq names: the most recent when "latest", or the one whose id has
 // snapshotReq as a prefix. A backup saves the files of a service and each of
@@ -670,11 +654,11 @@ func (r *run) resolveSnapshot(snapshotReq string) (engine.Snapshot, bool) {
 	if snapshotReq == "" || snapshotReq == "latest" {
 		want, holds := "fs", "the files of the service"
 		if r.spec.Verify.Mode == discovery.VerifyModeStreamRestore {
-			want, holds = "stream", "a stream"
+			want, holds = "stream=", "a stream"
 		}
-		tagged := slices.ContainsFunc(snaps, func(s engine.Snapshot) bool { return snapshotKind(s) != "" })
+		tagged := slices.ContainsFunc(snaps, func(s engine.Snapshot) bool { return s.Kind() != "" })
 		for _, s := range snaps {
-			if tagged && snapshotKind(s) != want {
+			if tagged && !strings.HasPrefix(s.Kind(), want) {
 				continue
 			}
 			if !found || s.Time.After(chosen.Time) {

@@ -150,18 +150,6 @@ func snapshotHost(s engine.Snapshot) string {
 	return ""
 }
 
-// snapshotKind returns the tag that says what a snapshot holds: the files of the
-// service, or which of its dumps. A run makes at most one of each kind. The tags
-// of the user's own come before ballast's, so the last one that fits counts.
-func snapshotKind(s engine.Snapshot) string {
-	for _, tag := range slices.Backward(s.Tags) {
-		if tag == "fs" || strings.HasPrefix(tag, "stream=") {
-			return tag
-		}
-	}
-	return ""
-}
-
 // history is what the snapshots of one host in the repository say about when it
 // backed up. A run with dumps saves several snapshots, so runs are told apart by
 // the snapshots of one kind.
@@ -187,7 +175,7 @@ func histories(listed []engine.Snapshot, made []string) (hosts map[string]histor
 				now = s.Time
 			}
 		} else if id := snapshotHost(s); id != "" {
-			k := [2]string{id, snapshotKind(s)}
+			k := [2]string{id, s.Kind()}
 			kinds[k] = append(kinds[k], s.Time)
 		}
 	}
