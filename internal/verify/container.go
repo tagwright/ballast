@@ -4,6 +4,7 @@
 package verify
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
@@ -58,15 +59,26 @@ func (r *run) runContainer() {
 		Network:         &netCopy,
 		NetworkIsolated: true,
 	}
-	dests := make([]string, len(vols))
-	for i, m := range vols {
-		dests[i] = m.Destination
+	dests, empty := []string{}, []string{}
+	for _, m := range vols {
+		if r.leftOut(m) {
+			empty = append(empty, m.Destination)
+		} else {
+			dests = append(dests, m.Destination)
+		}
 	}
 	r.v.Restored = record.Restored{Kind: "volumes", Items: dests}
-	r.v.Dataset = fmt.Sprintf("%s (volumes: %s)", r.spec.Service, strings.Join(dests, ", "))
+	r.v.Dataset = fmt.Sprintf("%s (volumes: %s)", r.spec.Service, cmp.Or(strings.Join(dests, ", "), "none"))
+	if len(empty) > 0 {
+		r.v.Dataset = strings.TrimSuffix(r.v.Dataset, ")") + "; not backed up, empty in this test: " + strings.Join(empty, ", ") + ")"
+	}
 
 	snap, ok := r.resolveSnapshot(r.v.SnapshotRequested)
 	if !ok {
+		return
+	}
+	if len(dests) == 0 {
+		r.inconclusive("other", "ballast.volumes.exclude and discover_exclude leave every volume of the container out of the backup, so there is nothing to restore")
 		return
 	}
 	saved, ok := r.savedPaths(vols, snap)
@@ -102,6 +114,9 @@ func (r *run) runContainer() {
 	// A volume that did not come back would boot empty, and a probe that does not
 	// look at the data would pass on nothing.
 	for i, m := range vols {
+		if saved[i] == "" {
+			continue
+		}
 		if err := isRestoredDir(r.scratchDir, saved[i]); err != nil {
 			r.inconclusive("other", fmt.Sprintf("volume %s for %s is not in snapshot %s: %v", volumeName(m), m.Destination, snap.ID, err))
 			return
@@ -120,7 +135,7 @@ func (r *run) runContainer() {
 	}
 
 	// Create one fresh scratch volume per service volume, mounted at the same
-	// destination the real service uses.
+	// destination the real service uses. One that is leftOut stays empty.
 	mounts := make([]runtime.VolumeMount, 0, len(vols))
 	for i, m := range vols {
 		volName := fmt.Sprintf("%s-vol%d", name, i)
@@ -156,6 +171,9 @@ func (r *run) runContainer() {
 	}
 
 	for i, m := range vols {
+		if saved[i] == "" {
+			continue
+		}
 		files, err := r.tarInto(popID, filepath.Join(r.scratchDir, saved[i]), m.Destination, vspec.User)
 		if err != nil {
 			code := r.ctxReasonCode(err, "restore_timeout", "restore_failed")
@@ -198,16 +216,27 @@ func (r *run) runContainer() {
 	r.assertContainerProbe(contID)
 }
 
-// savedPaths returns the path snap has the data of each volume under. It is the
-// one the backup used, after host_roots and any symlink, and not the source the
-// engine names.
+// leftOut reports whether the operator left the volume out of the backup on
+// purpose. The service would get it empty after a real restore too, so the
+// throwaway container does.
+func (r *run) leftOut(m runtime.Mount) bool {
+	return r.spec.NotSaved[m.Destination].OnPurpose && !slices.Contains(r.spec.Sources, m.Source)
+}
+
+// savedPaths returns the path snap has the data of each volume under, and "" for
+// one that is leftOut. It is the one the backup used, after host_roots and any
+// symlink, and not the source the engine names.
 func (r *run) savedPaths(vols []runtime.Mount, snap engine.Snapshot) (paths []string, ok bool) {
 	spec := r.specAsSaved(snap, r.linkedManifest(snap.ID))
 	for _, m := range vols {
+		if r.leftOut(m) {
+			paths = append(paths, "")
+			continue
+		}
 		i := slices.Index(spec.Sources, m.Source)
 		if i < 0 {
-			r.inconclusive("other", fmt.Sprintf("volume %s for %s is not backed up: a label or discover_exclude leaves it out, or no host_roots entry covers %s",
-				volumeName(m), m.Destination, m.Source))
+			why := cmp.Or(r.spec.NotSaved[m.Destination].Why, "ballast did not see it when it read the labels")
+			r.inconclusive("other", fmt.Sprintf("volume %s for %s is not backed up: %s", volumeName(m), m.Destination, why))
 			return nil, false
 		}
 		paths = append(paths, spec.Paths[i])

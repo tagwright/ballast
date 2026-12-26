@@ -380,6 +380,38 @@ func resolveMounts(c runtime.Container, norm map[string]string, cfg *config.Conf
 	return backed, warnings
 }
 
+// notSaved says of each mount that is not in backed why it is not.
+func notSaved(mounts []runtime.Mount, backed []backedMount, norm map[string]string, cfg *config.Config) map[string]NotSaved {
+	const label, exclude = "volumes", "volumes.exclude"
+	named := func(m runtime.Mount, by string) bool {
+		return len(selectByTokens([]runtime.Mount{m}, splitCSV(norm[by]))) > 0
+	}
+	out := map[string]NotSaved{}
+	for _, m := range mounts {
+		if slices.ContainsFunc(backed, func(b backedMount) bool { return b.Dest == m.Destination }) {
+			continue
+		}
+		var why NotSaved
+		_, covered := translateHostPath(m.Source, cfg.HostRoots)
+		switch {
+		case named(m, exclude):
+			why.OnPurpose = true
+		case matchesAnyGlob(cfg.DiscoverExclude, m.Name, m.Source, m.Destination):
+			if why.OnPurpose = !named(m, label); !why.OnPurpose {
+				why.Why = "ballast.volumes names it, but discover_exclude leaves it out"
+			}
+		case strings.TrimSpace(norm[label]) != "" && !named(m, label):
+			why.Why = "ballast.volumes does not name it. If that is on purpose, name it in ballast.volumes.exclude"
+		case !covered:
+			why.Why = fmt.Sprintf("no host_roots entry covers its folder on the host, %q", m.Source)
+		default:
+			why.Why = "ballast backs up no tmpfs, socket or time zone file"
+		}
+		out[m.Destination] = why
+	}
+	return out
+}
+
 // mapContainerPath maps an absolute container-side path to the ballast-visible
 // path it is backed up under: the backed-up mount whose destination equals p
 // or is its longest prefix on a "/" boundary, with the remainder appended to

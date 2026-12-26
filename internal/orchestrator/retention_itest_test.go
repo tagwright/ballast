@@ -1113,11 +1113,17 @@ func TestRealResticContainerVerify(t *testing.T) {
 	}
 	r.labels["ballast.volumes"] = "app,new"
 	if v, _ := r.verifyVolumes("a"); verdict(v) != "inconclusive other" || !strings.Contains(*v.Reason, "volume media for /media is not backed up") {
-		t.Errorf("a volume that a label leaves out: verify = %s %v, want inconclusive, and its name", verdict(v), v.Reason)
+		t.Errorf("a volume that ballast.volumes does not list: verify = %s %v, want inconclusive, and its name", verdict(v), v.Reason)
+	}
+	r.labels["ballast.volumes.exclude"] = "media"
+	want = map[string]string{"/data/f": "first", "/data/sub/g": "second"}
+	if v, files := r.verifyVolumes("a"); verdict(v) != "pass" || !slices.Equal(v.Restored.Items, []string{"/data", "/new"}) ||
+		!strings.Contains(v.Dataset, "empty in this test: /media") || !reflect.DeepEqual(files, want) {
+		t.Errorf("a volume left out by name: verify = %s of %v, %q, the volumes had %v; want a pass on the others with %v", verdict(v), v.Restored.Items, v.Dataset, files, want)
 	}
 
 	// An earlier release saved the link and not the data.
-	r.labels["ballast.volumes"] = "app,media"
+	r.labels["ballast.volumes"], r.labels["ballast.volumes.exclude"] = "app,media", ""
 	r.mounts = r.mounts[:2]
 	r.restic("backup", "--host", "app", "--tag", "ballast,fs", r.path("srv/app"), r.path("srv/media"))
 	if v, _ := r.verifyVolumes("a"); verdict(v) != "inconclusive other" || !strings.Contains(*v.Reason, "a symlink at "+r.path("srv/media")) {

@@ -775,7 +775,7 @@ func durMs(d time.Duration) uint64 {
 func sortedVolumeMounts(c runtime.Container) []runtime.Mount {
 	var vols []runtime.Mount
 	for _, m := range c.Mounts {
-		if m.Type == runtime.MountVolume && m.Source != "" && m.Destination != "" {
+		if m.Type == runtime.MountVolume && m.Destination != "" {
 			vols = append(vols, m)
 		}
 	}

@@ -201,6 +201,7 @@ type fakeRuntime struct {
 	stopped  bool                        // containers read "exited" and not "running"
 	execErr  error                       // every Exec fails to start
 	stdins   []string                    // what each command had on its stdin
+	mounted  []string                    // where the newest container has its volumes
 	noDrain  bool                        // commands end without reading their stdin
 }
 
@@ -375,6 +376,10 @@ func (f *fakeRuntime) CreateContainer(_ context.Context, spec runtime.ContainerS
 	id := spec.Name
 	f.createdConts = append(f.createdConts, id)
 	f.label(id, spec.Labels)
+	f.mounted = nil
+	for _, m := range spec.Mounts {
+		f.mounted = append(f.mounted, m.Destination)
+	}
 	return id, nil
 }
 func (f *fakeRuntime) RemoveContainer(_ context.Context, id string, _ bool) error {

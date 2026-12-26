@@ -27,6 +27,10 @@ type BackupSpec struct {
 	Paths   []string // resolved host-visible paths for filesystem backup
 	Sources []string // what the host calls each of Paths, in the same order, see ResolveLinks
 
+	// NotSaved has every mount of the container that is not in Paths, by its path in
+	// the container.
+	NotSaved map[string]NotSaved
+
 	// Links has what FollowLinks put in the place of a path in Paths, by the path
 	// that was there. Discover leaves it nil.
 	Links map[string]string
@@ -91,6 +95,14 @@ type BackupSpec struct {
 	// set a policy the label never applied) does not go unnoticed. Sorted;
 	// empty when every suffix is recognized.
 	UnknownSuffixes []string
+}
+
+// NotSaved says why a mount is not backed up. Only a mount that was named to be
+// left out counts as left out on purpose. Any other gap has its reason in Why, so
+// that a verify can say what is wrong and never takes the gap for a choice.
+type NotSaved struct {
+	OnPurpose bool
+	Why       string // for the operator, empty when it is on purpose
 }
 
 // StreamSpec is one ballast.stream.<id> dump: a command run inside the

@@ -6,6 +6,7 @@ package verify
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -793,8 +794,8 @@ func TestContainerModeVolumes(t *testing.T) {
 			result: "pass", files: 1, volumes: []map[string]string{{"a": "a"}, {}}},
 		{name: "a volume that is not in the snapshot", snaps: []engine.Snapshot{fs}, snapped: map[string][]byte{seenData + "/a": []byte("a")}, id: "f5f5f5f5",
 			result: "inconclusive", code: "other", reason: "volume media for /media is not in snapshot f5f5f5f5: it has nothing at " + seenMedia, pulled: true},
-		{name: "a volume that is not backed up", snaps: []engine.Snapshot{fs}, seen: map[string]string{data: seenData}, id: "f5f5f5f5",
-			result: "inconclusive", code: "other", reason: "volume media for /media is not backed up: a label or discover_exclude leaves it out, or no host_roots entry covers " + media},
+		{name: "a volume that nobody knows why it is not backed up", snaps: []engine.Snapshot{fs}, seen: map[string]string{data: seenData}, id: "f5f5f5f5",
+			result: "inconclusive", code: "other", reason: "volume media for /media is not backed up: ballast did not see it when it read the labels"},
 		{name: "a volume behind a symlink", snaps: []engine.Snapshot{fs}, seen: map[string]string{data: seenData, media: "/host/volumes/link"},
 			links: map[string]string{"/host/volumes/link": seenMedia}, id: "f5f5f5f5", result: "pass", files: 3, volumes: []map[string]string{{"a": "a", "sub/": "", "sub/b": "b"}, {"c": "c"}}},
 		{name: "the snapshot of an earlier release has the symlink", snaps: []engine.Snapshot{fs}, snapped: map[string][]byte{seenData + "/a": []byte("a")},
@@ -860,6 +861,96 @@ func TestContainerModeVolumes(t *testing.T) {
 				if pulled := len(eng.restores) != 0; pulled != tc.pulled {
 					t.Errorf("a restore ran: %v, want %v", pulled, tc.pulled)
 				}
+			}
+			if leaks := rt.leaked(); len(leaks) != 0 {
+				t.Errorf("leaked: %v", leaks)
+			}
+		})
+	}
+}
+
+// A volume that the operator left out of the backup by name is empty in the test,
+// and the record says so. Any other gap is inconclusive, and so is a service of
+// which nothing is left. What is what comes from the labels and the config, as
+// discovery reads them. The probe never looks at the data.
+func TestContainerModeVolumeLeftOut(t *testing.T) {
+	const root, data, cache = "/var/lib/docker/volumes", "/var/lib/docker/volumes/appdata/_data", "/var/lib/docker/volumes/cache/_data"
+	const elsewhere = "/mnt/elsewhere/cache"
+	exclude := func(tokens string) map[string]string { return map[string]string{"ballast.volumes.exclude": tokens} }
+	for _, tc := range []struct {
+		name    string
+		labels  map[string]string
+		exclude []string        // discover_exclude
+		source  string          // of the second volume, the usual one when empty, "-" for none
+		late    []runtime.Mount // since discovery
+		reason  string          // of an inconclusive, empty for a pass
+	}{
+		{name: "by its name", labels: exclude("cache")},
+		{name: "by its path", labels: exclude("/cache")},
+		{name: "by its name, and ballast cannot see it", labels: exclude("cache"), source: elsewhere},
+		{name: "by its name, beside a list of the others", labels: map[string]string{"ballast.volumes": "appdata", "ballast.volumes.exclude": "cache"}},
+		{name: "by its name, though the list has it", labels: map[string]string{"ballast.volumes": "appdata,cache", "ballast.volumes.exclude": "cache"}},
+		{name: "by discover_exclude", exclude: []string{"*cache*"}},
+
+		{name: "no host_roots entry", source: elsewhere, reason: `volume cache for /cache is not backed up: no host_roots entry covers its folder on the host, "/mnt/elsewhere/cache"`},
+		{name: "no host_roots entry, and another one is left out", labels: exclude("other"), source: elsewhere, reason: "volume cache for /cache is not backed up: no host_roots entry"},
+		{name: "the engine does not say where it is", source: "-", reason: "volume cache for /cache is not backed up: no host_roots entry"},
+		{name: "not in the snapshot", reason: "volume cache for /cache is not in snapshot 6ddbafdc: it has nothing at " + cache},
+		{name: "a list does not name it", labels: map[string]string{"ballast.volumes": "appdata"},
+			reason: "volume cache for /cache is not backed up: ballast.volumes does not name it. If that is on purpose, name it in ballast.volumes.exclude"},
+		{name: "a list has it misspelled", labels: map[string]string{"ballast.volumes": "appdata,cahce"}, reason: "volume cache for /cache is not backed up: ballast.volumes does not name it"},
+		{name: "a list has it, and discover_exclude too", labels: map[string]string{"ballast.volumes": "appdata,cache"}, exclude: []string{"*cache*"},
+			reason: "volume cache for /cache is not backed up: ballast.volumes names it, but discover_exclude leaves it out"},
+		{name: "a volume there since the labels were read", labels: exclude("cache"), late: []runtime.Mount{{Type: runtime.MountVolume, Name: "new", Source: root + "/new/_data", Destination: "/new"}},
+			reason: "volume new for /new is not backed up: ballast did not see it"},
+		{name: "every volume, by name", labels: exclude("appdata,cache"), reason: "ballast.volumes.exclude and discover_exclude leave every volume of the container out"},
+		{name: "every volume, both ways", labels: exclude("appdata"), exclude: []string{"/cache"}, reason: "ballast.volumes.exclude and discover_exclude leave every volume of the container out"},
+		{name: "every volume, by none", labels: map[string]string{"ballast.volumes": "none", "ballast.stream.db.command": "dump"}, reason: "volume cache for /cache is not backed up: ballast.volumes does not name it"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture, rt, eng, stateDir := containerModeFixture(t)
+			source := strings.TrimPrefix(cmp.Or(tc.source, cache), "-")
+			c := rt.container
+			c.Image, c.State = "postgres:16", "running"
+			c.Mounts = append(c.Mounts, runtime.Mount{Type: runtime.MountVolume, Name: "cache", Source: source, Destination: "/cache"})
+			c.Labels = map[string]string{"ballast.enable": "true", "ballast.verify.mode": "container", "ballast.verify.probe": "true", "ballast.verify.ready": "pg_isready"}
+			maps.Copy(c.Labels, tc.labels)
+			spec, _, err := discovery.Discover(c, &config.Config{HostRoots: map[string]string{root: root}, DiscoverExclude: tc.exclude, EnableExec: true,
+				Destinations: map[string]config.Destination{"local": {URL: "/repos"}}, DefaultDestination: "local"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Mounts = append(c.Mounts, tc.late...)
+
+			v := mustRun(t, spec, c, baseDeps(eng, rt, stateDir))
+			emit(t, "container-left-out-"+strings.ReplaceAll(tc.name, " ", "-"), v)
+			if deref(v.SnapshotID) != "6ddbafdc" {
+				t.Errorf("snapshot %s, want 6ddbafdc", deref(v.SnapshotID))
+			}
+			if tc.reason != "" {
+				if v.Result != "inconclusive" || deref(v.ReasonCode) != "other" || !strings.HasPrefix(deref(v.Reason), tc.reason) {
+					t.Errorf("result=%s code=%s reason=%q, want inconclusive other %q", v.Result, deref(v.ReasonCode), deref(v.Reason), tc.reason)
+				}
+				if made := len(rt.createdNets) + len(rt.createdConts) + len(rt.createdVols); made != 0 {
+					t.Errorf("%d objects were made before it was seen that a volume is missing", made)
+				}
+				return
+			}
+			const dest = "/var/lib/postgresql/data"
+			if v.Result != "pass" || !slices.Equal(v.Restored.Items, []string{dest}) || v.Dataset != fixture.Service+" (volumes: "+dest+"; not backed up, empty in this test: /cache)" {
+				t.Errorf("result=%s %s, items=%v, dataset=%q, want a pass on %s with /cache named as empty", v.Result, deref(v.Reason), v.Restored.Items, v.Dataset, dest)
+			}
+			if !slices.Equal(rt.mounted, []string{"/cache", dest}) {
+				t.Errorf("the throwaway has volumes at %v, want both", rt.mounted)
+			}
+			filled := 0
+			for _, archive := range rt.stdins {
+				if archive != "" {
+					filled++
+				}
+			}
+			if filled != 1 || v.Checked["files"] != 1 {
+				t.Errorf("%d volumes were filled, with %v, want one with one file", filled, v.Checked)
 			}
 			if leaks := rt.leaked(); len(leaks) != 0 {
 				t.Errorf("leaked: %v", leaks)
