@@ -113,12 +113,6 @@ func reconcile(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg 
 	return unsure
 }
 
-// isOneOff reports whether c was made by "docker compose run". Such a container
-// carries the labels of its service, and is not the service.
-func isOneOff(c runtime.Container) bool {
-	return strings.EqualFold(c.Labels["com.docker.compose.oneoff"], "true")
-}
-
 // discoverOne runs discovery against a single container and, if it opts in,
 // registers its scheduled job. What is wrong with its labels is logged and
 // alerted on, once for each start of the container: at Error when the service
@@ -134,7 +128,7 @@ func discoverOne(c runtime.Container, cfg *config.Config, reg *registry, sched *
 		return // not opted in; the normal, silent case
 	}
 	first := reg.firstTime(c.ID, "labels")
-	if isOneOff(c) {
+	if discovery.IsOneOff(c) {
 		if first {
 			log.Info("daemon: a one-off container is not backed up", "container", c.Name)
 		}

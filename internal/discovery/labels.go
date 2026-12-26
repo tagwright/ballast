@@ -4,10 +4,13 @@
 package discovery
 
 import (
+	"cmp"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/tagwright/core/runtime"
 )
 
 // Recognized label prefixes. ballastPrefix is primary and leads all
@@ -36,7 +39,9 @@ func stripPrefix(key string) (string, bool) {
 // folds them into a single suffix -> value map. The same suffix may appear
 // under both ballast.* and tagwright.backup.*: identical values collapse
 // harmlessly, but differing values are a validation error (the conflict
-// rule), since there is no silent precedence between the two prefixes.
+// rule), since there is no silent precedence between the two prefixes. The map
+// then holds every suffix without a conflict, so the caller can still tell which
+// service it is.
 //
 // Keys are walked in sorted order so the error message naming the two
 // conflicting label keys is deterministic regardless of Go's randomized map
@@ -48,6 +53,7 @@ func normalizeLabels(labels map[string]string) (map[string]string, error) {
 	}
 	sort.Strings(keys)
 
+	var conflict error
 	norm := make(map[string]string, len(keys))
 	firstKey := make(map[string]string, len(keys))
 
@@ -60,8 +66,9 @@ func normalizeLabels(labels map[string]string) (map[string]string, error) {
 		v := labels[k]
 		if existingKey, seen := firstKey[suffix]; seen {
 			if norm[suffix] != v {
-				return nil, fmt.Errorf("discovery: label %q conflicts with %q: %q != %q",
-					existingKey, k, norm[suffix], v)
+				conflict = cmp.Or(conflict, fmt.Errorf("discovery: label %q conflicts with %q: %q != %q",
+					existingKey, k, norm[suffix], v))
+				delete(norm, suffix)
 			}
 			continue
 		}
@@ -70,7 +77,13 @@ func normalizeLabels(labels map[string]string) (map[string]string, error) {
 		firstKey[suffix] = k
 	}
 
-	return norm, nil
+	return norm, conflict
+}
+
+// IsOneOff reports whether c was made by "docker compose run". Such a container
+// carries the labels of its service, and is not the service.
+func IsOneOff(c runtime.Container) bool {
+	return strings.EqualFold(c.Labels["com.docker.compose.oneoff"], "true")
 }
 
 // knownSuffixes is the closed set of exact ballast.*/tagwright.backup.* label

@@ -31,49 +31,21 @@ import (
 // (ballast.enable absent or "false"): this is the normal, silent case, not a
 // failure. The exception is a container with no ballast.enable value that has
 // ballast labels Discover does not know. That is how a mistyped enable label
-// looks, so it is an error, with a nil spec. Known labels without
-// ballast.enable stay silent, since a template can set them for containers that
-// never opt in. A non-nil error means the service was skipped for a validation
-// reason (a prefix conflict, a malformed label value, an incompatible
-// combination such as stop+streams, or a primitive used without its global
-// gate) and should be surfaced to the caller so it can alert. Warnings are
+// looks, so it is an error. Known labels without ballast.enable stay silent,
+// since a template can set them for containers that never opt in. A non-nil error
+// means the service was skipped for a validation reason (a prefix conflict, a
+// malformed label value, an incompatible combination such as stop+streams, or a
+// primitive used without its global gate) and should be surfaced to the caller so
+// it can alert. The spec beside an error is not fit for a backup. It says which
+// container and service the error is about, and holds what the labels say about
+// its repository, as far as they do not conflict. Warnings are
 // non-fatal notices, most commonly a bind or volume mount whose host source
 // does not resolve under any configured BALLAST_HOST_ROOTS entry; they are
 // returned even alongside a validation error so the caller has as much
 // context as possible.
 func Discover(c runtime.Container, cfg *config.Config) (*BackupSpec, []string, error) {
-	norm, err := normalizeLabels(c.Labels)
-	if err != nil {
-		// norm could not be built at all, so none of the usual label-derived
-		// fields (in particular ballast.name) are available. Still resolve a
-		// best-effort service identity from what does not depend on norm
-		// (resolveServiceName's compose-service and container-name
-		// fallbacks both work fine against a nil map), and return it
-		// alongside the error rather than a nil spec: every caller that
-		// matches a container by BackupSpec.Service before checking the
-		// error (internal/cli's backup.go and deps.go's discoverService)
-		// needs a non-nil spec to find this container at all, exactly like
-		// the validate() error path below.
-		return &BackupSpec{
-			Service:       resolveServiceName(c, nil),
-			ContainerID:   c.ID,
-			ContainerName: c.Name,
-		}, nil, err
-	}
-
-	enabled, err := parseBool(norm, "enable", false)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !enabled {
-		if unknown := unknownSuffixes(norm); norm["enable"] == "" && len(unknown) > 0 {
-			return nil, nil, fmt.Errorf("discovery: ballast.enable is not set, and ballast does not know these labels: %s. Set ballast.enable to \"true\" to back the container up, or to \"false\" to stop this alert", QuoteList(unknown))
-		}
-		return nil, nil, nil
-	}
-
+	norm, conflict := normalizeLabels(c.Labels)
 	service := resolveServiceName(c, norm)
-
 	spec := &BackupSpec{
 		Service:        service,
 		Project:        c.Project,
@@ -85,22 +57,36 @@ func Discover(c runtime.Container, cfg *config.Config) (*BackupSpec, []string, e
 		PasswordSecret: norm["password-secret"],
 		Schedule:       norm["schedule"],
 	}
+	if conflict != nil {
+		return spec, nil, conflict
+	}
+
+	enabled, err := parseBool(norm, "enable", false)
+	if err != nil {
+		return spec, nil, err
+	}
+	if !enabled {
+		if unknown := unknownSuffixes(norm); norm["enable"] == "" && len(unknown) > 0 {
+			return spec, nil, fmt.Errorf("discovery: ballast.enable is not set, and ballast does not know these labels: %s. Set ballast.enable to \"true\" to back the container up, or to \"false\" to stop this alert", QuoteList(unknown))
+		}
+		return nil, nil, nil
+	}
 
 	if spec.Retention, spec.RetentionHeld, err = parseRetention(norm); err != nil {
-		return nil, nil, err
+		return spec, nil, err
 	}
 	labelExcludes, err := parseExcludes(norm)
 	if err != nil {
-		return nil, nil, err
+		return spec, nil, err
 	}
 	spec.Excludes = mergeExcludes(cfg.Exclude, labelExcludes)
 	if spec.ExcludeCaches, err = parseBool(norm, "exclude-caches", true); err != nil {
-		return nil, nil, err
+		return spec, nil, err
 	}
 	spec.Tags = splitCSV(norm["tags"])
 
 	if spec.Verify, err = parseVerify(norm); err != nil {
-		return nil, nil, err
+		return spec, nil, err
 	}
 	spec.VerifyConfigured = spec.Verify.Configured
 
@@ -112,24 +98,24 @@ func Discover(c runtime.Container, cfg *config.Config) (*BackupSpec, []string, e
 	spec.UnknownSuffixes = unknownSuffixes(norm)
 
 	if spec.NotifySuppress, err = parseBool(norm, "notify.suppress", false); err != nil {
-		return nil, nil, err
+		return spec, nil, err
 	}
 	if spec.NotifyOnSuccess, err = parseBool(norm, "notify.on-success", false); err != nil {
-		return nil, nil, err
+		return spec, nil, err
 	}
 
 	if spec.Stop, err = parseBool(norm, "stop", false); err != nil {
-		return nil, nil, err
+		return spec, nil, err
 	}
 	if spec.Streams, err = parseStreams(norm); err != nil {
-		return nil, nil, err
+		return spec, nil, err
 	}
 	spec.RetentionHeld = append(spec.RetentionHeld, sharedFilenames(spec.Streams)...)
 	if spec.ExecPre, err = parseHook(norm, "pre"); err != nil {
-		return nil, nil, err
+		return spec, nil, err
 	}
 	if spec.ExecPost, err = parseHook(norm, "post"); err != nil {
-		return nil, nil, err
+		return spec, nil, err
 	}
 
 	backed, volWarnings := resolveMounts(c, norm, cfg)
