@@ -15,6 +15,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -50,8 +51,29 @@ type realRepo struct {
 	bin    map[string]string // the restic of a host, when it is not the plain one
 }
 
+// TestMain sets what every restic of these tests shares. A test that sets it for
+// itself cannot run beside others.
+func TestMain(m *testing.M) {
+	cache, err := os.MkdirTemp("", "restic-cache")
+	if err == nil {
+		err = errors.Join(os.Setenv("RESTIC_CACHE_DIR", cache),
+			os.Setenv("TZ", "UTC")) // for restic's --time and its days
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	_ = os.RemoveAll(cache)
+	os.Exit(code)
+}
+
+// newRealRepo also lets the test run beside others. Each restic command takes
+// half a second or more to derive its key, and one after the other they add up to
+// many minutes.
 func newRealRepo(t *testing.T) *realRepo {
 	t.Helper()
+	t.Parallel()
 	if _, err := exec.LookPath("restic"); err != nil {
 		t.Fatal("restic is not on PATH, run test/integration/run-restic.sh")
 	}
@@ -59,8 +81,6 @@ func newRealRepo(t *testing.T) *realRepo {
 		mounts: []runtime.Mount{{Type: runtime.MountBind, Source: "/srv/app", Destination: "/data"}},
 		bin:    map[string]string{}}
 	r.roots = map[string]string{"/srv": r.path("srv"), "/mnt/disk": r.path("disk")}
-	t.Setenv("RESTIC_CACHE_DIR", filepath.Join(r.dir, "cache"))
-	t.Setenv("TZ", "UTC") // for restic's --time and its days
 	r.file("srv/app/f", "first")
 	return r
 }
