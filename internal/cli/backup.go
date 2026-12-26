@@ -8,7 +8,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/hostid"
 	"github.com/tagwright/ballast/internal/orchestrator"
 )
@@ -58,25 +57,9 @@ as always, to the state directory).`,
 			}
 
 			ctx := cmd.Context()
-			containers, err := d.Runtime.List(ctx)
+			c, err := requireService(ctx, d, service)
 			if err != nil {
-				return fmt.Errorf("list containers: %w", err)
-			}
-
-			var spec *discovery.BackupSpec
-			for _, c := range containers {
-				s, _, derr := discovery.Discover(c, d.Config)
-				if s == nil || s.Service != service {
-					continue
-				}
-				if derr != nil {
-					return fmt.Errorf("service %q was discovered but is not valid for backup: %w", service, derr)
-				}
-				spec = s
-				break
-			}
-			if spec == nil {
-				return fmt.Errorf("service %q not found: no running container currently discoverable with ballast.enable=true and this service name", service)
+				return err
 			}
 
 			deps := orchestrator.Deps{
@@ -94,7 +77,7 @@ as always, to the state directory).`,
 				Stdout:   cmd.OutOrStdout(),
 			}
 
-			if err := orchestrator.RunBackup(ctx, spec, deps); err != nil {
+			if err := orchestrator.RunBackup(ctx, c.spec, deps); err != nil {
 				return fmt.Errorf("backup %q: %w", service, err)
 			}
 

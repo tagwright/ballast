@@ -67,7 +67,8 @@ each proving a different path:
   directory's contents from the restored snapshot.
 - **`run-dupe.sh`** — two containers resolving to the same service name via
   `ballast.name`: the daemon logs the rejection of the second, keeps
-  running, and the latest snapshot after another schedule round still only
+  running, `ballast restore` by that name alone lists both and restores
+  nothing, and the latest snapshot after another schedule round still only
   ever contains the first container's data.
 - **`run-alias.sh`** — a service labeled entirely under `tagwright.backup.*`
   (no `ballast.*` label at all): a real backup, snapshot tags, and restore,

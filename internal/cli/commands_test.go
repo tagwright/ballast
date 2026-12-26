@@ -1,0 +1,573 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 techgaud
+
+package cli
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tagwright/ballast/internal/secret"
+)
+
+// testMaster is the master key of the hosts in these tests.
+const testMaster = "synthetic-test-master-for-hkdf-golden-vectors-01"
+
+// host runs the real ballast binary against a stand-in engine socket and a
+// stand-in restic.
+type host struct {
+	t        *testing.T
+	dir      string
+	env      []string
+	sock     string
+	testArgs []string // go before the arguments of every command
+}
+
+// result is what one command did.
+type result struct {
+	stdout, stderr string
+	exit           int
+	restic         []string // one line per restic call but "version": "<repository> <password> <arguments>"
+}
+
+func (r result) String() string {
+	return "stdout: " + r.stdout + "\nstderr: " + r.stderr + "\nrestic: " + strings.Join(r.restic, "\nrestic: ")
+}
+
+// ran reports whether restic was called with a line that ends in args, against
+// repo, with the password pw. An empty pw is any password.
+func (r result) ran(repo, pw, args string) bool {
+	for _, line := range r.restic {
+		f := strings.SplitN(line, " ", 3)
+		if f[0] == repo && (pw == "" || f[1] == pw) && f[2] == args {
+			return true
+		}
+	}
+	return false
+}
+
+// ctr is a container in the listing of the stand-in socket.
+func ctr(name, service, state string, labels map[string]string) map[string]any {
+	all := map[string]string{"com.docker.compose.service": service, "ballast.enable": "true"}
+	for k, v := range labels {
+		if all[k] = v; v == "" {
+			delete(all, k)
+		}
+	}
+	return map[string]any{"Id": "id-" + name, "Names": []string{"/" + name}, "Image": "x", "State": state, "Labels": all,
+		"Mounts": []map[string]any{{"Type": "volume", "Name": name, "Source": "/var/lib/docker/volumes/" + name + "/_data", "Destination": "/data", "RW": true}}}
+}
+
+func newHost(t *testing.T, containers ...map[string]any) *host {
+	t.Helper()
+	h := &host{t: t, dir: t.TempDir()}
+	h.write("bin/restic", `#!/bin/sh
+[ "$1" = version ] && exit
+echo "$RESTIC_REPOSITORY $(cat "$RESTIC_PASSWORD_FILE") $*" >>'`+h.dir+`/restic.log'
+list='`+h.dir+`/snapshots'"$RESTIC_REPOSITORY"
+case "$1" in
+backup) echo '{"message_type":"summary","snapshot_id":"abcdef0123456789"}' ;;
+forget) echo '[{"keep":[{"id":"abcdef0123456789"}]}]' ;;
+snapshots) if [ -f "$list" ]; then cat "$list"; else echo "Fatal: repository does not exist" >&2; exit 10; fi ;;
+esac
+`, 0o755)
+	h.write("secrets/repo-master-key", testMaster, 0o600)
+	h.write("secrets/app-pw", "the-real-password", 0o600)
+	h.write("ballast.yml", "destinations:\n  local: {url: /repos}\n  offsite: {url: /offsite}\ndefault_destination: local\n"+
+		"secrets_dir: "+h.dir+"/secrets\nstate_dir: "+h.dir+"/state\n", 0o644)
+
+	list, err := json.Marshal(append([]map[string]any{}, containers...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.sock = serveUnix(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Api-Version", "1.47")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/_ping"):
+			_, _ = w.Write([]byte("OK"))
+		case strings.HasSuffix(r.URL.Path, "/containers/json"):
+			_, _ = w.Write(list)
+		default:
+			http.Error(w, `{"message":"not faked"}`, http.StatusNotFound)
+		}
+	}))
+	buildBallast(t, h.dir)
+	return h
+}
+
+func (h *host) write(name, body string, mode os.FileMode) {
+	h.t.Helper()
+	p := filepath.Join(h.dir, name)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		h.t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(body), mode); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// saved puts snapshots into the repository at url, oldest first, each given by
+// its tags. The ID of the first is 11111111aaaa, of the second 22222222aaaa.
+func (h *host) saved(url string, tags ...string) {
+	h.t.Helper()
+	snaps := []map[string]any{}
+	for i, t := range tags {
+		snaps = append(snaps, map[string]any{"id": strings.Repeat(string(rune('1'+i)), 8) + "aaaa",
+			"time": time.Date(2026, 1, 1+i, 3, 0, 0, 0, time.UTC), "hostname": "h", "tags": strings.Split(t, ","), "paths": []string{"/data"}})
+	}
+	b, err := json.Marshal(snaps)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.write("snapshots"+url, string(b), 0o644)
+}
+
+func (h *host) run(args ...string) result {
+	h.t.Helper()
+	log := filepath.Join(h.dir, "restic.log")
+	_ = os.Remove(log)
+	var out, errs lockedBuffer
+	cmd := exec.Command(filepath.Join(h.dir, "ballast"), append(h.testArgs, args...)...)
+	cmd.Env = append(append(os.Environ(), "PATH="+filepath.Join(h.dir, "bin")+":"+os.Getenv("PATH"),
+		"BALLAST_SOCKET="+h.sock, "BALLAST_CONFIG="+filepath.Join(h.dir, "ballast.yml")), h.env...)
+	cmd.Stdout, cmd.Stderr = &out, &errs
+	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+		h.t.Fatal(err)
+	}
+	r := result{stdout: out.String(), stderr: errs.String(), exit: cmd.ProcessState.ExitCode()}
+	if b, err := os.ReadFile(log); err == nil {
+		r.restic = strings.Split(strings.TrimSpace(string(b)), "\n")
+	}
+	return r
+}
+
+// derived is the password ballast makes for service from the master key.
+func derived(t *testing.T, service string) string {
+	t.Helper()
+	pw, err := secret.DeriveRepoPassword([]byte(testMaster), service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pw
+}
+
+// says fails the test when text lacks one of the words.
+func says(t *testing.T, where, text string, words ...string) {
+	t.Helper()
+	for _, w := range words {
+		if !strings.Contains(text, w) {
+			t.Errorf("%s does not say %q:\n%s", where, w, text)
+		}
+	}
+}
+
+// Every command that takes a service name picks the same container.
+func TestOneContainerForAName(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		containers []map[string]any
+		repo       string   // the one that is used, "" for an error
+		says       []string // the error
+	}{
+		{"a stopped one is listed first", []map[string]any{
+			ctr("blog-db", "db", "exited", map[string]string{"ballast.repo.path": "blog"}),
+			ctr("shop-db", "db", "running", map[string]string{"ballast.repo.path": "shop"}),
+		}, "/repos/shop", nil},
+		{"a one-off is listed first", []map[string]any{
+			ctr("shop-db-run-1", "db", "running", map[string]string{"ballast.repo.path": "wrong", "com.docker.compose.oneoff": "True"}),
+			ctr("shop-db", "db", "running", map[string]string{"ballast.repo.path": "shop"}),
+		}, "/repos/shop", nil},
+		{"the only one is stopped", []map[string]any{
+			ctr("shop-db", "db", "exited", map[string]string{"ballast.repo.path": "shop"}),
+		}, "/repos/shop", nil},
+		{"two run", []map[string]any{
+			ctr("blog-db", "db", "running", map[string]string{"ballast.repo.path": "blog"}),
+			ctr("shop-db", "db", "paused", map[string]string{"ballast.repo.path": "shop"}),
+			ctr("old-db", "db", "exited", nil),
+		}, "", []string{`2 containers have the service name "db": blog-db (running), shop-db (paused).`}},
+		{"two are stopped", []map[string]any{
+			ctr("blog-db", "db", "exited", nil), ctr("shop-db", "db", "created", nil),
+		}, "", []string{"blog-db (exited), shop-db (created)"}},
+		{"only a one-off", []map[string]any{
+			ctr("shop-db-run-1", "db", "running", map[string]string{"com.docker.compose.oneoff": "True"}),
+		}, "", []string{`service "db" not found`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHost(t, tc.containers...)
+			for _, repo := range []string{"/repos/db", "/repos/blog", "/repos/shop", "/repos/wrong"} {
+				h.saved(repo, "fs")
+			}
+			for _, args := range [][]string{{"backup", "db"}, {"check", "db"}, {"verify", "db"}, {"snapshots", "db"}, {"restore", "db", "--target", h.dir + "/out"}} {
+				r := h.run(args...)
+				if tc.repo == "" {
+					if r.exit != 1 || len(r.restic) > 0 {
+						t.Errorf("%s: exit %d, want 1 before restic runs\n%v", args[0], r.exit, r)
+					}
+					says(t, args[0]+": stderr", r.stderr, tc.says...)
+					continue
+				}
+				if len(r.restic) == 0 {
+					t.Errorf("%s: restic did not run\n%v", args[0], r)
+				}
+				for _, call := range r.restic {
+					if !strings.HasPrefix(call, tc.repo+" ") {
+						t.Errorf("%s: restic was called with %q, want repository %s", args[0], call, tc.repo)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A command names the label that does not work, and never says that there is no
+// such service.
+func TestBadLabelIsNamed(t *testing.T) {
+	for _, tc := range []struct{ name, label, value string }{
+		{"retention", "ballast.retention.daily", "seven"},
+		{"enable", "ballast.enable", "ja"},
+		{"stream", "ballast.stream.db.timeout", "soon"},
+		{"conflict", "tagwright.backup.repo", "offsite"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHost(t,
+				ctr("app-1", "", "running", map[string]string{"ballast.name": "app", "ballast.repo": "local", tc.label: tc.value}),
+				ctr("web-1", "web", "running", nil))
+			for _, cmd := range []string{"backup", "verify", "check", "snapshots"} {
+				r := h.run(cmd, "app")
+				if r.exit != 1 || len(r.restic) > 0 {
+					t.Errorf("%s: exit %d, want 1 before restic runs\n%v", cmd, r.exit, r)
+				}
+				says(t, cmd+": stderr", r.stderr, strings.TrimPrefix(strings.TrimPrefix(tc.label, "tagwright.backup."), "ballast."), tc.value, "app-1")
+			}
+
+			h.saved("/repos/web", "fs")
+			for cmd, exit := range map[string]int{"inventory": 0, "snapshots": 1} {
+				r := h.run(cmd)
+				if r.exit != exit || !strings.Contains(r.stdout, "web") || strings.Contains(r.stdout, "app") {
+					t.Errorf("%s: exit %d, want %d and web alone on stdout\n%v", cmd, r.exit, exit, r)
+				}
+				says(t, cmd+": stderr", r.stderr, `skipped service "app" (container app-1)`, tc.value)
+			}
+		})
+	}
+}
+
+// The document of "inventory --json" is all that goes to stdout.
+func TestInventoryOfASharedName(t *testing.T) {
+	h := newHost(t, ctr("blog-db", "db", "running", nil), ctr("shop-db", "db", "running", nil), ctr("old-db", "db", "exited", nil),
+		ctr("bad", "bad", "running", map[string]string{"ballast.stop": "maybe"}))
+	r := h.run("inventory", "--json")
+	var inv inventoryRecord
+	if err := json.Unmarshal([]byte(r.stdout), &inv); err != nil || r.exit != 0 {
+		t.Fatalf("exit %d, %v\n%v", r.exit, err, r)
+	}
+	if len(inv.Services) != 2 {
+		t.Errorf("%d services, want the two containers of db that run\n%v", len(inv.Services), r)
+	}
+	says(t, "stderr", r.stderr, `2 containers have the service name "db"`, "blog-db (running), shop-db (running)", `skipped service "bad"`)
+}
+
+// restore and snapshots use the repository the flags name, and say so.
+func TestFlagsNameTheRepository(t *testing.T) {
+	labels := map[string]string{"ballast.repo.path": "teams/app"}
+	withSecret := map[string]string{"ballast.password-secret": "app-pw"}
+	badLabel := map[string]string{"ballast.password-secret": "app-pw", "ballast.repo.path": "teams/app", "ballast.retention.daily": "seven"}
+	const real = "the-real-password"
+	pw := derived(t, "app")
+
+	for _, tc := range []struct {
+		name     string
+		labels   map[string]string // of container app-1, nil for no container
+		flags    []string
+		repo, pw string
+		says     []string // nil for an empty stderr
+	}{
+		{"no flag", labels, nil, "/repos/teams/app", pw, nil},
+		{"both", labels, []string{"--destination", "offsite", "--repo-path", "old/app"}, "/offsite/old/app", pw,
+			[]string{"using repository offsite:old/app", "not local:teams/app from the labels of container app-1"}},
+		{"destination", labels, []string{"--destination", "offsite"}, "/offsite/teams/app", pw,
+			[]string{"using repository offsite:teams/app", "not local:teams/app"}},
+		{"repo path", labels, []string{"--repo-path", "old/app"}, "/repos/old/app", pw,
+			[]string{"using repository local:old/app", "not local:teams/app"}},
+		{"the same as the labels", labels, []string{"--destination", "local", "--repo-path", "teams/app"}, "/repos/teams/app", pw, nil},
+		{"the label's password secret stays", withSecret, []string{"--destination", "offsite"}, "/offsite/app", real,
+			[]string{"using repository offsite:app"}},
+		{"password secret beside a container without one", labels, []string{"--password-secret", "app-pw"}, "/repos/teams/app", real,
+			[]string{`using the password in secret "app-pw"`, "container app-1"}},
+
+		{"labels that do not work", badLabel, []string{"--destination", "offsite"}, "/offsite/teams/app", real,
+			[]string{"retention.daily", "seven", "using repository offsite:teams/app"}},
+		{"no container", nil, []string{"--destination", "offsite"}, "/offsite/app", pw, nil},
+		{"no container, password secret", nil, []string{"--destination", "offsite", "--repo-path", "old/app", "--password-secret", "app-pw"}, "/offsite/old/app", real, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cs []map[string]any
+			if tc.labels != nil {
+				cs = append(cs, ctr("app-1", "app", "running", tc.labels))
+			}
+			h := newHost(t, cs...)
+			for _, repo := range []string{"/repos/app", "/repos/teams/app", "/repos/old/app", "/offsite/app", "/offsite/teams/app", "/offsite/old/app"} {
+				h.saved(repo, "fs")
+			}
+			for _, cmd := range [][]string{{"snapshots", "app"}, {"restore", "app", "--target", h.dir + "/out"}} {
+				r := h.run(append(cmd, tc.flags...)...)
+				want := "snapshots --json"
+				if cmd[0] == "restore" {
+					want = "restore 11111111aaaa --target " + h.dir + "/out"
+				}
+				if r.exit != 0 || !r.ran(tc.repo, tc.pw, want) {
+					t.Errorf("%s: exit %d, want restic to run %q on %s with password %q\n%v", cmd[0], r.exit, want, tc.repo, tc.pw, r)
+				}
+				for _, call := range r.restic {
+					if !strings.HasPrefix(call, tc.repo+" ") {
+						t.Errorf("%s: restic was called with %q, want repository %s only", cmd[0], call, tc.repo)
+					}
+				}
+				if tc.says == nil && r.stderr != "" {
+					t.Errorf("%s: stderr is %q, want nothing", cmd[0], r.stderr)
+				}
+				says(t, cmd[0]+": stderr", r.stderr, tc.says...)
+				if strings.Contains(r.stdout+r.stderr, real) {
+					t.Errorf("%s printed the password\n%v", cmd[0], r)
+				}
+			}
+		})
+	}
+}
+
+// With --destination a restore needs no container, so it also runs when it is not
+// sure which container is meant, and when no engine answers.
+func TestDestinationWorksWithoutTheLabels(t *testing.T) {
+	two := []map[string]any{ctr("blog-db", "db", "running", nil), ctr("shop-db", "db", "running", nil)}
+	for _, tc := range []struct {
+		name string
+		h    *host
+		sock string
+		says string
+	}{
+		{"two containers", newHost(t, two...), "", "blog-db (running), shop-db (running)"},
+		{"no socket", newHost(t), "/nonexistent/d.sock", "list containers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.h.saved("/offsite/db", "fs")
+			if tc.sock != "" {
+				tc.h.sock = tc.sock
+			}
+			args := []string{"restore", "db", "--target", tc.h.dir + "/out"}
+			if r := tc.h.run(args...); r.exit != 1 || len(r.restic) > 0 {
+				t.Errorf("without --destination: exit %d, want 1 before restic runs\n%v", r.exit, r)
+			} else {
+				says(t, "stderr", r.stderr, tc.says, "--destination")
+			}
+			r := tc.h.run(append(args, "--destination", "offsite")...)
+			if r.exit != 0 || !r.ran("/offsite/db", derived(t, "db"), "restore 11111111aaaa --target "+tc.h.dir+"/out") {
+				t.Errorf("with --destination: exit %d, want a restore from /offsite/db\n%v", r.exit, r)
+			}
+			says(t, "stderr", r.stderr, "warning: ", tc.says, "using repository offsite:db", "--password-secret")
+		})
+	}
+}
+
+// A flag without a value, or one that cannot take effect, is an error and never a
+// restore from somewhere else.
+func TestFlagsThatCannotTakeEffect(t *testing.T) {
+	h := newHost(t, ctr("app-1", "app", "running", nil))
+	h.saved("/repos/app", "fs")
+	restore := []string{"restore", "app", "--target", h.dir + "/out"}
+	for _, tc := range []struct {
+		args []string
+		says string
+	}{
+		{append(restore, "--destination", ""), "--destination is empty"},
+		{append(restore, "--repo-path", ""), "--repo-path is empty"},
+		{append(restore, "--password-secret", ""), "--password-secret is empty"},
+		{append(restore, "--snapshot", ""), "--snapshot is empty"},
+		{[]string{"snapshots", "app", "--destination", ""}, "--destination is empty"},
+		{[]string{"snapshots", "--destination", "offsite"}, "need the name of a service"},
+		{append(restore, "--destination", "nowhere"), `unknown destination "nowhere"`},
+	} {
+		r := h.run(tc.args...)
+		if r.exit != 1 || len(r.restic) > 0 {
+			t.Errorf("%q: exit %d, want 1 before restic runs\n%v", tc.args, r.exit, r)
+		}
+		says(t, "stderr", r.stderr, tc.says)
+	}
+}
+
+// A password given where the name of its secret belongs is not repeated.
+func TestPasswordSecretIsNotRepeated(t *testing.T) {
+	h := newHost(t)
+	for _, value := range []string{"hunter2", "hunter2/with/slashes"} {
+		for _, args := range [][]string{{"snapshots", "app"}, {"restore", "app", "--target", h.dir + "/out"}} {
+			r := h.run(append(args, "--destination", "offsite", "--password-secret", value)...)
+			if r.exit != 1 || len(r.restic) > 0 {
+				t.Errorf("exit %d, want 1 before restic runs\n%v", r.exit, r)
+			}
+			if strings.Contains(r.stdout+r.stderr, "hunter2") {
+				t.Errorf("the value is in the output\n%v", r)
+			}
+			says(t, "stderr", r.stderr, "--password-secret", h.dir+"/secrets", "name of a secret")
+		}
+	}
+}
+
+// "latest" is the newest snapshot of the files, and never a dump without a word.
+func TestRestoreChoosesTheKind(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		tags     []string
+		snapshot string // --snapshot, "" for none
+		want     string // what restic restores, "" for an error
+		says     []string
+	}{
+		{"a dump is newer", []string{"fs", "fs", "stream=db"}, "", "22222222aaaa", nil},
+		{"a dump is newer, by name", []string{"fs", "fs", "stream=db"}, "latest", "22222222aaaa", nil},
+		{"a folder of the latest", []string{"fs", "stream=db"}, "latest:/data/a:b", "11111111aaaa:/data/a:b", nil},
+		{"a tag of the user's own", []string{"fs", "fs,stream=db"}, "", "11111111aaaa", nil},
+		{"a named stream", []string{"stream=db", "stream=db2", "fs"}, "stream=db", "11111111aaaa", nil},
+		{"dumps only", []string{"stream=log", "stream=db"}, "", "22222222aaaa",
+			[]string{"holds files", "newest dump, 22222222 of 2026-01-02T03:00:00Z (stream=db)", "stream=db, stream=log", "--snapshot"}},
+		{"no snapshot says its kind", []string{"mine", "yours"}, "", "22222222aaaa", []string{"22222222 of 2026-01-02"}},
+
+		{"a stream that is not there", []string{"fs", "stream=db2"}, "stream=db", "", []string{"stream=db,", "fs, stream=db2"}},
+		{"a stream, and no snapshot says its kind", []string{"mine"}, "stream=db", "", []string{"stream=db"}},
+		{"an empty repository", nil, "", "", []string{"no snapshots"}},
+
+		{"an id", []string{"fs", "stream=db"}, "22222222", "22222222", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHost(t, ctr("app-1", "app", "running", nil))
+			h.saved("/repos/app", tc.tags...)
+			args := []string{"restore", "app", "--target", h.dir + "/out"}
+			if tc.snapshot != "" {
+				args = append(args, "--snapshot", tc.snapshot)
+			}
+			r := h.run(args...)
+			restored := ""
+			for _, call := range r.restic {
+				if f := strings.Fields(call); f[2] == "restore" {
+					restored += f[3]
+				}
+			}
+			if restored != tc.want || (r.exit == 0) != (tc.want != "") {
+				t.Errorf("exit %d, restored %q, want %q\n%v", r.exit, restored, tc.want, r)
+			}
+			if tc.says == nil && r.stderr != "" {
+				t.Errorf("stderr is %q, want nothing", r.stderr)
+			}
+			says(t, "stderr", r.stderr, tc.says...)
+			if tc.want != "" {
+				says(t, "stdout", r.stdout, "restored app (snapshot "+tc.want+")")
+			}
+		})
+	}
+}
+
+// One repository that cannot be listed does not hide the others.
+func TestSnapshotsListsWhatItCan(t *testing.T) {
+	h := newHost(t,
+		ctr("a", "a", "running", nil),
+		ctr("b", "b", "running", map[string]string{"ballast.repo": "nowhere"}),
+		ctr("c", "c", "running", nil),
+		ctr("d", "d", "running", nil))
+	h.saved("/repos/a", "fs")
+	h.saved("/repos/d", "fs")
+	r := h.run("snapshots")
+	if r.exit != 1 || strings.Count(r.stdout, "11111111") != 2 {
+		t.Errorf("exit %d, want 1 and the snapshots of a and d\n%v", r.exit, r)
+	}
+	says(t, "stderr", r.stderr, `"b" in nowhere:b`, `"c" in local:c`, "repository does not exist", "2 of 4 services are missing")
+
+	h = newHost(t, ctr("a", "a", "running", nil), ctr("d", "d", "running", nil))
+	h.saved("/repos/a", "fs")
+	h.saved("/repos/d", "fs")
+	if r := h.run("snapshots"); r.exit != 0 || r.stderr != "" || strings.Count(r.stdout, "11111111") != 2 {
+		t.Errorf("exit %d, want 0 and two snapshots\n%v", r.exit, r)
+	}
+}
+
+// key prints the derived password, with or without an engine, and says it when
+// that is not the one the repository has.
+func TestKeyWarnsAboutAPasswordSecret(t *testing.T) {
+	want := derived(t, "app") + "\n"
+	withSecret := map[string]string{"ballast.password-secret": "app-pw"}
+	for _, tc := range []struct {
+		name string
+		h    *host
+		says []string // nil for an empty stderr
+	}{
+		{"password secret", newHost(t, ctr("app-1", "app", "running", withSecret)), []string{"warning", "app-1", `"app-pw"`}},
+		{"password secret, stopped", newHost(t, ctr("app-1", "app", "exited", withSecret)), []string{"app-1", `"app-pw"`}},
+		{"password secret beside a label that does not work", newHost(t, ctr("app-1", "app", "running",
+			map[string]string{"ballast.password-secret": "app-pw", "ballast.stop": "maybe"})), []string{"app-1", `"app-pw"`}},
+		{"no password secret", newHost(t, ctr("app-1", "app", "running", nil), ctr("web-1", "web", "running", withSecret)), nil},
+		{"no socket", newHost(t), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "no socket" {
+				tc.h.sock = "/nonexistent/d.sock"
+			}
+			r := tc.h.run("key", "app")
+			if r.stdout != want || r.exit != 0 {
+				t.Errorf("exit %d, stdout %q, want 0 and the derived password alone", r.exit, r.stdout)
+			}
+			if tc.says == nil && r.stderr != "" {
+				t.Errorf("stderr is %q, want nothing", r.stderr)
+			}
+			says(t, "stderr", r.stderr, tc.says...)
+			if strings.Contains(r.stderr, "the-real-password") {
+				t.Errorf("key printed the value of the secret\n%v", r)
+			}
+		})
+	}
+}
+
+// A socket that takes the connection and never answers holds key up for a moment
+// only, and the password is out before that.
+func TestKeyWithAnEngineThatHangs(t *testing.T) {
+	h := newHost(t)
+	release := make(chan struct{})
+	h.sock = serveUnix(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	defer close(release)
+	start := time.Now()
+	r := h.run("key", "app")
+	if r.exit != 0 || r.stdout != derived(t, "app")+"\n" {
+		t.Errorf("exit %d, want 0 and the derived password\n%v", r.exit, r)
+	}
+	if took := time.Since(start); took > 25*time.Second {
+		t.Errorf("key took %v", took)
+	}
+}
+
+// What ballast does not know in its config, and a config that is not there, is a
+// warning, and the command goes on.
+func TestConfigWarningsOnTheCommandLine(t *testing.T) {
+	h := newHost(t, ctr("app-1", "app", "running", nil))
+	cfg, err := os.ReadFile(filepath.Join(h.dir, "ballast.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.write("ballast.yml", string(cfg)+"retentions: \"daily=365\"\n", 0o644)
+	r := h.run("backup", "app")
+	if r.exit != 0 || !strings.Contains(r.stdout, "backup complete: app") {
+		t.Errorf("exit %d, want a backup\n%v", r.exit, r)
+	}
+	says(t, "stderr", r.stderr, "level=WARN", "retentions")
+
+	h.env = []string{"BALLAST_SECRETS_DIR=" + h.dir + "/secrets", "BALLAST_STATE_DIR=" + h.dir + "/state"}
+	h.testArgs = []string{"--config", h.dir + "/ballast.yaml"}
+	for _, args := range [][]string{{"key", "app"}, {"identity"}, {"inventory"}} {
+		r := h.run(args...)
+		if r.exit != 0 {
+			t.Errorf("%s: exit %d, want 0\n%v", args[0], r.exit, r)
+		}
+		says(t, args[0]+": stderr", r.stderr, "level=WARN", h.dir+"/ballast.yaml does not exist")
+	}
+}

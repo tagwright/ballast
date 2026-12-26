@@ -73,21 +73,18 @@ record is the local manual-path record it is today.`,
 			}
 
 			ctx := cmd.Context()
-			spec, err := discoverService(ctx, d.Runtime, d.Config, service)
+			found, err := requireService(ctx, d, service)
 			if err != nil {
-				return fmt.Errorf("discover service %q: %w", service, err)
-			}
-			if spec == nil {
-				return fmt.Errorf("service %q not found: no running container currently discoverable with ballast.enable=true and this service name", service)
+				return err
 			}
 
-			repo, err := orchestrator.BuildRepo(spec, d.Config, d.Resolver)
+			repo, err := orchestrator.BuildRepo(found.spec, d.Config, d.Resolver)
 			if err != nil {
 				return fmt.Errorf("build repo for %q: %w", service, err)
 			}
 
 			params := check.Params{
-				Spec:        spec,
+				Spec:        found.spec,
 				HostID:      hostID,
 				RuntimeName: firstNonEmptyCLI(d.Config.Runtime, "docker"),
 				Version:     version,

@@ -8,7 +8,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/hostid"
 )
 
@@ -27,9 +26,9 @@ directory (state_dir, default /var/lib/ballast), and returned unchanged on
 every subsequent run so it survives container recreation.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, err := config.Load(cfgFile)
+			cfg, _, err := loadConfig(cfgFile)
 			if err != nil {
-				return fmt.Errorf("load config: %w", err)
+				return err
 			}
 			id, err := hostid.LoadOrCreate(cfg.StateDir)
 			if err != nil {

@@ -4,12 +4,16 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/tagwright/courier"
 
 	"github.com/tagwright/ballast/internal/config"
@@ -39,6 +43,23 @@ type commonDeps struct {
 	Logger   *slog.Logger
 }
 
+// loadConfig loads the config of a command and builds its logger, and logs what
+// in the config does not work.
+func loadConfig(configPath string) (*config.Config, *slog.Logger, error) {
+	logger, err := newLogger()
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load config: %w", err)
+	}
+	for _, w := range cfg.Warnings {
+		logger.Warn("config: " + w)
+	}
+	return cfg, logger, nil
+}
+
 // buildCommonDeps loads configPath and wires up the logger, secret
 // resolver, Docker runtime, and restic engine, exactly as the daemon does.
 // The master secret is not loaded here: BuildRepo resolves it lazily through
@@ -46,14 +67,9 @@ type commonDeps struct {
 // so a missing master is never an error at wiring time (and a per-service
 // ballast.password-secret works with no master at all).
 func buildCommonDeps(configPath string) (*commonDeps, error) {
-	logger, err := newLogger()
+	cfg, logger, err := loadConfig(configPath)
 	if err != nil {
 		return nil, err
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		return nil, fmt.Errorf("load config: %w", err)
 	}
 
 	resolver := secret.FileEnvResolver(cfg.SecretsDir)
@@ -178,78 +194,207 @@ func podmanSocket(cfg *config.Config) string {
 	return ""
 }
 
-// discoverService lists rt's containers and returns the BackupSpec for the
-// one whose discovered service name equals service. It returns a nil spec
-// and a nil error if no container currently resolves to that service name
-// (not opted in, or the container simply doesn't exist right now): that is
-// the normal disaster-recovery case, and the caller is expected to fall
-// back to explicit --destination/--repo-path flags rather than treat it as
-// a failure.
-func discoverService(ctx context.Context, rt runtime.Runtime, cfg *config.Config, service string) (*discovery.BackupSpec, error) {
+// candidate is a container with ballast labels, as discovery sees it.
+type candidate struct {
+	container runtime.Container
+	spec      *discovery.BackupSpec
+	err       error // what is wrong with its labels, and spec is then not fit for a backup
+}
+
+// discoverContainers returns every container with ballast labels, running or
+// not. One made by "docker compose run" is left out, as it is by the daemon.
+func discoverContainers(ctx context.Context, rt runtime.Runtime, cfg *config.Config) ([]candidate, error) {
 	containers, err := rt.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list containers: %w", err)
 	}
-
+	var found []candidate
 	for _, c := range containers {
 		spec, _, err := discovery.Discover(c, cfg)
-		if spec != nil && spec.Service == service {
-			return spec, err
+		if spec != nil && !discovery.IsOneOff(c) {
+			found = append(found, candidate{container: c, spec: spec, err: err})
 		}
 	}
-	return nil, nil
+	return found, nil
 }
 
-// discoverAllServices lists rt's containers and returns the BackupSpec for
-// every one that is currently discoverable and enabled. A discovery
-// validation error on one container does not stop the others (the daemon's
-// own discovery pass is what alerts on that); it is simply dropped here, so
-// one misconfigured service never blanks out "ballast snapshots" for every
-// other one.
-func discoverAllServices(ctx context.Context, rt runtime.Runtime, cfg *config.Config) ([]*discovery.BackupSpec, error) {
-	containers, err := rt.List(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("list containers: %w", err)
-	}
-
-	var specs []*discovery.BackupSpec
-	for _, c := range containers {
-		spec, _, err := discovery.Discover(c, cfg)
-		if spec != nil && err == nil {
-			specs = append(specs, spec)
+// named returns the containers of found that count for service. A stopped one
+// counts only when none with the name runs.
+func named(found []candidate, service string) []candidate {
+	var running, stopped []candidate
+	for _, c := range found {
+		switch {
+		case c.spec.Service != service:
+		case orchestrator.Running(c.container.State):
+			running = append(running, c)
+		default:
+			stopped = append(stopped, c)
 		}
 	}
-	return specs, nil
+	if len(running) > 0 {
+		return running
+	}
+	return stopped
 }
 
-// resolveRepo resolves the repository for service, the same way for both
-// "ballast snapshots" and "ballast restore": if the service's container is
-// currently discoverable, its own spec builds the repository, exactly as a
-// scheduled backup would build it. Otherwise destFlag and repoPathFlag (the
-// command's --destination and --repo-path flags) build a synthetic spec
-// directly, which is what makes these commands usable for disaster recovery
-// once the container, and its labels, are gone.
-func resolveRepo(ctx context.Context, d *commonDeps, service, destFlag, repoPathFlag string) (engine.Repo, error) {
-	spec, err := discoverService(ctx, d.Runtime, d.Config, service)
+// findService returns the container of service, or nil when there is none. More
+// than one is an error that lists them. A container whose labels do not work
+// comes back with an error too.
+func findService(ctx context.Context, d *commonDeps, service string) (*candidate, error) {
+	found, err := discoverContainers(ctx, d.Runtime, d.Config)
 	if err != nil {
-		return engine.Repo{}, fmt.Errorf("discover service %q: %w", service, err)
+		return nil, err
+	}
+	switch same := named(found, service); len(same) {
+	case 0:
+		return nil, nil
+	case 1:
+		if same[0].err != nil {
+			return &same[0], fmt.Errorf("service %q was found in container %s, but its labels do not work: %w", service, same[0].container.Name, same[0].err)
+		}
+		return &same[0], nil
+	default:
+		return nil, fmt.Errorf("%d containers have the service name %q: %s. Set ballast.name on all but one of them, or stop the ones you do not mean", len(same), service, containerNames(same))
+	}
+}
+
+// containerNames lists containers for a message, with the state of each.
+func containerNames(cs []candidate) string {
+	names := make([]string, len(cs))
+	for i, c := range cs {
+		names[i] = fmt.Sprintf("%s (%s)", c.container.Name, c.container.State)
+	}
+	return strings.Join(names, ", ")
+}
+
+// requireService is findService for a command that needs the container.
+func requireService(ctx context.Context, d *commonDeps, service string) (*candidate, error) {
+	c, err := findService(ctx, d, service)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil {
+		return nil, fmt.Errorf("service %q not found: no container has ballast.enable=true and this service name", service)
+	}
+	return c, nil
+}
+
+// discoverServices returns the spec of every service, for the commands that show
+// all of them. What it leaves out, and names that more than one container has,
+// it says on stderr. skipped counts the services it left out.
+func discoverServices(ctx context.Context, d *commonDeps, stderr io.Writer) (specs []*discovery.BackupSpec, skipped int, err error) {
+	found, err := discoverContainers(ctx, d.Runtime, d.Config)
+	if err != nil {
+		return nil, 0, err
+	}
+	seen := make(map[string]bool)
+	for _, c := range found {
+		service := c.spec.Service
+		if seen[service] {
+			continue
+		}
+		seen[service] = true
+
+		var working []candidate
+		for _, c := range named(found, service) {
+			if c.err != nil {
+				skipped++
+				fmt.Fprintf(stderr, "skipped service %q (container %s), its labels do not work: %v\n", service, c.container.Name, c.err)
+				continue
+			}
+			working = append(working, c)
+			specs = append(specs, c.spec)
+		}
+		if len(working) > 1 {
+			fmt.Fprintf(stderr, "%d containers have the service name %q, and the daemon backs up only one of them: %s\n", len(working), service, containerNames(working))
+		}
+	}
+	return specs, skipped, nil
+}
+
+// repoID names a service's repository as <destination>:<repo path>.
+func repoID(spec *discovery.BackupSpec) string { return spec.Destination + ":" + spec.RepoPath }
+
+// repoFlags are the flags with which "ballast restore" and "ballast snapshots"
+// name a repository. One that is given counts for more than the labels of the
+// service's container, and is all there is once that container is gone.
+type repoFlags struct {
+	destination, repoPath, passwordSecret string
+}
+
+func (f *repoFlags) add(cmd *cobra.Command) {
+	cmd.Flags().StringVar(&f.destination, "destination", "", "named destination from ballast.yml, used instead of the one in the container's labels")
+	cmd.Flags().StringVar(&f.repoPath, "repo-path", "", "repository sub-path in the destination, used instead of the one in the container's labels (default: the service name)")
+	cmd.Flags().StringVar(&f.passwordSecret, "password-secret", "", "name of the secret that holds the repository password, for a service with ballast.password-secret whose container is gone (a name, never the password itself)")
+}
+
+// notEmpty refuses a flag that is given without a value, as from a shell variable
+// that is not set. Read as "not given", it would lead to another repository or
+// snapshot than the one the person means.
+func notEmpty(cmd *cobra.Command, names ...string) error {
+	for _, name := range names {
+		if f := cmd.Flags().Lookup(name); f.Changed && f.Value.String() == "" {
+			return fmt.Errorf("--%s is empty", name)
+		}
+	}
+	return nil
+}
+
+// lookupTimeout bounds the look at the containers in a command that can do
+// without them.
+const lookupTimeout = 10 * time.Second
+
+// resolveRepo resolves the repository of service, the same way for "ballast
+// snapshots" and "ballast restore". The labels of the service's container name
+// it, exactly as for a scheduled backup, and each flag that is given replaces
+// what they say. With --destination the command does not need the container, so
+// it goes on when there is none, or when its labels cannot be read. stderr gets
+// every way in which the repository is not the one of the labels.
+func resolveRepo(ctx context.Context, d *commonDeps, service string, flags repoFlags, stderr io.Writer) (engine.Repo, error) {
+	lookup, cancel := ctx, context.CancelFunc(func() {})
+	if flags.destination != "" {
+		lookup, cancel = context.WithTimeout(ctx, lookupTimeout)
+	}
+	defer cancel()
+	c, err := findService(lookup, d, service)
+	switch {
+	case ctx.Err() != nil:
+		return engine.Repo{}, ctx.Err()
+	case flags.destination == "" && err != nil:
+		return engine.Repo{}, fmt.Errorf("%w. To name the repository yourself, pass --destination (and --repo-path, if it is not the service name)", err)
+	case flags.destination == "" && c == nil:
+		return engine.Repo{}, fmt.Errorf(
+			"service %q not found via Docker discovery; pass --destination (and --repo-path, if it differs from the service name) for disaster recovery",
+			service)
 	}
 
-	if spec == nil {
-		if destFlag == "" {
-			return engine.Repo{}, fmt.Errorf(
-				"service %q not found via Docker discovery; pass --destination (and --repo-path, if it differs from the service name) for disaster recovery",
-				service)
+	if flags.passwordSecret != "" {
+		// The error does not repeat the value, which can be a password given by
+		// mistake.
+		if _, err := d.Resolver(flags.passwordSecret); err != nil {
+			return engine.Repo{}, fmt.Errorf("--password-secret: ballast cannot read a secret of that name in %s or from the environment. The flag takes the name of a secret, not the password", d.Config.SecretsDir)
 		}
-		repoPath := repoPathFlag
-		if repoPath == "" {
-			repoPath = service
+	}
+
+	spec := &discovery.BackupSpec{Service: service}
+	if c != nil {
+		spec.Destination, spec.RepoPath, spec.PasswordSecret = c.spec.Destination, c.spec.RepoPath, c.spec.PasswordSecret
+	}
+	labels := *spec
+	spec.Destination = cmp.Or(flags.destination, spec.Destination)
+	spec.RepoPath = cmp.Or(flags.repoPath, spec.RepoPath, service)
+	spec.PasswordSecret = cmp.Or(flags.passwordSecret, spec.PasswordSecret)
+
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: %v\nusing repository %s, as the flags say\n", err, repoID(spec))
+		if spec.PasswordSecret == "" {
+			fmt.Fprintln(stderr, "if the service has ballast.password-secret, name that secret with --password-secret")
 		}
-		spec = &discovery.BackupSpec{
-			Service:     service,
-			Destination: destFlag,
-			RepoPath:    repoPath,
-		}
+	} else if c != nil && repoID(spec) != repoID(&labels) {
+		fmt.Fprintf(stderr, "using repository %s, as the flags say, and not %s from the labels of container %s\n", repoID(spec), repoID(&labels), c.container.Name)
+	}
+	if c != nil && spec.PasswordSecret != labels.PasswordSecret {
+		fmt.Fprintf(stderr, "using the password in secret %q, as --password-secret says, and not the one the labels of container %s point to\n", spec.PasswordSecret, c.container.Name)
 	}
 
 	return orchestrator.BuildRepo(spec, d.Config, d.Resolver)

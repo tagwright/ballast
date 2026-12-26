@@ -10,11 +10,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/hostid"
 	"github.com/tagwright/ballast/internal/orchestrator"
 	"github.com/tagwright/ballast/internal/verify"
-	"github.com/tagwright/core/runtime"
 )
 
 // newVerifyCmd builds "ballast verify <service>". version stamps the verify
@@ -77,30 +75,12 @@ record it is today.`,
 			}
 
 			ctx := cmd.Context()
-			containers, err := d.Runtime.List(ctx)
+			c, err := requireService(ctx, d, service)
 			if err != nil {
-				return fmt.Errorf("list containers: %w", err)
+				return err
 			}
 
-			var spec *discovery.BackupSpec
-			var container runtime.Container
-			for _, c := range containers {
-				s, _, derr := discovery.Discover(c, d.Config)
-				if s == nil || s.Service != service {
-					continue
-				}
-				if derr != nil {
-					return fmt.Errorf("service %q was discovered but is not valid: %w", service, derr)
-				}
-				spec = s
-				container = c
-				break
-			}
-			if spec == nil {
-				return fmt.Errorf("service %q not found: no running container currently discoverable with ballast.enable=true and this service name", service)
-			}
-
-			repo, err := orchestrator.BuildRepo(spec, d.Config, d.Resolver)
+			repo, err := orchestrator.BuildRepo(c.spec, d.Config, d.Resolver)
 			if err != nil {
 				return fmt.Errorf("build repo for %q: %w", service, err)
 			}
@@ -146,7 +126,7 @@ record it is today.`,
 				deps.TimeoutOverride = &timeout
 			}
 
-			v, err := verify.Run(ctx, spec, container, snapshot, deps)
+			v, err := verify.Run(ctx, c.spec, c.container, snapshot, deps)
 			if err != nil {
 				return fmt.Errorf("verify %q: %w", service, err)
 			}

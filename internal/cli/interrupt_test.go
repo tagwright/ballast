@@ -96,10 +96,7 @@ func runInterrupted(t *testing.T, backup string, args []string, sigs ...os.Signa
 		}
 		return p
 	}
-	bin := filepath.Join(dir, "ballast")
-	if out, err := exec.Command("go", "build", "-o", bin, "../../cmd/ballast").CombinedOutput(); err != nil {
-		t.Fatalf("go build: %v\n%s", err, out)
-	}
+	bin := buildBallast(t, dir)
 	started := filepath.Join(dir, "backup-started")
 	write("bin/restic", "#!/bin/sh\n"+`if [ -n "$BALLAST_TEST_LOCKED" ]; then
 case "$*" in unlock) exit 1;; *--retry-lock*) ;; *) exit 11;; esac
@@ -109,20 +106,8 @@ fi
 	cfg := write("ballast.yml", "destinations:\n  local: {url: /repos}\ndefault_destination: local\nenable_stop: true\n"+
 		"secrets_dir: "+filepath.Join(dir, "secrets")+"\nstate_dir: "+filepath.Join(dir, "state")+"\n", 0o644)
 
-	// A socket path is limited to about 100 bytes, which t.TempDir can pass.
-	sockDir, err := os.MkdirTemp("", "api")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sock := filepath.Join(sockDir, "d.sock")
-	l, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = l.Close() })
 	api = &fakeEngineAPI{}
-	go func() { _ = http.Serve(l, api) }()
+	sock := serveUnix(t, api)
 
 	var out lockedBuffer
 	cmd := exec.Command(bin, args...)
@@ -159,6 +144,35 @@ fi
 		t.Fatalf("ballast %v was still running 20s after %v:\n%s", args, sigs, out.String())
 	}
 	return api, waitErr, time.Since(start), out.String()
+}
+
+// buildBallast builds the real binary into dir and returns its path.
+func buildBallast(t *testing.T, dir string) string {
+	t.Helper()
+	bin := filepath.Join(dir, "ballast")
+	if out, err := exec.Command("go", "build", "-o", bin, "../../cmd/ballast").CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	return bin
+}
+
+// serveUnix serves h on a unix socket and returns the socket's path.
+func serveUnix(t *testing.T, h http.Handler) string {
+	t.Helper()
+	// A socket path is limited to about 100 bytes, which t.TempDir can pass.
+	dir, err := os.MkdirTemp("", "api")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "d.sock")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() { _ = http.Serve(l, h) }()
+	return sock
 }
 
 type lockedBuffer struct {

@@ -58,7 +58,8 @@ func newInventoryCmd() *cobra.Command {
 		Long: `inventory reports every service currently discoverable and enabled via its
 ballast.* (or tagwright.backup.*) labels, using the same discovery and label
 semantics the daemon uses, so the inventory matches what Ballast would actually
-back up and verify.
+back up and verify. A service that is skipped because its labels do not work is
+named on stderr.
 
 With --json a single ballast.inventory.v1 document is written to stdout: the
 host_id, a generation timestamp, and one entry per service carrying its runtime
@@ -83,7 +84,7 @@ is printed instead.`,
 			}
 
 			ctx := cmd.Context()
-			specs, err := discoverAllServices(ctx, d.Runtime, d.Config)
+			specs, _, err := discoverServices(ctx, d, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
@@ -157,7 +158,7 @@ func inventoryServiceFromSpec(spec *discovery.BackupSpec, runtimeName string) in
 		Runtime:          runtimeName,
 		RuntimeRef:       ref,
 		Enabled:          true,
-		RepoID:           spec.Destination + ":" + spec.RepoPath,
+		RepoID:           repoID(spec),
 		VerifyConfigured: spec.VerifyConfigured,
 		BackupSchedule:   schedule,
 		ProbeDeclared:    spec.Verify.Probe != "",

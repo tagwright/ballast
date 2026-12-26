@@ -192,7 +192,19 @@ echo "PASS: the daemon is still running after the duplicate registration attempt
 log "waiting 25s (one more schedule interval) to confirm the winner keeps winning"
 sleep 25
 
-ballast restore "$SERVICE" --target /restore/latest
+log "ballast restore $SERVICE (expected to fail: both containers run)"
+if DUPE_ERR="$(ballast restore "$SERVICE" --target /restore/refused 2>&1)"; then
+  echo "FAIL: restore of $SERVICE did not refuse a name two running containers have" >&2
+  exit 1
+fi
+if ! echo "$DUPE_ERR" | grep -qF "$SVC1 (running)" || ! echo "$DUPE_ERR" | grep -qF "$SVC2 (running)"; then
+  echo "FAIL: the error does not list both containers:" >&2
+  echo "$DUPE_ERR" >&2
+  exit 1
+fi
+echo "PASS: restore refuses a name two running containers have, and lists both"
+
+ballast restore "$SERVICE" --destination local --target /restore/latest
 LATEST_FILE="$(find "$RESTORE/latest" -name canary.txt | head -1)"
 if [ -z "$LATEST_FILE" ]; then
   echo "FAIL: canary.txt not found in the latest restored snapshot for $SERVICE" >&2
