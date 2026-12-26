@@ -1,0 +1,13 @@
+# Config for the interrupted backup test (test/integration/run-interrupt.sh).
+# The gate for ballast.stop stays off here. The script sets BALLAST_ENABLE_STOP
+# on the containers that need it.
+#
+# This file is committed; everything the script creates beside it
+# (work-interrupt/) is gitignored.
+
+destinations:
+  local:
+    url: /repos
+
+default_destination: local
+secrets_dir: /run/ballast/secrets

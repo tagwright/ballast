@@ -45,8 +45,10 @@ SCENARIOS=(
   run-repo-path.sh
   run-password-secret.sh
   run-stop.sh
+  run-interrupt.sh
   run-hooks.sh
   run-stream.sh
+  run-exec-timeout.sh
   run-watch.sh
   run-splay.sh
   run-retention.sh

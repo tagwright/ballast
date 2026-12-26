@@ -1,0 +1,16 @@
+# Config for the hung dump test (test/integration/run-exec-timeout.sh): one
+# destination that works, and one that is full after a few megabytes. The gate for
+# streams stays off here. The script sets BALLAST_ENABLE_EXEC on the containers
+# that need it.
+#
+# This file is committed; everything the script creates beside it
+# (work-exec-timeout/) is gitignored.
+
+destinations:
+  local:
+    url: /repos
+  full:
+    url: /full
+
+default_destination: local
+secrets_dir: /run/ballast/secrets

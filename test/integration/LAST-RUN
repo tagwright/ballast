@@ -17,7 +17,7 @@ harness: run-all.sh
 
 # CI-gated scenarios: run by ci-selfhosted.yml on every push and by the release
 # job at the tag. Status here is informational only.
-ci_gated: 21 scenarios, gated in CI (see run-all.sh)
+ci_gated: 24 scenarios, gated in CI (see run-all.sh)
 
 # Operator-run bucket (permanent-exempt: real external services only). Each row
 # is <scenario>: <result> and must be regenerated at the release sha. Empty for
