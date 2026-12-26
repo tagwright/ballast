@@ -135,7 +135,7 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 	var ids, untagged []string
 	spared := map[string][]string{}
 	for _, s := range plan.Remove {
-		host := snapshotHost(s)
+		host := SnapshotHost(s)
 		switch {
 		case isOneOf(s, out.made()):
 			why := overtaken(s, listed, out.made())
@@ -168,10 +168,10 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 // hostTag starts the tag that says which host a snapshot is from.
 const hostTag = "host_id="
 
-// snapshotHost returns the identity in a snapshot's host tag, or "" when it has
+// SnapshotHost returns the identity in a snapshot's host tag, or "" when it has
 // none. A tag of the user's own that has no valid identity in it does not count.
 // The user's tags come before ballast's, so the last one that fits counts.
-func snapshotHost(s engine.Snapshot) string {
+func SnapshotHost(s engine.Snapshot) string {
 	for _, tag := range slices.Backward(s.Tags) {
 		if id, ok := strings.CutPrefix(tag, hostTag); ok && hostid.Valid(id) {
 			return id
@@ -189,7 +189,7 @@ func snapshotHost(s engine.Snapshot) string {
 // counts the others that could not be read.
 func savedLastUntagged(d Deps, service string, listed []engine.Snapshot) (own bool, unread int) {
 	saved, unread := record.SavedSnapshots(d.StateDir, service, d.HostID)
-	untagged := slices.DeleteFunc(slices.Clone(listed), func(s engine.Snapshot) bool { return snapshotHost(s) != "" })
+	untagged := slices.DeleteFunc(slices.Clone(listed), func(s engine.Snapshot) bool { return SnapshotHost(s) != "" })
 	var last engine.Snapshot // the newest one with a record
 	for _, s := range untagged {
 		if slices.Contains(saved, s.ID) && s.Time.After(last.Time) {
@@ -231,7 +231,7 @@ func histories(listed []engine.Snapshot, made []string) (hosts map[string]histor
 				now = s.Time
 			}
 		} else {
-			k := [2]string{snapshotHost(s), s.Kind()}
+			k := [2]string{SnapshotHost(s), s.Kind()}
 			kinds[k] = append(kinds[k], s.Time)
 		}
 	}

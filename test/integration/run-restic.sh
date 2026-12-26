@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 techgaud
 #
-# Ballast against real restic, with nothing else live. Four packages have such
+# Ballast against real restic, with nothing else live. Five packages have such
 # tests:
 #
 #   internal/engine: a cancelled command leaves no lock (a paths backup, a stdin
@@ -34,8 +34,11 @@
 #   gone, damaged or refuses the password, and of one that is cancelled at any
 #   moment. The locked one takes the two minutes ballast waits for a lock.
 #
+#   internal/cli: which snapshot "ballast restore" takes from a repository that
+#   holds more than the files of one service, and what it says about the rest.
+#
 # Like run-verify-partial.sh this is deliberately NOT a Docker-container itest:
-# restic_lock_itest_test.go, exclude_itest_test.go, check_itest_test.go and retention_itest_test.go
+# restic_lock_itest_test.go, exclude_itest_test.go, check_itest_test.go, restore_itest_test.go and retention_itest_test.go
 # (build tag "integration") hold the TestRealRestic* tests, which need a restic binary and no Docker socket.
 # The script runs them inside a throwaway container (golang:1.26.12 plus the same
 # checksum-pinned restic the Dockerfile ships, the one thing it downloads), uses
@@ -77,7 +80,8 @@ fi
 REQUIRED_TESTS="TestRealResticLockCancelPathsBackup TestRealResticLockCancelStdinBackup TestRealResticLockCancelRestore TestRealResticLockCancelPrune TestRealResticLockKilledPruneIsCleared TestRealResticLockForeignFreshLockSurvives TestRealResticLockWaitsForLiveLock TestRealResticForgetPlanThenDelete
 TestRealResticSharedFilenameKeepsEveryDump TestRealResticKeepTagsAloneKeepsTheNewest TestRealResticKeepTagsOverAPolicyOfNothing TestRealResticNegativeValueDeletesNothing TestRealResticSymlinkedMountIsRestored TestRealResticVolumeBelowALinkedFolder TestRealResticUnreadableLinkSavesTheRest TestRealResticTwoHostsKeepEverySnapshot TestRealResticOverlappingBackupsKeepEverySnapshot TestRealResticSwappedOrderKeepsEverySnapshot TestRealResticSecondHostInTheDaytime TestRealResticSecondHostBeforeTheFirstHasATag TestRealResticRebuiltHost TestRealResticRebuiltHostCleansUp TestRealResticClockWasAhead TestRealResticFirstRunAfterAnUpgrade
 TestRealResticExcludes TestRealResticFilesVerify TestRealResticExcludesWithoutAListing TestRealResticVerifyAfterTheLinkMoved TestRealResticVerifyOfAnEarlierRelease TestRealResticContainerVerify
-TestRealResticCheckRecords TestRealResticCheckCutOff"
+TestRealResticCheckRecords TestRealResticCheckCutOff
+TestRealResticRestoreTakesTheRightSnapshot"
 
 log() { printf '\n=== %s ===\n' "$1"; }
 
@@ -117,7 +121,7 @@ docker run --rm --name "$RUNNER" \
     cd /build/src
     out=/scratch/restic.json
     rc=0
-    go test -tags integration ./internal/check/ ./internal/engine/ ./internal/manifest/ ./internal/orchestrator/ -run "^TestRealRestic" -count=1 -timeout 900s -json | tee "$out" >/dev/null || rc=$?
+    go test -tags integration ./internal/check/ ./internal/cli/ ./internal/engine/ ./internal/manifest/ ./internal/orchestrator/ -run "^TestRealRestic" -count=1 -timeout 900s -json | tee "$out" >/dev/null || rc=$?
     # Human-readable view of the run.
     grep -o "\"Output\":\"[^\"]*\"" "$out" | sed "s/^\"Output\":\"//; s/\"$//" | sed "s/\\\\n/\n/g; s/\\\\t/\t/g" || true
     if [ "$rc" -ne 0 ]; then

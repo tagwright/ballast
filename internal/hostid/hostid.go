@@ -55,6 +55,12 @@ func Generate() (string, error) {
 	return "h_" + hex.EncodeToString(buf), nil
 }
 
+// Load returns the host identity stored in stateDir, and an error when there is
+// none.
+func Load(stateDir string) (string, error) {
+	return readValid(filepath.Join(stateDir, FileName))
+}
+
 // LoadOrCreate returns the host identity stored in stateDir, generating and
 // persisting one on first run only.
 //
@@ -66,9 +72,7 @@ func Generate() (string, error) {
 //
 // On first run the directory is created if needed.
 func LoadOrCreate(stateDir string) (string, error) {
-	path := filepath.Join(stateDir, FileName)
-
-	id, err := readValid(path)
+	id, err := Load(stateDir)
 	if err == nil {
 		return id, nil
 	}
@@ -79,7 +83,7 @@ func LoadOrCreate(stateDir string) (string, error) {
 	if err := os.MkdirAll(stateDir, 0o755); err != nil {
 		return "", fmt.Errorf("hostid: create state dir %q: %w", stateDir, err)
 	}
-	return create(stateDir, path)
+	return create(stateDir, filepath.Join(stateDir, FileName))
 }
 
 // create claims path for a fresh identity and returns the identity that is

@@ -594,7 +594,7 @@ func hostRuns(t *testing.T, runs []hostRun, labels map[string]string) (outcomes 
 		var others []string
 		untagged, gone := 0, 0
 		for _, s := range eng.snaps {
-			id, deleted := snapshotHost(s), slices.Contains(eng.deleted, s.ID)
+			id, deleted := SnapshotHost(s), slices.Contains(eng.deleted, s.ID)
 			switch {
 			case id == "" && deleted:
 				untagged, gone = untagged+1, gone+1

@@ -469,33 +469,66 @@ func TestPasswordSecretIsNotRepeated(t *testing.T) {
 	}
 }
 
-// "latest" is the newest snapshot of the files, and never a dump without a word.
-func TestRestoreChoosesTheKind(t *testing.T) {
+// "latest" is the newest snapshot of the service's files. Whatever else the
+// repository holds that the person could have meant is on stderr, and nothing of
+// another service is ever restored for it.
+func TestRestoreChoosesTheSnapshot(t *testing.T) {
+	const a, b = ",host_id=h_aaaa", ",host_id=h_bbbb"
 	for _, tc := range []struct {
 		name     string
-		tags     []string
-		snapshot string // --snapshot, "" for none
-		want     string // what restic restores, "" for an error
-		says     []string
+		saved    []string
+		snapshot string   // --snapshot, "" for none
+		want     string   // what restic restores, "" for an error
+		says     []string // nil for an empty stderr
 	}{
-		{"a dump is newer", []string{"fs", "fs", "stream=db"}, "", "22222222aaaa", nil},
-		{"a dump is newer, by name", []string{"fs", "fs", "stream=db"}, "latest", "22222222aaaa", nil},
-		{"a folder of the latest", []string{"fs", "stream=db"}, "latest:/data/a:b", "11111111aaaa:/data/a:b", nil},
-		{"a tag of the user's own", []string{"fs", "fs,stream=db"}, "", "11111111aaaa", nil},
+		{"files only", []string{"fs", "fs"}, "", "22222222aaaa", nil},
+		{"a dump is newer", []string{"fs", "fs", "stream=log", "stream=db"}, "", "22222222aaaa", []string{"restoring the files of app, 22222222 of 2026-01-02T03:00:00Z",
+			"also holds: stream=db, stream=log.", "newest of those is 44444444 of 2026-01-04T03:00:00Z (stream=db)", "--snapshot stream=db\n"}},
+		{"a dump is newer, by name", []string{"fs", "fs", "stream=db"}, "latest", "22222222aaaa", []string{"--snapshot stream=db\n"}},
+		{"a dump is older", []string{"stream=db", "fs"}, "", "22222222aaaa", []string{"22222222 of 2026-01-02", "11111111 of 2026-01-01T03:00:00Z (stream=db)"}},
+		{"a folder of the latest", []string{"fs", "stream=db"}, "latest:/data/a:b", "11111111aaaa:/data/a:b", []string{"--snapshot stream=db\n"}},
+		{"a tag of the user's own", []string{"fs", "fs,stream=db"}, "", "11111111aaaa", []string{"--snapshot stream=db\n"}},
+		{"a newer one that does not say its kind", []string{"fs", "mine"}, "", "11111111aaaa", []string{"also holds: untagged.", "--snapshot 22222222\n"}},
 		{"a named stream", []string{"stream=db", "stream=db2", "fs"}, "stream=db", "11111111aaaa", nil},
 		{"dumps only", []string{"stream=log", "stream=db"}, "", "22222222aaaa",
 			[]string{"holds files", "newest dump, 22222222 of 2026-01-02T03:00:00Z (stream=db)", "stream=db, stream=log", "--snapshot"}},
 		{"no snapshot says its kind", []string{"mine", "yours"}, "", "22222222aaaa", []string{"22222222 of 2026-01-02"}},
 
-		{"a stream that is not there", []string{"fs", "stream=db2"}, "stream=db", "", []string{"stream=db,", "fs, stream=db2"}},
-		{"a stream, and no snapshot says its kind", []string{"mine"}, "stream=db", "", []string{"stream=db"}},
+		{"a stream that is not there", []string{"fs", "stream=db2"}, "stream=db", "", []string{"stream=db.", "fs, stream=db2"}},
+		{"a stream, and no snapshot says its kind", []string{"mine"}, "stream=db", "", []string{"stream=db", "untagged"}},
 		{"an empty repository", nil, "", "", []string{"no snapshots"}},
 
 		{"an id", []string{"fs", "stream=db"}, "22222222", "22222222", nil},
+
+		{"another service is newer", []string{"fs", "stream=db@web", "fs@web"}, "", "11111111aaaa", nil},
+		{"a dump of another service is newer", []string{"stream=db", "stream=db@web"}, "stream=db", "11111111aaaa", nil},
+		{"a dump that only another service has", []string{"fs", "stream=db@web"}, "stream=db", "", []string{"no snapshot of app", "stream=db", "holds: fs"}},
+		{"only other services", []string{"fs@web", "stream=db@db", "fs@web"}, "", "",
+			[]string{`saved for service "app", only for "db", "web"`, "--snapshot", `"ballast snapshots app"`}},
+		{"only another service, by name", []string{"fs@web"}, "latest:/data", "", []string{`only for "web"`}},
+		{"only another service, a dump", []string{"stream=db@web"}, "stream=db", "", []string{`only for "web"`}},
+		{"only another tool", []string{"mine@nas"}, "", "", []string{`only for "nas"`}},
+		{"an id of another service", []string{"fs", "fs@web"}, "22222222", "22222222", nil},
+		{"tags of another service do not count", []string{"mine", "fs@web"}, "", "11111111aaaa", []string{"11111111 of 2026-01-01"}},
+
+		{"this host", []string{"fs" + a, "fs" + a}, "", "22222222aaaa", nil},
+		{"another host is newer", []string{"fs" + a, "fs" + b, "stream=db" + a}, "", "22222222aaaa",
+			[]string{"more than one host", "22222222 of 2026-01-02T03:00:00Z (fs), is from host h_bbbb", "11111111 of 2026-01-01T03:00:00Z (fs) from host h_aaaa", "--snapshot"}},
+		{"a dump of another host is newer", []string{"stream=db" + a, "stream=db" + b}, "stream=db", "22222222aaaa", []string{"from host h_bbbb"}},
+		{"dumps only, of two hosts", []string{"stream=db" + b, "stream=log" + a}, "", "22222222aaaa", []string{"holds files", "is from host h_aaaa", "11111111 of 2026-01-01T03:00:00Z (stream=db) from host h_bbbb"}},
+		{"another host is newer, with another kind", []string{"stream=db" + a, "fs" + b}, "stream=db", "11111111aaaa", []string{"is from host h_aaaa", "22222222 of 2026-01-02T03:00:00Z (fs) from host h_bbbb"}},
+		{"only another host", []string{"fs" + b}, "", "11111111aaaa", []string{"from host h_bbbb", "this host is h_aaaa"}},
+		{"a host of another service", []string{"fs" + a, "fs" + b + "@web"}, "", "11111111aaaa", nil},
+		{"from before snapshots named their host", []string{"fs", "fs"}, "", "22222222aaaa", nil},
+		{"the first run of this release", []string{"fs", "fs" + a}, "", "22222222aaaa", nil},
+		{"a host of an earlier release is newer", []string{"fs" + a, "fs"}, "", "22222222aaaa",
+			[]string{"is from a host that it does not name", "11111111 of 2026-01-01T03:00:00Z (fs) from host h_aaaa"}},
+		{"a dump that ended with the earlier release", []string{"stream=db", "fs" + a}, "stream=db", "11111111aaaa", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHost(t, ctr("app-1", "app", "running", nil))
-			h.saved("/repos/app", "app", tc.tags...)
+			h.saved("/repos/app", "app", tc.saved...)
+			h.write("state/host_id", "h_aaaa\n", 0o644)
 			args := []string{"restore", "app", "--target", h.dir + "/out"}
 			if tc.snapshot != "" {
 				args = append(args, "--snapshot", tc.snapshot)
