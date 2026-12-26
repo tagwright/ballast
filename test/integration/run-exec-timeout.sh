@@ -107,8 +107,11 @@ start_service() { # name, dump command, then extra labels
 
 log "creating three services whose dump never ends, and one that works"
 start_service "$SILENT" 'sleep 3600' --label ballast.stream.db.timeout=5s
-start_service "$NOISY" 'while :; do echo noise; done' --label ballast.stream.db.timeout=5s
-start_service "$FULL" 'cat /dev/urandom' --label ballast.repo=full
+# Nothing ends a command in a container whose reader has gone, and every run starts
+# another one. So the two that keep a processor busy end by themselves after a
+# minute, long after ballast has given up on them.
+start_service "$NOISY" 'timeout 60 yes noise' --label ballast.stream.db.timeout=5s
+start_service "$FULL" 'timeout 60 cat /dev/urandom' --label ballast.repo=full
 start_service "$GOOD" 'echo a dump that ends'
 
 log "starting $DAEMON (BALLAST_SCHEDULE=@every 20s, one backup at a time)"
@@ -178,18 +181,18 @@ snapshots() { # service: how many snapshots its repository holds
     -v "$REPOS":/repos \
     -v "$SECRETS":/run/ballast/secrets:ro \
     -v "$CFG":/etc/ballast/ballast.yml:ro \
-    "$IMAGE" snapshots "$1" --config /etc/ballast/ballast.yml > "$WORK/snapshots.txt"
+    "$IMAGE" snapshots "$1" --config /etc/ballast/ballast.yml > "$WORK/snapshots.txt" || return 1
   tail -n +2 "$WORK/snapshots.txt" | grep -c . || true
 }
 
 for svc in "$SILENT" "$NOISY"; do
-  COUNT="$(snapshots "$svc")"
+  COUNT="$(snapshots "$svc")" || give_up "the snapshots of $svc cannot be listed"
   if [ "$COUNT" != 0 ]; then
     cat "$WORK/snapshots.txt" >&2
     give_up "$COUNT snapshots of the cut-off dumps of $svc are left"
   fi
 done
-COUNT="$(snapshots "$GOOD")"
+COUNT="$(snapshots "$GOOD")" || give_up "the snapshots of $GOOD cannot be listed"
 if [ "$COUNT" -lt 1 ]; then
   give_up "$GOOD has no snapshot"
 fi
