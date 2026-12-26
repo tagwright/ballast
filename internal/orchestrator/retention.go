@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,6 +70,9 @@ func defaultRetentionPolicy(spec string) (engine.RetentionPolicy, error) {
 // it by id. A "restic forget" with the policy would pick what to delete itself,
 // and only once it has the repository's lock. By then a backup of another host
 // that held the lock has saved a snapshot nobody checked, and it would go.
+//
+// Two things the policy would delete stay: the old snapshots of another host that
+// may still run, and a snapshot of this run.
 func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine.Repo, d Deps, log *slog.Logger, out *runOutcome) error {
 	policy, err := retentionPolicy(spec.Retention, d.Config.Retention)
 	if err != nil {
@@ -81,16 +85,21 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 	listed := slices.Concat(plan.Keep, plan.Remove)
 	for _, id := range out.made() {
 		if !slices.ContainsFunc(listed, func(s engine.Snapshot) bool { return isSnapshot(s.ID, id) }) {
-			return fmt.Errorf("no old snapshots deleted, because restic's list of snapshots is not complete: snapshot %s, which this run has just saved, is not on it", id)
+			return fmt.Errorf("no old snapshots deleted, because restic's list of snapshots is not complete: snapshot %s, which this run has just saved, is not on it. Another run of the same service may have removed it", id)
 		}
 	}
 
-	held, err := checkHosts(listed, d.HostID, out.made())
-	if err != nil {
-		return err
-	}
-	if held != "" {
-		out.held = append(out.held, held)
+	var hosts map[string]history // nil without an identity, and then no host is told from another
+	var now time.Time
+	if d.HostID != "" {
+		hosts, now = histories(listed, out.made())
+		held, err := checkHosts(hosts, d.HostID, now)
+		if err != nil {
+			return err
+		}
+		if held != "" {
+			out.held = append(out.held, held)
+		}
 	}
 	out.held = append(out.held, spec.RetentionHeld...)
 	if len(out.held) > 0 {
@@ -98,11 +107,26 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 		return nil
 	}
 
-	if len(plan.Remove) > 0 {
-		ids := make([]string, len(plan.Remove))
-		for i, s := range plan.Remove {
-			ids[i] = s.ID
+	var ids []string
+	spared := map[string][]string{}
+	for _, s := range plan.Remove {
+		host := snapshotHost(s)
+		h, known := hosts[host]
+		switch {
+		case isOneOf(s, out.made()):
+			why := overtaken(s, listed, out.made())
+			log.Warn("orchestrator: the new snapshot is kept, though the retention policy does not keep it", "service", spec.Service, "snapshot", s.ID, "reason", why)
+			out.overtaken = append(out.overtaken, why)
+		case known && host != d.HostID && h.mayRun(now):
+			spared[host] = append(spared[host], s.ID)
+		default:
+			ids = append(ids, s.ID)
 		}
+	}
+	for host, kept := range spared {
+		log.Info("orchestrator: old snapshots of another host kept, because that host may still run", "service", spec.Service, "host", host, "last_backup", rfc3339(hosts[host].last), "snapshots", kept)
+	}
+	if len(ids) > 0 {
 		err = d.Engine.DeleteSnapshots(ctx, repo, ids...)
 	}
 	out.retention = &retentionOutcome{applied: err == nil, err: err}
@@ -138,10 +162,74 @@ func snapshotKind(s engine.Snapshot) string {
 	return ""
 }
 
-// checkHosts looks for snapshots of another host among all those listed in the
-// repository, right before retention. restic takes two hosts that back up one
-// service for one series, and a policy that keeps one snapshot a day would
-// delete one host's every night. made is what this run has saved.
+// history is what the snapshots of one host in the repository say about when it
+// backed up. A run with dumps saves several snapshots, so runs are told apart by
+// the snapshots of one kind.
+type history struct {
+	first, last time.Time
+	before      time.Time     // the last run but one, zero when there was only one
+	every       time.Duration // the longest time between two of its latest runs
+}
+
+// latestGaps is how many of the times between runs history.every looks at. The
+// last one alone can be minutes, after a run by hand. Five see the weekend of a
+// host that backs up on weekdays.
+const latestGaps = 5
+
+// histories reads the runs of each host from the snapshots in the repository.
+// Those of this run are left out, and now is when it saved the last of them.
+// Snapshots without a host tag, from before there was one, count for nobody.
+func histories(listed []engine.Snapshot, made []string) (hosts map[string]history, now time.Time) {
+	kinds := map[[2]string][]time.Time{}
+	for _, s := range listed {
+		if isOneOf(s, made) {
+			if s.Time.After(now) {
+				now = s.Time
+			}
+		} else if id := snapshotHost(s); id != "" {
+			k := [2]string{id, snapshotKind(s)}
+			kinds[k] = append(kinds[k], s.Time)
+		}
+	}
+
+	hosts = map[string]history{}
+	for k, times := range kinds {
+		slices.SortFunc(times, time.Time.Compare)
+		h, n := hosts[k[0]], len(times)
+		if h.first.IsZero() || times[0].Before(h.first) {
+			h.first = times[0]
+		}
+		if times[n-1].After(h.last) {
+			h.last = times[n-1]
+		}
+		if n > 1 && times[n-2].After(h.before) {
+			h.before = times[n-2]
+		}
+		// A run that is not there says nothing, so the time since it counts as
+		// a day, the usual schedule.
+		for i := n - 1; i >= n-latestGaps; i-- {
+			gap := 24 * time.Hour
+			if i > 0 {
+				gap = times[i].Sub(times[i-1])
+			}
+			h.every = max(h.every, gap)
+		}
+		hosts[k[0]] = h
+	}
+	return hosts, now
+}
+
+// mayRun reports whether the host may still be backing up here at now: no more
+// than one and a half times h.every has gone by since its last run. So the old
+// identity of a rebuilt host is given up on soon after its next run was due.
+func (h history) mayRun(now time.Time) bool {
+	return now.Sub(h.last) <= h.every*3/2
+}
+
+// checkHosts looks for runs of another host among those in the repository, right
+// before retention. restic takes two hosts that back up one service for one
+// series, and a policy that keeps one snapshot a day would delete one host's
+// every night.
 //
 // While another host is at it too, no old snapshot may be deleted. The times say
 // whether it is, by its newest snapshot (of any other host, when there are more):
@@ -160,73 +248,57 @@ func snapshotKind(s engine.Snapshot) string {
 //     since that run is more than twice the time between the two.
 //   - This host has none from before. held is set, for a rebuilt host's first run.
 //
-// Snapshots without a host tag, from before there was one, count for nobody, and
-// a run without a host identity checks nothing.
-func checkHosts(listed []engine.Snapshot, hostID string, made []string) (held string, err error) {
-	if hostID == "" {
+// A host that is set up beside one that is alive, and runs again before that one
+// does, finds the same as a rebuilt host. So nothing here speaks against a delete,
+// and applyRetention leaves out the snapshots of each host that mayRun.
+func checkHosts(hosts map[string]history, hostID string, now time.Time) (held string, err error) {
+	var id string // the other host with the newest snapshot
+	for _, h := range slices.Sorted(maps.Keys(hosts)) {
+		if h != hostID && (id == "" || hosts[h].last.After(hosts[id].last)) {
+			id = h
+		}
+	}
+	if id == "" {
 		return "", nil
 	}
-
-	var other engine.Snapshot // the newest of any other host
-	var now time.Time         // this run
-	earlier := map[string][]time.Time{}
-	for _, s := range listed {
-		switch id := snapshotHost(s); {
-		case slices.ContainsFunc(made, func(m string) bool { return isSnapshot(s.ID, m) }):
-			if s.Time.After(now) {
-				now = s.Time
-			}
-		case id == "":
-		case id != hostID:
-			if other.ID == "" || s.Time.After(other.Time) {
-				other = s
-			}
-		default:
-			earlier[snapshotKind(s)] = append(earlier[snapshotKind(s)], s.Time)
-		}
-	}
-	if other.ID == "" {
-		return "", nil
-	}
-
-	// The runs of this host before this one: its first, its last and the last but
-	// one. A run with dumps has saved several snapshots, so the last but one is
-	// told by the snapshots of one kind.
-	var first, last, before time.Time
-	for _, times := range earlier {
-		slices.SortFunc(times, time.Time.Compare)
-		n := len(times)
-		if first.IsZero() || times[0].Before(first) {
-			first = times[0]
-		}
-		if times[n-1].After(last) {
-			last = times[n-1]
-		}
-		if n > 1 && times[n-2].After(before) {
-			before = times[n-2]
-		}
-	}
-	once := before.IsZero()
+	other, own := hosts[id].last, hosts[hostID]
+	before, once := own.before, own.before.IsZero()
 	if once {
-		before = last
+		before = own.last
 	}
 
-	id, at := snapshotHost(other), rfc3339(other.Time)
+	at := rfc3339(other)
 	switch {
-	case first.IsZero():
+	case own.first.IsZero():
 		return fmt.Sprintf("Host %s has snapshots in this repository, and this host, %s, had none. That is expected after a host was rebuilt. If %s still runs, give each host its own destination path.",
 			id, hostID, id), nil
-	case !other.Time.Before(before):
+	case !other.Before(before):
 		return "", fmt.Errorf("no old snapshots deleted, because another host backs up to this repository too. Host %s saved a snapshot at %s, after this host, %s, had saved one at %s. Both hosts' snapshots are kept. Give each host its own destination path",
 			id, at, hostID, rfc3339(before))
-	case !other.Time.Before(first):
+	case !other.Before(own.first):
 		return fmt.Sprintf("Host %s saved a snapshot in this repository at %s, between those of this host, %s. Give each host its own destination path. If %s no longer uses this repository, remove the tag %s%s from its snapshots.",
 			id, at, hostID, id, hostTag, id), nil
-	case once && now.Sub(last) > 2*last.Sub(other.Time):
+	case once && now.Sub(own.last) > 2*own.last.Sub(other):
 		return fmt.Sprintf("Host %s saved a snapshot in this repository at %s, shortly before the first one of this host, %s. That is expected for one more run after a host was rebuilt. If %s still runs, give each host its own destination path.",
 			id, at, hostID, id), nil
 	}
 	return "", nil
+}
+
+// overtaken says why the policy would delete s, a snapshot this run has just
+// saved. A policy always keeps the newest of a series, and restic takes snapshots
+// with the same paths for one, so another of those has a later time.
+func overtaken(s engine.Snapshot, listed []engine.Snapshot, made []string) string {
+	paths := slices.Sorted(slices.Values(s.Paths))
+	var later engine.Snapshot
+	for _, o := range listed {
+		if o.Time.After(later.Time) && !isOneOf(o, made) && slices.Equal(slices.Sorted(slices.Values(o.Paths)), paths) {
+			later = o
+		}
+	}
+	return fmt.Sprintf("The retention policy would have deleted the new snapshot, and ballast kept it. The reason is snapshot %s, whose time, %s, is later than that of the new one, %s. "+
+		"The clock may have been ahead when it was saved, or another backup of this service ran at the same time. If that time is wrong, delete the snapshot with restic forget. Until then, the policy can delete good snapshots and keep that one.",
+		later.ID, rfc3339(later.Time), rfc3339(s.Time))
 }
 
 // ParseRetentionPolicy parses the compact "key=value,key=value" retention

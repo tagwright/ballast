@@ -355,7 +355,7 @@ func failedExit(code int, err error) int {
 // down says so, and is a LevelWarning when it succeeded: a ballast killed in the
 // middle of a backup leaves a service down, and a plain "Backup OK" hides that.
 // So is one that deleted no old snapshots, since they pile up until the reason
-// is gone.
+// is gone, and one whose own snapshot the policy did not keep.
 func reportOutcome(ctx context.Context, d Deps, spec *discovery.BackupSpec, out *runOutcome, runErr error, elapsed time.Duration, log *slog.Logger) {
 	if d.Notifier == nil {
 		return
@@ -396,6 +396,10 @@ func reportOutcome(ctx context.Context, d Deps, spec *discovery.BackupSpec, out 
 	if len(out.held) > 0 {
 		title += ", no old snapshots deleted"
 		n.Body += " No old snapshots were deleted. " + strings.Join(out.held, " ")
+	}
+	if len(out.overtaken) > 0 {
+		title += ", another snapshot has a later time"
+		n.Body += " " + strings.Join(out.overtaken, " ")
 	}
 	if ok && title != "Backup OK" {
 		n.Title = title + ": " + spec.Service

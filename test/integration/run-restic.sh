@@ -15,9 +15,11 @@
 #   with one filename keep every dump, a keep-tags label and a negative value
 #   delete nothing they should not, a mount that is or lies below a symlink is
 #   saved with its data, two hosts on one repository keep all of their snapshots,
-#   overlapping backups and a changed order included, a rebuilt host gets back to
-#   normal, and the first run on a repository from before snapshots named their
-#   host is a normal one. Then a files-mode verify of a backup: a good one
+#   overlapping backups, a changed order and a second host set up at noon
+#   included, a rebuilt host gets back to normal and cleans up after the old one, a
+#   run keeps its own snapshot when an older one has a later time, and the first run
+#   on a repository from before snapshots named their host is a normal one. Then a
+#   files-mode verify of a backup: a good one
 #   passes, with excludes, a cache folder or a Latin-1 name too, one that lost a
 #   file does not, and a mount that is a symlink is looked for where the snapshot
 #   has it.
@@ -66,7 +68,7 @@ fi
 
 # Every test this scenario must see pass.
 REQUIRED_TESTS="TestRealResticLockCancelPathsBackup TestRealResticLockCancelStdinBackup TestRealResticLockCancelRestore TestRealResticLockCancelPrune TestRealResticLockKilledPruneIsCleared TestRealResticLockForeignFreshLockSurvives TestRealResticLockWaitsForLiveLock TestRealResticForgetPlanThenDelete
-TestRealResticSharedFilenameKeepsEveryDump TestRealResticKeepTagsAloneKeepsTheNewest TestRealResticKeepTagsOverAPolicyOfNothing TestRealResticNegativeValueDeletesNothing TestRealResticSymlinkedMountIsRestored TestRealResticVolumeBelowALinkedFolder TestRealResticUnreadableLinkSavesTheRest TestRealResticTwoHostsKeepEverySnapshot TestRealResticOverlappingBackupsKeepEverySnapshot TestRealResticSwappedOrderKeepsEverySnapshot TestRealResticRebuiltHost TestRealResticFirstRunAfterAnUpgrade
+TestRealResticSharedFilenameKeepsEveryDump TestRealResticKeepTagsAloneKeepsTheNewest TestRealResticKeepTagsOverAPolicyOfNothing TestRealResticNegativeValueDeletesNothing TestRealResticSymlinkedMountIsRestored TestRealResticVolumeBelowALinkedFolder TestRealResticUnreadableLinkSavesTheRest TestRealResticTwoHostsKeepEverySnapshot TestRealResticOverlappingBackupsKeepEverySnapshot TestRealResticSwappedOrderKeepsEverySnapshot TestRealResticSecondHostInTheDaytime TestRealResticRebuiltHost TestRealResticRebuiltHostCleansUp TestRealResticClockWasAhead TestRealResticFirstRunAfterAnUpgrade
 TestRealResticExcludes TestRealResticFilesVerify TestRealResticExcludesWithoutAListing TestRealResticVerifyAfterTheLinkMoved TestRealResticVerifyOfAnEarlierRelease"
 
 log() { printf '\n=== %s ===\n' "$1"; }

@@ -4,6 +4,7 @@
 package orchestrator
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -53,6 +54,11 @@ type runOutcome struct {
 	// for the operator.
 	held []string
 
+	// overtaken says which snapshots of this run the policy did not keep, because
+	// another one has a later time, in full sentences for the operator. They were
+	// kept.
+	overtaken []string
+
 	// manifest is the backup-time manifest handle, non-nil only when the
 	// service had verify configured and a manifest was built and written.
 	manifest *manifest.Handle
@@ -76,6 +82,11 @@ func (o *runOutcome) made() []string {
 // which can be the short form of it.
 func isSnapshot(id, reported string) bool {
 	return reported != "" && strings.HasPrefix(id, reported)
+}
+
+// isOneOf reports whether s is one of the snapshots an engine reported.
+func isOneOf(s engine.Snapshot, reported []string) bool {
+	return slices.ContainsFunc(reported, func(id string) bool { return isSnapshot(s.ID, id) })
 }
 
 // streamOutcome is one stream.<id> dump's result.

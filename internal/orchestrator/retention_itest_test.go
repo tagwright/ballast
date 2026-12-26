@@ -140,13 +140,23 @@ func ended(rec runRecordView, err error) string {
 // nights before the first, which do not name their host.
 func (r *realRepo) fromAnEarlierRelease() {
 	r.t.Helper()
+	r.filled("", night(-4, 0), night(-3, 0), night(-2, 0), night(-1, 0), night(0, 0))
+}
+
+// filled makes the repository, with a snapshot for each time. They have the tags
+// that ballast gives those of the host, and none for a host when it is "".
+func (r *realRepo) filled(host string, times ...time.Time) {
+	r.t.Helper()
 	if err := os.MkdirAll(r.path("repos"), 0o755); err != nil {
 		r.t.Fatal(err)
 	}
 	r.restic("init")
-	for n := -4; n <= 0; n++ {
-		r.restic("backup", "--host", "app", "--tag", "ballast", "--tag", "service=app", "--tag", "fs",
-			"--time", night(n, 0).Format(time.DateTime), r.path("srv/app"))
+	args := []string{"backup", "--host", "app", "--tag", "ballast", "--tag", "service=app", "--tag", "fs"}
+	if host != "" {
+		args = append(args, "--tag", "host_id=h_"+strings.Repeat(host, 8))
+	}
+	for _, at := range times {
+		r.restic(append(args, "--time", at.Format(time.DateTime), r.path("srv/app"))...)
 	}
 }
 
@@ -606,6 +616,152 @@ func TestRealResticRebuiltHost(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("the new host's runs ended %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// ofHost lists the snapshots of one host, by their time.
+func (r *realRepo) ofHost(host string) []string {
+	r.t.Helper()
+	return slices.DeleteFunc(r.ofHosts(), func(s string) bool { return !strings.HasPrefix(s, host) })
+}
+
+// A second host is set up beside one that backs up every night, and runs again
+// before the first one does. No snapshot of the first may go, whatever the second
+// one's policy says, and from the first one's next night on both fail.
+func TestRealResticSecondHostInTheDaytime(t *testing.T) {
+	const noon, minute = 12 * time.Hour, time.Minute
+	for _, tc := range []struct {
+		name, a, b string        // the hosts' policies
+		rerun      time.Duration // how long after its last night a runs by hand, 0 for never
+		runs       []time.Duration
+		want       string
+	}{
+		{"twice at noon, one policy", "daily=7,weekly=4,monthly=6", "daily=7,weekly=4,monthly=6", 0, []time.Duration{noon, noon + 30*minute}, "hfF"},
+		{"twice at noon, the second host keeps less", "daily=14", "last=3", 0, []time.Duration{noon, noon + 30*minute}, "hfF"},
+		{"every hour, the second host keeps less", "daily=14", "daily=2", 0, []time.Duration{noon, noon + 60*minute, noon + 120*minute, noon + 180*minute}, "hfffF"},
+		{"twice at noon, after a run by hand of the first", "last=14", "last=3", 5 * minute, []time.Duration{noon, noon + 30*minute}, "hfF"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRealRepo(t)
+			r.global = tc.a
+			var nights []time.Time
+			for n := 1; n <= 9; n++ {
+				nights = append(nights, night(n, 0))
+			}
+			r.filled("a", nights...)
+			if got := ended(r.backupAt("a", night(10, 0))); got != "f" {
+				t.Fatalf("a's run ended %s, want f", got)
+			}
+			if tc.rerun > 0 {
+				if got := ended(r.backupAt("a", night(10, tc.rerun))); got != "f" {
+					t.Fatalf("a's run by hand ended %s, want f", got)
+				}
+			}
+			before := r.ofHost("a")
+			r.global = tc.b
+			var got string
+			for _, at := range tc.runs {
+				got += ended(r.backupAt("b", night(10, at)))
+				if left := r.ofHost("a"); !slices.Equal(left, before) {
+					t.Fatalf("after b's runs that ended %s, %d of a's %d snapshots are left: %v", got, len(left), len(before), left)
+				}
+			}
+			r.global = tc.a
+			if got += ended(r.backupAt("a", night(11, 0))); got != tc.want {
+				t.Errorf("b's runs and a's next ended %s, want %s", got, tc.want)
+			}
+			if left := r.ofHost("a"); len(left) != len(before)+1 {
+				t.Errorf("a has %d snapshots after its next night, want %d", len(left), len(before)+1)
+			}
+		})
+	}
+}
+
+// The policy applies to the snapshots of a host that was rebuilt, once the old
+// host has missed a run. The new one warns no more than it did without that wait.
+func TestRealResticRebuiltHostCleansUp(t *testing.T) {
+	hours := func(from, to int) (at []time.Duration) {
+		for h := from; h <= to; h++ {
+			at = append(at, time.Duration(h)*time.Hour)
+		}
+		return at
+	}
+	for _, tc := range []struct {
+		name, policy string
+		old, new     []time.Duration
+		want         string
+		left         []int // of the old host's snapshots, after each run of the new one
+	}{
+		{"every hour, rebuilt in 40 minutes", "hourly=6", hours(0, 7), []time.Duration{460 * time.Minute, 520 * time.Minute, 580 * time.Minute, 42 * time.Hour, 43 * time.Hour, 44 * time.Hour},
+			"hfffff", []int{6, 4, 4, 4, 1, 0}}, // few are left after the second run, so they stay for a day and a half
+		{"every night, rebuilt at noon", "daily=3", []time.Duration{0, 24 * time.Hour, 48 * time.Hour, 72 * time.Hour}, []time.Duration{84 * time.Hour, 96 * time.Hour, 120 * time.Hour, 144 * time.Hour, 168 * time.Hour},
+			"hffff", []int{3, 3, 0, 0, 0}},
+		{"every night before, every hour since noon", "daily=3", []time.Duration{0, 24 * time.Hour, 48 * time.Hour, 72 * time.Hour}, []time.Duration{84 * time.Hour, 85 * time.Hour, 107 * time.Hour, 109 * time.Hour, 121 * time.Hour, 145 * time.Hour},
+			"hfffff", []int{3, 3, 3, 1, 0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRealRepo(t)
+			r.global = tc.policy
+			last := len(tc.old) - 1
+			var before []time.Time
+			for _, at := range tc.old[:last] {
+				before = append(before, night(1, at))
+			}
+			r.filled("a", before...)
+			if got := ended(r.backupAt("a", night(1, tc.old[last]))); got != "f" {
+				t.Fatalf("the old host's run ended %s, want f", got)
+			}
+			var got string
+			var left []int
+			for _, at := range tc.new {
+				got += ended(r.backupAt("b", night(1, at)))
+				left = append(left, len(r.ofHost("a")))
+			}
+			if got != tc.want {
+				t.Errorf("the new host's runs ended %s, want %s", got, tc.want)
+			}
+			if !slices.Equal(left, tc.left) {
+				t.Errorf("of the old host's snapshots %v were left, want %v", left, tc.left)
+			}
+		})
+	}
+}
+
+// One host whose clock was ahead for one backup. The policies keep the snapshot
+// from the future, and each later run still has its own when it ends.
+func TestRealResticClockWasAhead(t *testing.T) {
+	for _, tc := range []struct {
+		policy string
+		ahead  time.Duration
+		left   []int
+	}{
+		{"last=1", 48 * time.Hour, []int{2, 2}},
+		{"daily=7", 2 * time.Hour, []int{3, 3}}, // restic keeps the oldest too, while the policy is not full
+	} {
+		t.Run(tc.policy, func(t *testing.T) {
+			r := newRealRepo(t)
+			r.global = tc.policy
+			for _, at := range []time.Duration{0, tc.ahead} {
+				if got := ended(r.backupAt("a", night(5, at))); got != "f" {
+					t.Fatalf("a run ended %s, want f", got)
+				}
+			}
+			var left []int
+			for _, at := range []time.Duration{time.Hour, 90 * time.Minute} {
+				rec, err := r.backupAt("a", night(5, at))
+				if got := ended(rec, err); got != "f" {
+					t.Errorf("a run after the clock was right again ended %s, want f", got)
+				}
+				all := r.snapshots()
+				if !slices.ContainsFunc(all, func(s realSnapshot) bool { return s.ID == *rec.SnapshotID }) {
+					t.Errorf("the run at %v said it was good, and its own snapshot, %s, is gone", at, *rec.SnapshotID)
+				}
+				left = append(left, len(all))
+			}
+			if !slices.Equal(left, tc.left) {
+				t.Errorf("%v snapshots were left after each run, want %v", left, tc.left)
 			}
 		})
 	}

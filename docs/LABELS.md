@@ -144,9 +144,15 @@ precedence between the two.
   - A host that was rebuilt has a new identity. Its first run warns, and its
     second is normal. When it was rebuilt soon after the old host's last backup,
     the second run warns too.
-  - The rules need a few runs to tell two hosts from a rebuilt one. A second host
-    that runs twice in a row before the first one runs again can delete snapshots
-    of the first.
+  - A second host that runs twice before the first one runs again looks the same
+    as a rebuilt host, so its second run passes and applies retention. It still
+    deletes no snapshot of a host that may be in use, and the log names the ones
+    it kept. Ballast looks at the last five gaps between that host's backups, and
+    counts a day for each one that is missing. A host may be in use until 1.5
+    times the longest gap has passed since its last backup.
+  - After that time its snapshots come under the policy of the host that still
+    runs. That is how a rebuilt host cleans up. It also happens to a host that is
+    in use but has been off, or has saved nothing, for that long.
   - Two hosts that have the same `state_dir`, because it was copied or is shared,
     have one identity, and Ballast does not see them as two.
   - A Ballast container without a volume for `state_dir` has a new identity each
@@ -154,6 +160,10 @@ precedence between the two.
     looks like a rebuilt host, so it never deletes old snapshots.
   - Snapshots from before Ballast tagged them with a host are not checked, and
     neither is a host that still runs such a version.
+- **A run keeps the snapshot it has just saved.** If the clock was ahead once, an
+  older snapshot can have a later time, and the policy then keeps that one and not
+  the new one. The run keeps both and passes with a Warning that names the one
+  with the later time. If that time is wrong, delete it with `restic forget <id>`.
 - **A mount whose source is a symlink is backed up as the data behind it.** The
   link's target is a path on the host, so Ballast looks for it through
   `host_roots`. The snapshot then has the path of the data, not of the link. A
