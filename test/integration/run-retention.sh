@@ -28,6 +28,10 @@
 # --read-data path the daemon's own CheckSchedule never exercises
 # (maintenance.go hardcodes readData=false).
 #
+# Last, another restic holds the exclusive lock on the repository while "ballast
+# snapshots" runs. It has to wait for the lock and then list the snapshots, and
+# it must not take the lock away.
+#
 # Every Docker object this script creates is named with the prefix
 # "ballast-itest-" (container, volume) or tagged "ballast:itest" (image).
 # It never touches any other container, volume, or image. Cleanup runs on
@@ -57,12 +61,15 @@ done
 
 SVC=ballast-itest-retention-svc
 VOL=ballast-itest-retention-data
+STATE=ballast-itest-retention-state
 DAEMON=ballast-itest-retention-daemon
 IMAGE=ballast:itest
 CFG="$HARNESS_DIR/retention.itest.yml"
 REPOS="$HARNESS_DIR/repos-retention"
 SECRETS="$HARNESS_DIR/secrets"
 PWFILE="$HARNESS_DIR/retention-pw.tmp"
+HOLDER=ballast-itest-retention-holder
+LISTER=ballast-itest-retention-lister
 
 log() { printf '\n=== %s ===\n' "$1"; }
 
@@ -73,8 +80,8 @@ cleanup() {
   fi
   log "cleanup"
   docker rm -f "$DAEMON" >/dev/null 2>&1 || true
-  docker rm -f "$SVC" >/dev/null 2>&1 || true
-  docker volume rm "$VOL" >/dev/null 2>&1 || true
+  docker rm -f "$SVC" "$HOLDER" "$LISTER" >/dev/null 2>&1 || true
+  docker volume rm "$VOL" "$STATE" >/dev/null 2>&1 || true
   rm -f "$PWFILE" 2>/dev/null || true
   rm -rf "${REPOS:?}"/* 2>/dev/null || true
 }
@@ -110,7 +117,7 @@ docker build -f "$REPO_ROOT/Dockerfile" -t "$IMAGE" "$REPO_ROOT"
 
 log "creating $SVC (ballast.retention.last=3) with canary data in $VOL"
 docker rm -f "$SVC" >/dev/null 2>&1 || true
-docker volume rm "$VOL" >/dev/null 2>&1 || true
+docker volume rm "$VOL" "$STATE" >/dev/null 2>&1 || true
 docker run -d --name "$SVC" \
   -v "$VOL":/data \
   --label ballast.enable=true \
@@ -119,8 +126,11 @@ docker run -d --name "$SVC" \
   busybox sh -c 'mkdir -p /data && echo seed > /data/canary.txt && sleep 3600'
 sleep 1
 
+# The state volume keeps the identity of this host from run to run. Without it
+# each container is a new host to ballast, and a new host deletes nothing.
 ballast() {
   docker run --rm \
+    -v "$STATE":/var/lib/ballast \
     -v /var/run/docker.sock:/var/run/docker.sock:ro \
     -v "$VOLUMES_ROOT":"$VOLUMES_ROOT":ro \
     -v "$REPOS":/repos \
@@ -267,5 +277,77 @@ docker run --rm --entrypoint restic \
   -v "$PWFILE":/pw:ro \
   "$IMAGE" check --read-data
 echo "PASS: restic check --read-data reports integrity OK"
+
+# --- a listing while another restic holds the lock ----------------------------
+#
+# "restic key passwd" takes the exclusive lock and then reads the new password.
+# It comes from a named pipe here, so the script decides when the lock goes. The
+# new password is the old one, so the repository opens as before.
+
+# wait_until <seconds> <what> <command...>: poll until the command succeeds.
+wait_until() {
+  local limit=$((SECONDS + $1)) what="$2"
+  shift 2
+  until "$@"; do
+    if [ "$SECONDS" -ge "$limit" ]; then
+      echo "FAIL: gave up waiting: $what" >&2
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+locks() {
+  docker run --rm --name ballast-itest-retention-locks -v "$REPOS":/repos:ro --entrypoint sh "$IMAGE" -c "ls /repos/$SVC/locks"
+}
+lock_held() { [ -n "$(locks)" ]; }
+listing_waits() { # restic runs with the wait that ballast gives it for a lock
+  local processes
+  processes="$(docker exec "$LISTER" ps -o args)" && grep -q -- '--retry-lock' <<<"$processes"
+}
+
+log "holding the lock on the repository of $SVC"
+docker rm -f "$HOLDER" "$LISTER" >/dev/null 2>&1 || true
+docker run -d --name "$HOLDER" --entrypoint sh \
+  -e RESTIC_REPOSITORY="/repos/$SVC" \
+  -e RESTIC_PASSWORD_FILE=/pw \
+  -v "$REPOS":/repos \
+  -v "$PWFILE":/pw:ro \
+  "$IMAGE" -c 'mkfifo /tmp/new && exec restic key passwd --new-password-file /tmp/new' >/dev/null
+if ! wait_until 60 "restic holds the lock" lock_held; then
+  docker logs "$HOLDER" >&2
+  exit 1
+fi
+HELD="$(locks)"
+
+log "ballast snapshots $SVC, while the lock is held"
+docker run -d --name "$LISTER" \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro \
+  -v "$REPOS":/repos \
+  -v "$SECRETS":/run/ballast/secrets:ro \
+  -v "$CFG":/etc/ballast/ballast.yml:ro \
+  "$IMAGE" snapshots "$SVC" --config /etc/ballast/ballast.yml >/dev/null
+if ! wait_until 60 "ballast waits for the lock" listing_waits; then
+  docker logs "$LISTER" >&2
+  exit 1
+fi
+if ! grep -qF "$HELD" <<<"$(locks)"; then
+  echo "FAIL: the lock of the other restic is gone" >&2
+  exit 1
+fi
+echo "PASS: ballast waits, and the lock of the other restic stays"
+
+docker exec "$HOLDER" sh -c 'cat /pw > /tmp/new'
+if ! CODE="$(timeout 120 docker wait "$LISTER")"; then
+  echo "FAIL: ballast snapshots did not end after the lock was gone" >&2
+  exit 1
+fi
+LISTED="$(docker logs "$LISTER" 2>/dev/null | tail -n +2 | awk '{print $2}' | sort)"
+if [ "$CODE" != 0 ] || [ "$LISTED" != "$EXPECTED_IDS" ]; then
+  echo "FAIL: ballast snapshots exited $CODE and listed [$LISTED], want 0 and the 3 snapshots" >&2
+  docker logs "$LISTER" >&2
+  exit 1
+fi
+echo "PASS: once the lock was gone, ballast listed the 3 snapshots"
 
 log "done"
