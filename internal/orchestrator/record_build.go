@@ -4,7 +4,6 @@
 package orchestrator
 
 import (
-	"context"
 	"log/slog"
 	"os"
 	"regexp"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/discovery"
+	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/record"
 )
 
@@ -271,20 +271,9 @@ func manifestRecord(out *runOutcome) *record.Manifest {
 	}
 }
 
-// engineRecord names the engine and its version. The version is looked up via
-// an optional capability so the engine interface needs no version method: an
-// engine that does not expose one records "unknown", which the record permits
-// as a non-empty provenance string.
+// engineRecord names the engine and its version.
 func engineRecord(d Deps) record.Engine {
-	version := "unknown"
-	if v, ok := d.Engine.(interface {
-		Version(context.Context) string
-	}); ok {
-		if got := v.Version(context.Background()); got != "" {
-			version = got
-		}
-	}
-	return record.Engine{Name: d.Engine.Name(), Version: version}
+	return record.Engine{Name: d.Engine.Name(), Version: engine.VersionOf(d.Engine)}
 }
 
 // firstNonEmpty returns a if it is non-empty, else b.

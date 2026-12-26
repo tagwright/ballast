@@ -49,12 +49,11 @@ type Restic struct {
 	// slog.Default().
 	Logger *slog.Logger
 
-	// versionOnce guards a single `restic version` invocation, whose parsed
-	// result is cached in version for the life of the driver. The version is
-	// provenance for the run record, not a hot path, so one lazy call is
-	// enough.
-	versionOnce sync.Once
-	version     string
+	// version is the parsed result of `restic version`, kept once a call has
+	// got one. It is provenance for the records, not a hot path, so it is asked
+	// for when the first record needs it.
+	versionMu sync.Mutex
+	version   string
 }
 
 // NewRestic returns a restic driver using the given binary path (default
@@ -75,21 +74,27 @@ func (r *Restic) Name() string { return "restic" }
 // run record's engine.version provenance. It shells out to `restic version`
 // once and caches the parsed result. A version it cannot determine is
 // reported as "unknown" rather than an error, so a run record is always
-// producible: the field is provenance, never load bearing.
+// producible: the field is provenance, never load bearing. It asks again the
+// next time then.
 func (r *Restic) Version(ctx context.Context) string {
-	r.versionOnce.Do(func() {
-		r.version = "unknown"
-		out, err := exec.CommandContext(ctx, r.binary, "version").Output()
-		if err != nil {
-			return
-		}
-		// `restic version` prints e.g. "restic 0.19.1 compiled with go1.24 on
-		// linux/amd64". Take the second whitespace field.
-		fields := strings.Fields(string(out))
-		if len(fields) >= 2 && fields[0] == "restic" && fields[1] != "" {
-			r.version = fields[1]
-		}
-	})
+	r.versionMu.Lock()
+	defer r.versionMu.Unlock()
+	if r.version != "" {
+		return r.version
+	}
+	cmd := exec.CommandContext(ctx, r.binary, "version")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return "unknown"
+	}
+	// `restic version` prints e.g. "restic 0.19.1 compiled with go1.24 on
+	// linux/amd64". Take the second whitespace field.
+	fields := strings.Fields(string(out))
+	if len(fields) < 2 || fields[0] != "restic" {
+		return "unknown"
+	}
+	r.version = fields[1]
 	return r.version
 }
 

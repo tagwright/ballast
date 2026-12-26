@@ -93,7 +93,7 @@ func build(p Params, checkErr error, started, finished time.Time, eng Engine) *r
 		FinishedAt:     rfc3339(finished),
 		DurationMs:     durMs(finished.Sub(started)),
 		BallastVersion: firstNonEmpty(p.Version, "unknown"),
-		Engine:         record.Engine{Name: eng.Name(), Version: engineVersion(eng)},
+		Engine:         record.Engine{Name: eng.Name(), Version: engine.VersionOf(eng)},
 	}
 
 	switch {
@@ -181,18 +181,6 @@ func durMs(d time.Duration) uint64 {
 		return 0
 	}
 	return uint64(d.Milliseconds())
-}
-
-// engineVersion reads the engine's version via an optional capability, so the
-// Engine interface needs no version method; an engine that does not expose one
-// records "unknown", the non-empty provenance string the record permits.
-func engineVersion(e Engine) string {
-	if v, ok := e.(interface{ Version(context.Context) string }); ok {
-		if got := v.Version(context.Background()); got != "" {
-			return got
-		}
-	}
-	return "unknown"
 }
 
 // bounded truncates s to at most reasonMaxBytes bytes, trimming any partial

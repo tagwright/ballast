@@ -323,7 +323,7 @@ func (r *run) baseRecord(snapshotReq string, started time.Time) *record.Verify {
 		Dataset:           defaultDataset(r.spec.Service, vspec),
 		Restored:          record.Restored{Kind: kindForMode(vspec.Mode), Items: []string{}},
 		BallastVersion:    firstNonEmpty(r.d.Version, "unknown"),
-		Engine:            record.Engine{Name: r.d.Engine.Name(), Version: engineVersion(r.d.Engine)},
+		Engine:            record.Engine{Name: r.d.Engine.Name(), Version: engine.VersionOf(r.d.Engine)},
 	}
 	// A partial verify says so from the start, with the label value standing in
 	// for the path until a selection is made.
@@ -656,15 +656,6 @@ func durMs(d time.Duration) uint64 {
 		return 0
 	}
 	return uint64(d.Milliseconds())
-}
-
-func engineVersion(e Engine) string {
-	if v, ok := e.(interface{ Version(context.Context) string }); ok {
-		if got := v.Version(context.Background()); got != "" {
-			return got
-		}
-	}
-	return "unknown"
 }
 
 // sortedVolumeMounts returns the container's volume mounts in a deterministic

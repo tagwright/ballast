@@ -362,6 +362,36 @@ func TestDeleteManySnapshots(t *testing.T) {
 
 // The exit codes restic documents for the three repository states match the
 // sentinels, and only those.
+// A restic that hangs on its version costs a record 10 seconds and the version,
+// and the next record asks again. Once there is an answer it is kept.
+func TestVersionOfAHungRestic(t *testing.T) {
+	bin, calls := scriptRestic(t, `[ -e "$0.ok" ] || sleep 60
+echo "restic 0.20.0 compiled with go1.26 on linux/amd64"
+`)
+	r := NewRestic(bin)
+	start := time.Now()
+	if got := VersionOf(r); got != "unknown" {
+		t.Errorf("version of a hung restic = %q, want unknown", got)
+	}
+	if took := time.Since(start); took < versionTimeout || took > versionTimeout+5*time.Second {
+		t.Errorf("it took %v, want about %v", took, versionTimeout)
+	}
+	if err := os.WriteFile(bin+".ok", nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if got := VersionOf(r); got != "0.20.0" {
+			t.Errorf("version = %q, want 0.20.0", got)
+		}
+	}
+	if n := len(calls()); n != 2 {
+		t.Errorf("restic was asked %d times, want 2", n)
+	}
+	if got := VersionOf(struct{}{}); got != "unknown" {
+		t.Errorf("version of an engine that has none = %q, want unknown", got)
+	}
+}
+
 func TestResticErrorSentinels(t *testing.T) {
 	cases := []struct {
 		code int

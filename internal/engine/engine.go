@@ -122,6 +122,24 @@ type Repo struct {
 	GuardInit func() error
 }
 
+// versionTimeout bounds the lookup of an engine's version.
+const versionTimeout = 10 * time.Second
+
+// VersionOf returns the version of eng for a record. The lookup is an optional
+// capability, a method Version(context.Context) string. An engine without it, or
+// one that does not answer in versionTimeout, is "unknown", which the records
+// permit.
+func VersionOf(eng any) string {
+	if v, ok := eng.(interface{ Version(context.Context) string }); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), versionTimeout)
+		defer cancel()
+		if got := v.Version(ctx); got != "" {
+			return got
+		}
+	}
+	return "unknown"
+}
+
 // BackupRequest is a single snapshot to write.
 type BackupRequest struct {
 	Repo Repo
