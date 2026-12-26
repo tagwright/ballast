@@ -15,6 +15,11 @@
 # bogus dump command against a second throwaway container and confirms the
 # run aborts WITHOUT leaving a snapshot behind.
 #
+# Last comes a service with two streams that share one file name and a policy
+# that keeps one snapshot. restic takes the two for one series, so the policy
+# would delete a dump of each run. Ballast has to keep every dump, say so, and
+# restore each stream by its own name.
+#
 # Every Docker object this script creates is named with the prefix
 # "ballast-itest-" (containers, volumes) or tagged "ballast:itest" (image).
 # It never touches any other container, volume, or image. Cleanup runs on
@@ -38,6 +43,8 @@ done
 
 PG=ballast-itest-pg
 PG_BAD=ballast-itest-pg-bad
+TWO=ballast-itest-two-streams
+STATE=ballast-itest-stream-state
 IMAGE=ballast:itest
 CFG="$HARNESS_DIR/stream.itest.yml"
 REPOS="$HARNESS_DIR/repos-stream"
@@ -53,7 +60,8 @@ cleanup() {
   fi
   log "cleanup"
   docker rm -f "$PG" >/dev/null 2>&1 || true
-  docker rm -f "$PG_BAD" >/dev/null 2>&1 || true
+  docker rm -f "$PG_BAD" "$TWO" >/dev/null 2>&1 || true
+  docker volume rm "$STATE" >/dev/null 2>&1 || true
   rm -rf "${REPOS:?}"/* "${RESTORE:?}"/* 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -72,8 +80,12 @@ fi
 log "building $IMAGE"
 docker build -f "$REPO_ROOT/Dockerfile" -t "$IMAGE" "$REPO_ROOT"
 
+# The state volume keeps the identity of this host from run to run. Without it
+# each container is a new host to ballast, and a new host deletes nothing.
+docker volume rm "$STATE" >/dev/null 2>&1 || true
 ballast() {
   docker run --rm \
+    -v "$STATE":/var/lib/ballast \
     -e BALLAST_ENABLE_EXEC=true \
     -v /var/run/docker.sock:/var/run/docker.sock:ro \
     -v "$REPOS":/repos \
@@ -186,5 +198,51 @@ if [ "$BAD_SNAP_COUNT" -ne 0 ]; then
   exit 1
 fi
 echo "PASS: no snapshot was left behind by the failed dump"
+
+# --- two streams with one file name: every dump is kept ----------------------
+
+log "starting $TWO with the streams users and orders, both named dump.sql"
+docker rm -f "$TWO" >/dev/null 2>&1 || true
+docker run -d --name "$TWO" \
+  --label ballast.enable=true \
+  --label ballast.repo=local \
+  --label ballast.volumes=none \
+  --label ballast.retention.last=1 \
+  --label ballast.stream.users.command="echo the users" \
+  --label ballast.stream.users.filename=dump.sql \
+  --label ballast.stream.orders.command="echo the orders" \
+  --label ballast.stream.orders.filename=dump.sql \
+  busybox sh -c 'sleep 3600'
+
+for run in 1 2; do
+  log "ballast backup $TWO, run $run"
+  if ! TWO_OUT="$(ballast backup "$TWO" 2>&1)"; then
+    echo "$TWO_OUT" >&2
+    echo "FAIL: the backup of $TWO failed" >&2
+    exit 1
+  fi
+  echo "$TWO_OUT"
+  if ! grep -qF "Backup OK, no old snapshots deleted: $TWO" <<<"$TWO_OUT" || ! grep -qF 'both save their dump as' <<<"$TWO_OUT"; then
+    echo "FAIL: the backup of $TWO does not say that it deleted no old snapshots, and why" >&2
+    exit 1
+  fi
+done
+
+TWO_SNAPS="$(ballast snapshots "$TWO")"
+echo "$TWO_SNAPS"
+for stream in users orders; do
+  COUNT="$(grep -c "stream=$stream" <<<"$TWO_SNAPS" || true)"
+  if [ "$COUNT" -ne 2 ]; then
+    echo "FAIL: $COUNT dumps of the stream $stream are left after two runs, want 2" >&2
+    exit 1
+  fi
+  ballast restore "$TWO" --snapshot "stream=$stream" --target "/restore/$stream"
+  DUMP="$(find "$RESTORE/$stream" -name dump.sql | head -1)"
+  if [ -z "$DUMP" ] || [ "$(cat "$DUMP")" != "the $stream" ]; then
+    echo "FAIL: the restore of stream=$stream did not bring back the dump of $stream" >&2
+    exit 1
+  fi
+done
+echo "PASS: both dumps of both runs are kept, and each stream restores its own"
 
 log "done"

@@ -21,6 +21,14 @@
 #      lands at ntfy's "high" (4) priority instead of "default" (3), proving
 #      the per-service on-success escalation actually raises the level.
 #
+# Then it starts the daemon with two more services and waits for two alerts at
+# ntfy's highest priority (5):
+#
+#   4. a service whose scheduled verify fails: the restore test is reported with
+#      its result, its code and its reason.
+#   5. a service with a ballast.schedule that is not valid: the alert names the
+#      value and the schedule used instead, and the service is still backed up.
+#
 # Every Docker object this script creates is named with the prefix
 # "ballast-itest-" (containers, volumes, network) or tagged "ballast:itest"
 # (image). It never touches any other container, volume, network, or image.
@@ -51,6 +59,12 @@ SVC_SUP=ballast-itest-notify-suppress
 VOL_SUP=ballast-itest-notify-suppress-data
 SVC_WARN=ballast-itest-notify-warn
 VOL_WARN=ballast-itest-notify-warn-data
+SVC_VERIFY=ballast-itest-notify-verify
+VOL_VERIFY=ballast-itest-notify-verify-data
+SVC_SCHED=ballast-itest-notify-schedule
+VOL_SCHED=ballast-itest-notify-schedule-data
+DAEMON=ballast-itest-notify-daemon
+STATE=ballast-itest-notify-state
 IMAGE=ballast:itest
 CFG="$HARNESS_DIR/notify.itest.yml"
 REPOS="$HARNESS_DIR/repos-notify"
@@ -64,9 +78,9 @@ cleanup() {
     return
   fi
   log "cleanup"
-  docker rm -f "$SVC_OK" "$SVC_SUP" "$SVC_WARN" >/dev/null 2>&1 || true
+  docker rm -f "$DAEMON" "$SVC_OK" "$SVC_SUP" "$SVC_WARN" "$SVC_VERIFY" "$SVC_SCHED" >/dev/null 2>&1 || true
   docker rm -f "$NTFY" >/dev/null 2>&1 || true
-  docker volume rm "$VOL_OK" "$VOL_SUP" "$VOL_WARN" >/dev/null 2>&1 || true
+  docker volume rm "$VOL_OK" "$VOL_SUP" "$VOL_WARN" "$VOL_VERIFY" "$VOL_SCHED" "$STATE" >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   rm -rf "${REPOS:?}"/* 2>/dev/null || true
 }
@@ -248,5 +262,89 @@ if [ "$PRIORITY_WARN" != "4" ]; then
   exit 1
 fi
 echo "PASS: notify.on-success=true escalated a successful backup's notification to Warning-level (ntfy priority 4)"
+
+# --- 4 and 5. what the daemon alerts about -----------------------------------
+
+# wait_until <seconds> <what> <command...>: poll until the command succeeds.
+wait_until() {
+  local limit=$((SECONDS + $1)) what="$2"
+  shift 2
+  until "$@"; do
+    if [ "$SECONDS" -ge "$limit" ]; then
+      echo "FAIL: gave up waiting: $what" >&2
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+# expect_alert <title> <body>: an alert with that title and exactly that body
+# arrives, at the priority of an error.
+expect_alert() {
+  local msg
+  if ! wait_until 90 "the alert '$1'" find_ntfy_message "$1" >/dev/null; then
+    docker logs "$DAEMON" 2>&1 | tail -40 >&2
+    exit 1
+  fi
+  msg="$(find_ntfy_message "$1")"
+  echo "$msg"
+  if [ "$(json_field "$msg" message)" != "$2" ]; then
+    echo "FAIL: the alert '$1' does not read: $2" >&2
+    exit 1
+  fi
+  if [ "$(json_field "$msg" priority)" != 5 ]; then
+    echo "FAIL: the alert '$1' does not have priority 5 (urgent, LevelError)" >&2
+    exit 1
+  fi
+}
+
+docker rm -f "$DAEMON" "$SVC_VERIFY" "$SVC_SCHED" >/dev/null 2>&1 || true
+docker volume rm "$VOL_VERIFY" "$VOL_SCHED" "$STATE" >/dev/null 2>&1 || true
+
+log "creating $SVC_VERIFY (its probe fails) and $SVC_SCHED (ballast.schedule=@dialy)"
+docker run -d --name "$SVC_VERIFY" \
+  -v "$VOL_VERIFY":/data \
+  --label ballast.enable=true \
+  --label ballast.repo=local \
+  --label ballast.verify.probe="exit 3" \
+  --label ballast.verify.schedule="@every 10s" \
+  busybox sh -c 'echo canary > /data/canary.txt && sleep 3600' >/dev/null
+docker run -d --name "$SVC_SCHED" \
+  -v "$VOL_SCHED":/data \
+  --label ballast.enable=true \
+  --label ballast.repo=local \
+  --label ballast.schedule=@dialy \
+  busybox sh -c 'echo canary > /data/canary.txt && sleep 3600' >/dev/null
+wait_until 30 "the data is written" docker exec "$SVC_VERIFY" test -s /data/canary.txt
+
+DAEMON_MOUNTS=(
+  -v /var/run/docker.sock:/var/run/docker.sock:ro
+  -v "$VOLUMES_ROOT":"$VOLUMES_ROOT":ro
+  -v "$REPOS":/repos
+  -v "$SECRETS":/run/ballast/secrets:ro
+  -v "$CFG":/etc/ballast/ballast.yml:ro
+  -v "$STATE":/var/lib/ballast
+)
+
+# The first verify needs a snapshot, and the manifest in the state folder that
+# goes with it.
+log "ballast backup $SVC_VERIFY, then the daemon"
+docker run --rm --network "$NET" "${DAEMON_MOUNTS[@]}" \
+  "$IMAGE" backup "$SVC_VERIFY" --config /etc/ballast/ballast.yml
+docker run -d --name "$DAEMON" --network "$NET" "${DAEMON_MOUNTS[@]}" \
+  -e BALLAST_SCHEDULE="@every 15s" \
+  "$IMAGE" daemon --config /etc/ballast/ballast.yml >/dev/null
+
+expect_alert "Ballast: restore test failed" \
+  "Scheduled verify of $SVC_VERIFY: fail (probe_failed): probe exited 3"
+echo "PASS: a scheduled verify that fails is an urgent alert with its reason"
+
+expect_alert "Ballast: bad schedule" \
+  "service $SVC_SCHED: ballast.schedule \"@dialy\" is not a valid schedule. The service is backed up on the global schedule \"@every 15s\" until the label is fixed."
+if ! wait_until 90 "$SVC_SCHED is backed up" find_ntfy_message "Backup OK: $SVC_SCHED" >/dev/null; then
+  docker logs "$DAEMON" 2>&1 | tail -40 >&2
+  exit 1
+fi
+echo "PASS: a bad schedule is an urgent alert, and the service is backed up on the global one"
 
 log "done"

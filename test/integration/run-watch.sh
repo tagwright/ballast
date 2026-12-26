@@ -18,6 +18,12 @@
 # and (3) the drop is real, not just logged: after removal, waiting through
 # at least one more schedule interval produces no further snapshot.
 #
+# Then it breaks the connection. A second daemon reaches the engine through a
+# socket proxy (socat, one unix socket to another), and the proxy is killed. A
+# container is created while no event can come through. Once the proxy is back,
+# the daemon has to find that container by itself, and one that is created later
+# by its start event. Both are backed up.
+#
 # Every Docker object this script creates is named with the prefix
 # "ballast-itest-" (containers, volume) or tagged "ballast:itest" (image).
 # It never touches any other container, volume, or image. Cleanup runs on
@@ -42,6 +48,11 @@ done
 SVC=ballast-itest-watch-svc
 VOL=ballast-itest-watch-data
 DAEMON=ballast-itest-watch-daemon
+PROXY=ballast-itest-watch-proxy
+PROXY_VOL=ballast-itest-watch-proxy-socket
+SVC_PROXIED=ballast-itest-watch-proxied
+SVC_MISSED=ballast-itest-watch-missed
+SVC_LATER=ballast-itest-watch-later
 IMAGE=ballast:itest
 CFG="$HARNESS_DIR/watch.itest.yml"
 REPOS="$HARNESS_DIR/repos-watch"
@@ -56,8 +67,8 @@ cleanup() {
   fi
   log "cleanup"
   docker rm -f "$DAEMON" >/dev/null 2>&1 || true
-  docker rm -f "$SVC" >/dev/null 2>&1 || true
-  docker volume rm "$VOL" >/dev/null 2>&1 || true
+  docker rm -f "$SVC" "$SVC_PROXIED" "$SVC_MISSED" "$SVC_LATER" "$PROXY" >/dev/null 2>&1 || true
+  docker volume rm "$VOL" "$PROXY_VOL" >/dev/null 2>&1 || true
   rm -rf "${REPOS:?}"/* 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -100,8 +111,8 @@ ballast() {
 
 # --- daemon, started before $SVC exists at all -------------------------------
 
-docker rm -f "$DAEMON" "$SVC" >/dev/null 2>&1 || true
-docker volume rm "$VOL" >/dev/null 2>&1 || true
+docker rm -f "$DAEMON" "$SVC" "$SVC_PROXIED" "$SVC_MISSED" "$SVC_LATER" "$PROXY" >/dev/null 2>&1 || true
+docker volume rm "$VOL" "$PROXY_VOL" >/dev/null 2>&1 || true
 
 log "starting $DAEMON (BALLAST_SCHEDULE=@every 25s) with no $SVC container yet"
 docker run -d --name "$DAEMON" \
@@ -216,5 +227,81 @@ if [ "$SNAP_COUNT_AFTER" -ne "$SNAP_COUNT_BEFORE" ]; then
   exit 1
 fi
 echo "PASS: no further backup fired after $SVC was removed; the daemon truly dropped the job"
+
+# --- the connection to the engine breaks, and comes back ---------------------
+
+# wait_until <seconds> <what> <command...>: poll until the command succeeds.
+wait_until() {
+  local limit=$((SECONDS + $1)) what="$2"
+  shift 2
+  until "$@"; do
+    if [ "$SECONDS" -ge "$limit" ]; then
+      echo "FAIL: gave up waiting: $what" >&2
+      return 1
+    fi
+    sleep 1
+  done
+}
+
+logged() { # text: the daemon has logged it
+  local logs
+  logs="$(docker logs "$DAEMON" 2>&1)"
+  grep -qF "$1" <<<"$logs"
+}
+
+give_up() {
+  echo "FAIL: $1" >&2
+  docker logs "$DAEMON" 2>&1 | tail -60 >&2
+  exit 1
+}
+
+create_service() { # name: a service whose dump is its own name, so it needs no volume
+  docker run -d --name "$1" \
+    --label ballast.enable=true \
+    --label ballast.repo=local \
+    --label ballast.volumes=none \
+    --label ballast.stream.name.command="echo $1" \
+    busybox sh -c 'sleep 3600' >/dev/null
+}
+
+log "starting $PROXY, and $DAEMON behind it"
+docker rm -f "$DAEMON" >/dev/null
+docker run -d --name "$PROXY" \
+  -v /var/run/docker.sock:/var/run/docker.sock:ro \
+  -v "$PROXY_VOL":/proxy \
+  alpine/socat UNIX-LISTEN:/proxy/docker.sock,fork,unlink-early UNIX-CONNECT:/var/run/docker.sock >/dev/null
+if ! wait_until 30 "the proxy listens" docker exec "$PROXY" test -S /proxy/docker.sock; then
+  docker logs "$PROXY" >&2
+  exit 1
+fi
+docker run -d --name "$DAEMON" \
+  -e BALLAST_SCHEDULE="@every 10s" \
+  -e BALLAST_ENABLE_EXEC=true \
+  -e BALLAST_SOCKET=/proxy/docker.sock \
+  -v "$PROXY_VOL":/proxy \
+  -v "$REPOS":/repos \
+  -v "$SECRETS":/run/ballast/secrets:ro \
+  -v "$CFG":/etc/ballast/ballast.yml:ro \
+  "$IMAGE" daemon --config /etc/ballast/ballast.yml >/dev/null
+
+# The daemon has no log line for a stream that is open, so the proof that it is
+# watching is a container it finds by its start event.
+create_service "$SVC_PROXIED"
+wait_until 60 "$SVC_PROXIED is backed up" logged "Backup OK: $SVC_PROXIED" || give_up "$SVC_PROXIED was not backed up through the proxy"
+echo "PASS: the daemon watches and backs up through the proxy"
+
+log "killing $PROXY, and creating $SVC_MISSED while it is down"
+docker kill "$PROXY" >/dev/null
+wait_until 30 "the daemon notices" logged 'msg="daemon: watch error"' || give_up "the daemon did not notice that its connection was gone"
+create_service "$SVC_MISSED"
+
+log "starting $PROXY again"
+docker start "$PROXY" >/dev/null
+wait_until 120 "$SVC_MISSED is backed up" logged "Backup OK: $SVC_MISSED" || give_up "$SVC_MISSED, created while the proxy was down, was not backed up"
+echo "PASS: a container created while the connection was down is backed up"
+
+create_service "$SVC_LATER"
+wait_until 60 "$SVC_LATER is backed up" logged "Backup OK: $SVC_LATER" || give_up "$SVC_LATER, created after the proxy came back, was not backed up"
+echo "PASS: a container created after the connection came back is backed up"
 
 log "done"

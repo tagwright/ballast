@@ -1,6 +1,7 @@
 # Config for the partial-restore verify integration test
 # (test/integration/run-verify-live.sh). Same shape as ballast.itest.yml: no
-# notifications, no telemetry. The bind-mounted tree's host root is mapped
+# notifications, no telemetry. The script sets BALLAST_ENABLE_EXEC, for the
+# service with a stream. The bind-mounted tree's host root is mapped
 # through BALLAST_HOST_ROOTS, set by the script because the path is per-run.
 #
 # This file is committed; everything the script creates beside it

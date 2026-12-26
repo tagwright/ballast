@@ -7,8 +7,8 @@
 # ballast.verify.include-newest restores only the newest matching folder of a
 # bind-mounted, psc-shaped tree, that a pattern matching nothing is
 # inconclusive with a non-zero exit, and that a service with neither label
-# still gets the full-restore record. Nothing else in the harness runs
-# "ballast verify".
+# still gets the full-restore record. No other scenario runs "ballast verify"
+# as a command.
 #
 # Three services share one bind-mounted tree (dated folders, a pull.log, a
 # half-written .partial folder), each backed up once by "ballast backup":
@@ -22,6 +22,14 @@
 #      restores nothing.
 #   3. ballast.verify=true and no include label: the record is the full-restore
 #      record, dataset "<service> (files: 1 paths)", items the whole mount.
+#
+# A fourth service is verified in container mode. It has a named volume and a
+# stream, and the newest snapshot is the dump of the stream:
+#
+#   4. ballast.verify.mode=container: the files snapshot goes into a fresh volume
+#      of a throwaway nginx, and the probe reads the restored file there. The live
+#      file has changed since the backup, so only the restored one can pass. No
+#      throwaway container, network or volume is left behind.
 #
 # Every step records its name when it ends, and the script fails at the end
 # unless every required step is on the list, so a step that was skipped or never
@@ -50,6 +58,9 @@ done
 SVC_NEWEST=ballast-itest-vp-newest
 SVC_NOMATCH=ballast-itest-vp-nomatch
 SVC_FULL=ballast-itest-vp-full
+SVC_CONTAINER=ballast-itest-vp-container
+VOL_CONTAINER=ballast-itest-vp-data
+THROWAWAY=ballast-itest-verify # the start of the name of what a verify creates
 IMAGE=ballast:itest
 CFG="$HARNESS_DIR/verify-live.itest.yml"
 WORK="$HARNESS_DIR/work-verify-live"
@@ -58,7 +69,7 @@ REPOS="$WORK/repos"
 STATE="$WORK/state"
 SECRETS="$WORK/secrets"
 
-REQUIRED_STEPS="backup-newest backup-nomatch backup-full verify-newest verify-nomatch verify-full"
+REQUIRED_STEPS="backup-newest backup-nomatch backup-full verify-newest verify-nomatch verify-full backup-container verify-container"
 DONE_STEPS=""
 
 log() { printf '\n=== %s ===\n' "$1"; }
@@ -70,7 +81,12 @@ cleanup() {
     return
   fi
   log "cleanup"
-  docker rm -f "$SVC_NEWEST" "$SVC_NOMATCH" "$SVC_FULL" >/dev/null 2>&1 || true
+  docker rm -f "$SVC_NEWEST" "$SVC_NOMATCH" "$SVC_FULL" "$SVC_CONTAINER" >/dev/null 2>&1 || true
+  # Only a verify that was killed leaves any of these.
+  docker ps -aq --filter "name=$THROWAWAY-" | xargs -r docker rm -f >/dev/null 2>&1 || true
+  docker network ls -q --filter "name=$THROWAWAY-" | xargs -r docker network rm >/dev/null 2>&1 || true
+  docker volume ls -q --filter "name=$THROWAWAY-" | xargs -r docker volume rm >/dev/null 2>&1 || true
+  docker volume rm "$VOL_CONTAINER" >/dev/null 2>&1 || true
   # Ballast ran as root, so the state and repos are root-owned: remove them the
   # same way, through a throwaway container on the ballast image's own base.
   if [ -d "$WORK" ]; then
@@ -96,6 +112,13 @@ expect() {
 
 # --- host layout ------------------------------------------------------------
 
+VOLUMES_ROOT="$(docker info --format '{{.DockerRootDir}}')/volumes"
+if [ "$VOLUMES_ROOT" != "/var/lib/docker/volumes" ]; then
+  echo "NOTE: volumes root differs from the default (/var/lib/docker/volumes)." >&2
+  echo "      Add a host_roots entry mapping $VOLUMES_ROOT to itself before running this harness." >&2
+  exit 1
+fi
+
 mkdir -p "$TREE" "$REPOS" "$STATE" "$SECRETS"
 for d in 2026-12-22 2026-12-23 2026-12-24 .partial-2026-12-25; do
   mkdir -p "$TREE/$d"
@@ -118,7 +141,10 @@ ballast() {
   docker run --rm \
     -v /var/run/docker.sock:/var/run/docker.sock:ro \
     -v "$TREE":"$TREE":ro \
+    -v "$VOLUMES_ROOT":"$VOLUMES_ROOT":ro \
     -e BALLAST_HOST_ROOTS="$TREE=$TREE" \
+    -e BALLAST_ENABLE_EXEC=true \
+    -e BALLAST_VERIFY_NAME_PREFIX="$THROWAWAY" \
     -v "$REPOS":/repos \
     -v "$STATE":/var/lib/ballast \
     -v "$SECRETS":/run/ballast/secrets:ro \
@@ -126,7 +152,8 @@ ballast() {
     "$IMAGE" "$@" --config /etc/ballast/ballast.yml
 }
 
-docker rm -f "$SVC_NEWEST" "$SVC_NOMATCH" "$SVC_FULL" >/dev/null 2>&1 || true
+docker rm -f "$SVC_NEWEST" "$SVC_NOMATCH" "$SVC_FULL" "$SVC_CONTAINER" >/dev/null 2>&1 || true
+docker volume rm "$VOL_CONTAINER" >/dev/null 2>&1 || true
 
 start_service() { # name, then extra labels
   local name="$1"; shift
@@ -211,6 +238,53 @@ expect "full result" "$(jfield "$OUT" 'd["result"]')" pass
 expect "full dataset" "$(jfield "$OUT" 'd["dataset"]')" "$SVC_FULL (files: 1 paths)"
 expect "full restored.items" "$(jfield "$OUT" 'd["restored"]["items"]')" "['$TREE']"
 step_done verify-full
+
+# =============================================================================
+# 4. container mode, for a service with a volume and a stream.
+# =============================================================================
+
+log "creating $SVC_CONTAINER (nginx, a named volume and a stream)"
+docker run -d --name "$SVC_CONTAINER" \
+  -v "$VOL_CONTAINER":/usr/share/nginx/html \
+  --label ballast.enable=true \
+  --label ballast.repo=local \
+  --label ballast.stream.export.command='echo a dump' \
+  --label ballast.stream.export.filename=export.txt \
+  --label ballast.verify.mode=container \
+  --label ballast.verify.ready='test -f /usr/share/nginx/html/canary.txt' \
+  --label ballast.verify.probe='cat /usr/share/nginx/html/canary.txt' \
+  --label ballast.verify.expect='as it was at the backup' \
+  nginx:alpine >/dev/null
+docker exec "$SVC_CONTAINER" sh -c 'echo as it was at the backup > /usr/share/nginx/html/canary.txt'
+LIVE_FILES="$(docker exec "$SVC_CONTAINER" find /usr/share/nginx/html -type f | wc -l | tr -d ' ')"
+
+log "ballast backup $SVC_CONTAINER"
+ballast backup "$SVC_CONTAINER"
+SNAPS="$(ballast snapshots "$SVC_CONTAINER")"
+echo "$SNAPS"
+FS_ID="$(awk '$5 ~ /(^|,)fs(,|$)/ { print $2 }' <<<"$SNAPS")"
+expect "the kind of the newest snapshot" "$(tail -n 1 <<<"$SNAPS" | grep -c 'stream=export' || true)" 1
+expect "the number of files snapshots" "$(wc -w <<<"$FS_ID" | tr -d ' ')" 1
+step_done backup-container
+
+docker exec "$SVC_CONTAINER" sh -c 'echo changed since > /usr/share/nginx/html/canary.txt'
+
+log "ballast verify --json $SVC_CONTAINER"
+run_verify "$SVC_CONTAINER"
+expect "container result" "$(jfield "$OUT" '(d["result"], d["reason"])')" "('pass', None)"
+expect "container exit status" "$RC" 0
+expect "container mode" "$(jfield "$OUT" 'd["mode"]')" container
+expect "container snapshot is the one of the files" "$(jfield "$OUT" "d['snapshot_id'].startswith('$FS_ID')")" True
+expect "container dataset" "$(jfield "$OUT" 'd["dataset"]')" "$SVC_CONTAINER (volumes: /usr/share/nginx/html)"
+expect "container checked.files" "$(jfield "$OUT" 'd["checked"]["files"]')" "$LIVE_FILES"
+expect "container network_isolated" "$(jfield "$OUT" 'd["environment"]["network_isolated"]')" True
+expect "container scratch_destroyed" "$(jfield "$OUT" 'd["scratch_destroyed"]')" True
+LEFT="$(docker ps -a --filter "name=$THROWAWAY-" --format '{{.Names}}'
+  docker network ls --filter "name=$THROWAWAY-" --format '{{.Name}}'
+  docker volume ls --filter "name=$THROWAWAY-" --format '{{.Name}}')"
+expect "throwaway objects left" "$LEFT" ""
+expect "the live file" "$(docker exec "$SVC_CONTAINER" cat /usr/share/nginx/html/canary.txt)" "changed since"
+step_done verify-container
 
 # --- every named step must have run ------------------------------------------
 
