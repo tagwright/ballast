@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
 // fakeEngineAPI serves one running container, app, with ballast.stop=true, and
@@ -98,10 +100,10 @@ func runInterrupted(t *testing.T, backup string, args []string, sigs ...os.Signa
 	}
 	bin := buildBallast(t, dir)
 	started := filepath.Join(dir, "backup-started")
-	write("bin/restic", "#!/bin/sh\n"+`if [ -n "$BALLAST_TEST_LOCKED" ]; then
+	testscript.Write(t, filepath.Join(dir, "bin/restic"), "#!/bin/sh\n"+`if [ -n "$BALLAST_TEST_LOCKED" ]; then
 case "$*" in unlock) exit 1;; *--retry-lock*) ;; *) exit 11;; esac
 fi
-`+"case \"$1\" in backup)\n: > '"+started+"'\n"+backup+"\n;;\nforget) echo '[{\"keep\":[{\"id\":\"abcdef0123456789\"}]}]';;\nesac\n", 0o755)
+`+"case \"$1\" in backup)\n: > '"+started+"'\n"+backup+"\n;;\nforget) echo '[{\"keep\":[{\"id\":\"abcdef0123456789\"}]}]';;\nesac\n")
 	write("secrets/repo-master-key", "synthetic-test-master-for-hkdf-golden-vectors-01", 0o600)
 	cfg := write("ballast.yml", "destinations:\n  local: {url: /repos}\ndefault_destination: local\nenable_stop: true\n"+
 		"secrets_dir: "+filepath.Join(dir, "secrets")+"\nstate_dir: "+filepath.Join(dir, "state")+"\n", 0o644)

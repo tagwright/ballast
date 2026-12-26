@@ -12,13 +12,15 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
 // The snapshot of a service whose mount is a symlink holds the folder behind
 // it, so that is where "ballast verify" has to look for verify.include.
 func TestVerifyLooksBehindASymlinkedMount(t *testing.T) {
 	dir := t.TempDir()
-	for _, d := range []string{"srv", "disk/photos", "bin"} {
+	for _, d := range []string{"srv", "disk/photos"} {
 		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -31,10 +33,9 @@ func TestVerifyLooksBehindASymlinkedMount(t *testing.T) {
 		`case "$1" in snapshots) echo '[{"id":"0123abcd","time":"2026-01-01T00:00:00Z"}]';; esac` + "\n"
 	config := fmt.Sprintf("destinations:\n  local: {url: /repos}\ndefault_destination: local\nstate_dir: %s\nhost_roots:\n  /srv: %s\n  /mnt/disk: %s\n",
 		filepath.Join(dir, "state"), filepath.Join(dir, "srv"), filepath.Join(dir, "disk"))
-	for name, body := range map[string]string{"bin/restic": script, "ballast.yml": config} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755); err != nil {
-			t.Fatal(err)
-		}
+	testscript.Write(t, filepath.Join(dir, "bin/restic"), script)
+	if err := os.WriteFile(filepath.Join(dir, "ballast.yml"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
 	}
 
 	commandHost(t, dir, &fakeEngineAPI{

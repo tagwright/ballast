@@ -27,6 +27,7 @@ import (
 	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
 // ParseRetentionPolicy is Level-1 pure arithmetic that decides which backups
@@ -322,9 +323,7 @@ func TestArgvOfAnUnchangedService(t *testing.T) {
 		argv := filepath.Join(dir, "argv")
 		script := "#!/bin/sh\ncase \"$1\" in\nbackup) printf '%s\\n' \"$*\" >> '" + argv + "'; cat >/dev/null; echo '{\"message_type\":\"summary\",\"snapshot_id\":\"" + testSnapshotID + "\"}';;\n" +
 			"forget) printf '%s\\n' \"$*\" >> '" + argv + "'; echo '[{\"keep\":[{\"id\":\"" + testSnapshotID + "\"}],\"remove\":[{\"id\":\"0ld1\"},{\"id\":\"0ld2\"}]}]';;\nesac\n"
-		if err := os.WriteFile(filepath.Join(dir, "restic"), []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		testscript.Write(t, filepath.Join(dir, "restic"), script)
 		spec, d := labeledRun(t, engine.NewRestic(filepath.Join(dir, "restic")), tc.labels)
 		d.Config.Retention = tc.global
 		if err := RunBackup(context.Background(), spec, d); err != nil {

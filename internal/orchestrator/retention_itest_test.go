@@ -33,6 +33,7 @@ import (
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/record"
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 	"github.com/tagwright/ballast/internal/verify"
 )
 
@@ -101,11 +102,8 @@ func (r *realRepo) file(p, body string) {
 // for its backups in $at.
 func (r *realRepo) script(host string, at time.Time, body string) {
 	r.t.Helper()
-	r.file("bin/"+host, "#!/bin/sh\nat='"+at.Format(time.DateTime)+"'\n"+body)
 	r.bin[host] = r.path("bin/" + host)
-	if err := os.Chmod(r.bin[host], 0o755); err != nil {
-		r.t.Fatal(err)
-	}
+	testscript.Write(r.t, r.bin[host], "#!/bin/sh\nat='"+at.Format(time.DateTime)+"'\n"+body)
 }
 
 // backupAt is a run of the host at a time of the test's own.

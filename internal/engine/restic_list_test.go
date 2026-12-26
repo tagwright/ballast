@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
 // fakeRestic writes a shell script standing in for the restic binary: it
@@ -20,9 +22,7 @@ func fakeRestic(t *testing.T, stdout string, code int) (bin, argsFile string) {
 	argsFile = filepath.Join(dir, "args.txt")
 	bin = filepath.Join(dir, "restic")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\ncat <<'EOF'\n" + stdout + "\nEOF\nexit " + string(rune('0'+code)) + "\n"
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testscript.Write(t, bin, script)
 	return bin, argsFile
 }
 

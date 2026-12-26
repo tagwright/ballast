@@ -20,6 +20,8 @@ import (
 	"testing/iotest"
 	"time"
 	"unicode"
+
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
 // scriptRestic writes a shell script standing in for the restic binary. The
@@ -31,9 +33,7 @@ func scriptRestic(t *testing.T, body string) (bin string, calls func() []string)
 	callsFile := filepath.Join(dir, "calls.txt")
 	bin = filepath.Join(dir, "restic")
 	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + callsFile + "'\n" + body + "\n"
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testscript.Write(t, bin, script)
 	return bin, func() []string {
 		b, err := os.ReadFile(callsFile)
 		if err != nil {

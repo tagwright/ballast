@@ -18,6 +18,7 @@ import (
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/record"
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
 // fakeEngine drives the outcome mapping: it returns checkErr from Check and
@@ -121,9 +122,7 @@ func scriptEngine(t *testing.T, body string) (eng *engine.Restic, ready string) 
 	ready = filepath.Join(dir, "ready")
 	script := "#!/bin/sh\ncase \"$1\" in version) echo 'restic 0.20.0 compiled'; exit;; unlock) exit;; esac\n" +
 		"on_term() { trap \"$1\" TERM; : > '" + ready + "'; while :; do sleep 0.05; done; }\n" + body + "\n"
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testscript.Write(t, bin, script)
 	return engine.NewRestic(bin), ready
 }
 

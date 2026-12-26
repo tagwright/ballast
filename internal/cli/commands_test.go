@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/tagwright/ballast/internal/secret"
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
 // testMaster is the master key of the hosts in these tests.
@@ -67,7 +68,7 @@ func ctr(name, service, state string, labels map[string]string) map[string]any {
 func newHost(t *testing.T, containers ...map[string]any) *host {
 	t.Helper()
 	h := &host{t: t, dir: t.TempDir()}
-	h.write("bin/restic", `#!/bin/sh
+	testscript.Write(t, filepath.Join(h.dir, "bin/restic"), `#!/bin/sh
 [ "$1" = version ] && exit
 echo "$RESTIC_REPOSITORY $(cat "$RESTIC_PASSWORD_FILE") $*" >>'`+h.dir+`/restic.log'
 list='`+h.dir+`/snapshots'"$RESTIC_REPOSITORY"
@@ -76,7 +77,7 @@ backup) echo '{"message_type":"summary","snapshot_id":"abcdef0123456789"}' ;;
 forget) echo '[{"keep":[{"id":"abcdef0123456789"}]}]' ;;
 snapshots) if [ -f "$list" ]; then cat "$list"; else echo "Fatal: repository does not exist" >&2; exit 10; fi ;;
 esac
-`, 0o755)
+`)
 	h.write("secrets/repo-master-key", testMaster, 0o600)
 	h.write("secrets/app-pw", "the-real-password", 0o600)
 	h.write("ballast.yml", "destinations:\n  local: {url: /repos}\n  offsite: {url: /offsite}\ndefault_destination: local\n"+

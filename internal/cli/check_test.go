@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -16,6 +15,7 @@ import (
 	"time"
 
 	"github.com/tagwright/ballast/internal/record"
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
 // "ballast check" prints the reason of its record, which opens with the cause,
@@ -38,11 +38,9 @@ func TestCheckPrintsTheReason(t *testing.T) {
 			dir := t.TempDir()
 			script := "#!/bin/sh\ncase \"$1\" in check) " + strings.Replace(tc.script, "under-way", filepath.Join(dir, "under-way"), 1) + ";; esac\n"
 			config := "destinations:\n  local: {url: /repos}\ndefault_destination: local\nstate_dir: " + filepath.Join(dir, "state") + "\n"
-			for name, body := range map[string]string{"bin/restic": script, "ballast.yml": config} {
-				err := errors.Join(os.MkdirAll(filepath.Join(dir, "bin"), 0o755), os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755))
-				if err != nil {
-					t.Fatal(err)
-				}
+			testscript.Write(t, filepath.Join(dir, "bin/restic"), script)
+			if err := os.WriteFile(filepath.Join(dir, "ballast.yml"), []byte(config), 0o644); err != nil {
+				t.Fatal(err)
 			}
 			commandHost(t, dir, &fakeEngineAPI{labels: `{"ballast.enable":"true","ballast.password-secret":"pw"}`})
 

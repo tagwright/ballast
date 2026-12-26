@@ -31,6 +31,7 @@ import (
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/schedule"
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
 // These tests drive RunBackup through the runtime's real client against a fake
@@ -220,9 +221,7 @@ func fakeRestic(t *testing.T, backup, forget string) (engine.Engine, func() []st
 	saved := `{"id":"` + testSnapshotID + `","time":"2026-01-01T00:00:00Z"}`
 	script := "#!/bin/sh\ncase \"$1\" in backup) echo backup;; *) echo \"$*\";; esac >> '" + log + "'\n" +
 		"case \"$1\" in\nbackup)\n" + backup + "\n;;\nforget)\n[ \"$2\" = --dry-run ] && exec echo '[{\"keep\":[" + saved + "]}]'\n" + forget + "\n;;\nsnapshots) echo '[" + saved + "]';;\nversion) echo 'restic 0.20.0';;\nesac\n"
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	testscript.Write(t, bin, script)
 	return engine.NewRestic(bin), func() []string {
 		b, _ := os.ReadFile(log)
 		return strings.Split(strings.TrimSpace(string(b)), "\n")

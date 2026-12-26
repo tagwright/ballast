@@ -28,6 +28,7 @@ import (
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/orchestrator"
 	"github.com/tagwright/ballast/internal/record"
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
 // #599: a scheduled prune or integrity check runs in the scheduler goroutine
@@ -254,9 +255,7 @@ func TestRun_ScheduledCheckAlerts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir := t.TempDir()
 			bin := filepath.Join(t.TempDir(), "restic")
-			if err := os.WriteFile(bin, []byte("#!/bin/sh\ncase \"$1\" in check) "+tc.script+";; esac\n"), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			testscript.Write(t, bin, "#!/bin/sh\ncase \"$1\" in check) "+tc.script+";; esac\n")
 			notifier, sent := captureNotifier(t)
 			cfg := volumeConfig(stateDir, "@every 900h")
 			cfg.PruneSchedule, cfg.CheckSchedule = "@every 900h", "@every 1s"
