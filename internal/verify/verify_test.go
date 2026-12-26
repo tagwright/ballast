@@ -882,6 +882,7 @@ func TestContainerModeVolumeLeftOut(t *testing.T) {
 		labels  map[string]string
 		exclude []string        // discover_exclude
 		source  string          // of the second volume, the usual one when empty, "-" for none
+		saved   bool            // the snapshot has the second volume
 		late    []runtime.Mount // since discovery
 		reason  string          // of an inconclusive, empty for a pass
 	}{
@@ -891,6 +892,7 @@ func TestContainerModeVolumeLeftOut(t *testing.T) {
 		{name: "by its name, beside a list of the others", labels: map[string]string{"ballast.volumes": "appdata", "ballast.volumes.exclude": "cache"}},
 		{name: "by its name, though the list has it", labels: map[string]string{"ballast.volumes": "appdata,cache", "ballast.volumes.exclude": "cache"}},
 		{name: "by discover_exclude", exclude: []string{"*cache*"}},
+		{name: "by its name, since the snapshot was taken", labels: exclude("cache"), saved: true},
 
 		{name: "no host_roots entry", source: elsewhere, reason: `volume cache for /cache is not backed up: no host_roots entry covers its folder on the host, "/mnt/elsewhere/cache"`},
 		{name: "no host_roots entry, and another one is left out", labels: exclude("other"), source: elsewhere, reason: "volume cache for /cache is not backed up: no host_roots entry"},
@@ -909,6 +911,9 @@ func TestContainerModeVolumeLeftOut(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture, rt, eng, stateDir := containerModeFixture(t)
+			if tc.saved {
+				eng.files[cache+"/f"] = []byte("x")
+			}
 			source := strings.TrimPrefix(cmp.Or(tc.source, cache), "-")
 			c := rt.container
 			c.Image, c.State = "postgres:16", "running"
@@ -937,7 +942,7 @@ func TestContainerModeVolumeLeftOut(t *testing.T) {
 				return
 			}
 			const dest = "/var/lib/postgresql/data"
-			if v.Result != "pass" || !slices.Equal(v.Restored.Items, []string{dest}) || v.Dataset != fixture.Service+" (volumes: "+dest+"; not backed up, empty in this test: /cache)" {
+			if v.Result != "pass" || !slices.Equal(v.Restored.Items, []string{dest}) || v.Dataset != fixture.Service+" (volumes: "+dest+"; left out of the backup by label, empty in this test: /cache)" {
 				t.Errorf("result=%s %s, items=%v, dataset=%q, want a pass on %s with /cache named as empty", v.Result, deref(v.Reason), v.Restored.Items, v.Dataset, dest)
 			}
 			if !slices.Equal(rt.mounted, []string{"/cache", dest}) {

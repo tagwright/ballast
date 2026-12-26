@@ -239,8 +239,13 @@ Field by field (see the schema for exact types and the null rules):
 the path the backup saved it under. A volume that `ballast.volumes.exclude` or
 `discover_exclude` leaves out of the backup is empty in the test, as it would be
 after a real restore. `restored.items` then has only the other volumes, and
-`dataset` names the empty ones: `<service> (volumes: /data; not backed up, empty in
-this test: /cache)`. So a pass covers only what `restored.items` lists.
+`dataset` names the empty ones: `<service> (volumes: /data; left out of the backup by
+label, empty in this test: /cache)`. It says the same for `discover_exclude`. Both are
+read when the verify runs, so an older snapshot can have the data of such a volume. A
+pass covers only what `restored.items` lists.
+
+A bind mount is not part of a container-mode test, also when it is backed up, and the
+record does not name it.
 
 Any other volume that is not in the snapshot makes the verify `inconclusive` with
 `other`. The `reason` names the volume, and no container is made. That holds for a
