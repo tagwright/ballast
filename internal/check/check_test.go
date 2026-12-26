@@ -224,6 +224,9 @@ func TestRun_Outcomes(t *testing.T) {
 			"inconclusive", "cancelled", "the check was cancelled before it finished: ", "exit 12"},
 		{"interrupted by someone else while it reads the config", runs, say("\rsignal interrupt received, cleaning up ", "Fatal: unable to open config file: context canceled") + "exit 1",
 			"inconclusive", "cancelled", "the check was cancelled before it finished: ", "exit 1"},
+		// As long as ballast waits for the end of the output, and a little more.
+		{"something it started keeps its output open", runs, "sleep 33 & exit 0",
+			"inconclusive", "other", "restic ended without an error, but something it had started kept its output open for 30s more", "restic check: exit 0: "},
 		{"interrupted without a word", runs, "exit 130",
 			"inconclusive", "cancelled", "the check was cancelled before it finished: ", "exit 130"},
 

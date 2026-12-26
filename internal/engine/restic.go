@@ -412,7 +412,7 @@ func foundErrors(exitCode int, stderr string) bool {
 		return true
 	}
 	switch exitCode {
-	case exitNoExit, exitCrashed, exitNoRepository, exitLocked, exitWrongPassword, exitInterrupted:
+	case exitNoExit, exitOK, exitCrashed, exitNoRepository, exitLocked, exitWrongPassword, exitInterrupted:
 		return false
 	}
 	return !signalled
@@ -584,8 +584,10 @@ var signalReceived = regexp.MustCompile(`signal [a-z ]+ received, cleaning up`)
 
 // restic's documented exit codes, apart from 1, which is any other failure.
 // exitNoExit is not one of them: the child was ended by a signal, or never ran.
+// An error with exitOK is that restic's output did not end with it, see Cause.
 const (
 	exitNoExit        = -1
+	exitOK            = 0
 	exitCrashed       = 2
 	exitNoRepository  = 10
 	exitLocked        = 11
@@ -639,6 +641,8 @@ func Cause(err error) string {
 		return "there is no repository at this location"
 	case errors.Is(err, ErrWrongPassword):
 		return "the repository refused the password"
+	case errors.Is(err, exec.ErrWaitDelay):
+		return "restic ended without an error, but something it had started kept its output open for " + termGrace.String() + " more"
 	}
 	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) {
 		switch exit.ExitCode() {
@@ -769,6 +773,8 @@ func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, stdout
 	var exitErr *exec.ExitError
 	if errors.As(runErr, &exitErr) {
 		exitCode = exitErr.ExitCode()
+	} else if errors.Is(runErr, exec.ErrWaitDelay) {
+		exitCode = exitOK
 	}
 
 	return res, &resticError{
