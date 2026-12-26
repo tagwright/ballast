@@ -14,9 +14,9 @@ import (
 )
 
 // newDaemonCmd builds "ballast daemon", the long-running service. It is
-// the container's default command: daemon.Run does all of its own wiring
-// (config, secrets, notifier, runtime, engine, scheduler), so this command
-// only needs to build the logger and call it with the command's context,
+// the container's default command: daemon.Run does the rest of its wiring
+// (secrets, notifier, runtime, engine, scheduler), so this command only needs to
+// load the config, build the logger and call it with the command's context,
 // which Execute ends on SIGINT or SIGTERM. version is threaded through so the
 // daemon can stamp run records with ballast_version.
 func newDaemonCmd(version string) *cobra.Command {
@@ -31,7 +31,7 @@ service's backup schedule until it receives SIGINT or SIGTERM.
 This is the container's default command.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			logger, err := newLogger()
+			cfg, logger, err := loadConfig(cfgFile)
 			if err != nil {
 				return err
 			}
@@ -42,7 +42,7 @@ This is the container's default command.`,
 			// cleanup is the grace period of whoever is stopping it.
 			signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGTERM)
 
-			return daemon.Run(cmd.Context(), cfgFile, version, logger)
+			return daemon.Run(cmd.Context(), cfg, version, logger)
 		},
 	}
 }

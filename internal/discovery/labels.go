@@ -80,6 +80,13 @@ func normalizeLabels(labels map[string]string) (map[string]string, error) {
 	return norm, conflict
 }
 
+// HasEnable reports whether c has a ballast.enable label with a value, whatever it
+// is. A container without one never asked for a backup, also when Discover returns
+// an error for its other labels.
+func HasEnable(c runtime.Container) bool {
+	return c.Labels[ballastPrefix+"enable"] != "" || c.Labels[tagwrightPrefix+"enable"] != ""
+}
+
 // IsOneOff reports whether c was made by "docker compose run". Such a container
 // carries the labels of its service, and is not the service.
 func IsOneOff(c runtime.Container) bool {

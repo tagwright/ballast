@@ -26,7 +26,7 @@ directory (state_dir, default /var/lib/ballast), and returned unchanged on
 every subsequent run so it survives container recreation.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, _, err := loadConfig(cfgFile)
+			cfg, _, err := loadConfigAndWarn(cfgFile)
 			if err != nil {
 				return err
 			}

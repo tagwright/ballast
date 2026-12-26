@@ -47,7 +47,7 @@ pasting it somewhere it will linger.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := args[0]
 
-			cfg, _, err := loadConfig(cfgFile)
+			cfg, _, err := loadConfigAndWarn(cfgFile)
 			if err != nil {
 				return err
 			}

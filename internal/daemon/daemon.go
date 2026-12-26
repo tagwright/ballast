@@ -61,19 +61,14 @@ type Deps struct {
 	StateDir string
 }
 
-// Run loads configPath, wires up every collaborator, and hands off to run,
+// Run wires up every collaborator that cfg asks for, and hands off to run,
 // which drives the scheduler and the runtime's lifecycle watch until ctx is
 // cancelled. Signal handling belongs to the caller: Run and run only ever
 // react to ctx. Run is the production entry point; run is the seam a wiring
 // test drives with fakes.
-func Run(ctx context.Context, configPath, version string, logger *slog.Logger) error {
+func Run(ctx context.Context, cfg *config.Config, version string, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
-	}
-
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		return fmt.Errorf("daemon: load config: %w", err)
 	}
 
 	// The stable host identity gates run-record writing: without it a record

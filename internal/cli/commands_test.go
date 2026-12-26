@@ -114,14 +114,19 @@ func (h *host) write(name, body string, mode os.FileMode) {
 	}
 }
 
-// saved puts snapshots into the repository at url, oldest first, each given by
-// its tags. The ID of the first is 11111111aaaa, of the second 22222222aaaa.
-func (h *host) saved(url string, tags ...string) {
+// saved puts snapshots of service into the repository at url, oldest first, each
+// given by its tags, and by "@" and a name when it is of another service. The ID
+// of the first is 11111111aaaa, of the second 22222222aaaa.
+func (h *host) saved(url, service string, snapshots ...string) {
 	h.t.Helper()
 	snaps := []map[string]any{}
-	for i, t := range tags {
+	for i, s := range snapshots {
+		t, name, other := strings.Cut(s, "@")
+		if !other {
+			name = service
+		}
 		snaps = append(snaps, map[string]any{"id": strings.Repeat(string(rune('1'+i)), 8) + "aaaa",
-			"time": time.Date(2026, 1, 1+i, 3, 0, 0, 0, time.UTC), "hostname": "h", "tags": strings.Split(t, ","), "paths": []string{"/data"}})
+			"time": time.Date(2026, 1, 1+i, 3, 0, 0, 0, time.UTC), "hostname": name, "tags": strings.Split(t, ","), "paths": []string{"/data"}})
 	}
 	b, err := json.Marshal(snaps)
 	if err != nil {
@@ -196,6 +201,33 @@ func TestOneContainerForAName(t *testing.T) {
 		{"two are stopped", []map[string]any{
 			ctr("blog-db", "db", "exited", nil), ctr("shop-db", "db", "created", nil),
 		}, "", []string{"blog-db (exited), shop-db (created)"}},
+		{"another runs that never asked for a backup", []map[string]any{
+			ctr("blog-db", "db", "running", map[string]string{"ballast.enable": "", "ballast.group": "x"}),
+			ctr("shop-db", "db", "running", map[string]string{"ballast.repo.path": "shop"}),
+		}, "/repos/shop", nil},
+		{"another runs that never asked for a backup, and the service is stopped", []map[string]any{
+			ctr("blog-db", "db", "running", map[string]string{"ballast.enable": "", "ballast.group": "x"}),
+			ctr("shop-db", "db", "exited", map[string]string{"ballast.repo.path": "shop"}),
+		}, "/repos/shop", nil},
+		{"another never asked for a backup, and its labels conflict", []map[string]any{
+			ctr("blog-db", "db", "running", map[string]string{"ballast.enable": "", "ballast.repo": "local", "tagwright.backup.repo": "offsite"}),
+			ctr("shop-db", "db", "exited", map[string]string{"ballast.enable": "", "tagwright.backup.enable": "true", "ballast.repo.path": "shop"}),
+		}, "/repos/shop", nil},
+		{"another runs with a label that does not work", []map[string]any{
+			ctr("blog-db", "db", "running", map[string]string{"ballast.stop": "maybe"}),
+			ctr("shop-db", "db", "running", map[string]string{"ballast.repo.path": "shop"}),
+		}, "/repos/shop", nil},
+		{"the one that runs has a label that does not work", []map[string]any{
+			ctr("old-db", "db", "exited", map[string]string{"ballast.repo.path": "shop"}),
+			ctr("shop-db", "db", "running", map[string]string{"ballast.stop": "maybe"}),
+		}, "", []string{"container shop-db", "its labels do not work", "maybe"}},
+		{"two run and work, beside one that does not", []map[string]any{
+			ctr("bad-db", "db", "running", map[string]string{"ballast.stop": "maybe"}),
+			ctr("blog-db", "db", "running", nil), ctr("shop-db", "db", "running", nil),
+		}, "", []string{"2 containers", "blog-db (running), shop-db (running)."}},
+		{"only one that never asked for a backup", []map[string]any{
+			ctr("blog-db", "db", "running", map[string]string{"ballast.enable": "", "ballast.enabled": "true"}),
+		}, "", []string{"container blog-db", "ballast.enable is not set", `"enabled"`}},
 		{"only a one-off", []map[string]any{
 			ctr("shop-db-run-1", "db", "running", map[string]string{"com.docker.compose.oneoff": "True"}),
 		}, "", []string{`service "db" not found`}},
@@ -203,7 +235,7 @@ func TestOneContainerForAName(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHost(t, tc.containers...)
 			for _, repo := range []string{"/repos/db", "/repos/blog", "/repos/shop", "/repos/wrong"} {
-				h.saved(repo, "fs")
+				h.saved(repo, "db", "fs")
 			}
 			for _, args := range [][]string{{"backup", "db"}, {"check", "db"}, {"verify", "db"}, {"snapshots", "db"}, {"restore", "db", "--target", h.dir + "/out"}} {
 				r := h.run(args...)
@@ -248,7 +280,7 @@ func TestBadLabelIsNamed(t *testing.T) {
 				says(t, cmd+": stderr", r.stderr, strings.TrimPrefix(strings.TrimPrefix(tc.label, "tagwright.backup."), "ballast."), tc.value, "app-1")
 			}
 
-			h.saved("/repos/web", "fs")
+			h.saved("/repos/web", "web", "fs")
 			for cmd, exit := range map[string]int{"inventory": 0, "snapshots": 1} {
 				r := h.run(cmd)
 				if r.exit != exit || !strings.Contains(r.stdout, "web") || strings.Contains(r.stdout, "app") {
@@ -257,6 +289,24 @@ func TestBadLabelIsNamed(t *testing.T) {
 				says(t, cmd+": stderr", r.stderr, `skipped service "app" (container app-1)`, tc.value)
 			}
 		})
+	}
+}
+
+// A container that never asked for a backup does not hide the service whose name it
+// has, and is named as skipped.
+func TestSkippedContainerDoesNotHideTheService(t *testing.T) {
+	h := newHost(t, ctr("blog-db", "db", "running", map[string]string{"ballast.enable": "", "ballast.group": "x"}),
+		ctr("shop-db", "db", "exited", map[string]string{"ballast.repo.path": "shop"}))
+	h.saved("/repos/shop", "db", "fs")
+	for cmd, want := range map[string]struct {
+		exit   int
+		stdout string
+	}{"inventory": {0, "shop"}, "snapshots": {1, "11111111"}} {
+		r := h.run(cmd)
+		if r.exit != want.exit || !strings.Contains(r.stdout, want.stdout) {
+			t.Errorf("%s: exit %d, want %d and %q on stdout\n%v", cmd, r.exit, want.exit, want.stdout, r)
+		}
+		says(t, cmd+": stderr", r.stderr, `skipped service "db" (container blog-db)`, `"group"`)
 	}
 }
 
@@ -315,7 +365,7 @@ func TestFlagsNameTheRepository(t *testing.T) {
 			}
 			h := newHost(t, cs...)
 			for _, repo := range []string{"/repos/app", "/repos/teams/app", "/repos/old/app", "/offsite/app", "/offsite/teams/app", "/offsite/old/app"} {
-				h.saved(repo, "fs")
+				h.saved(repo, "app", "fs")
 			}
 			for _, cmd := range [][]string{{"snapshots", "app"}, {"restore", "app", "--target", h.dir + "/out"}} {
 				r := h.run(append(cmd, tc.flags...)...)
@@ -357,7 +407,7 @@ func TestDestinationWorksWithoutTheLabels(t *testing.T) {
 		{"no socket", newHost(t), "/nonexistent/d.sock", "list containers"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tc.h.saved("/offsite/db", "fs")
+			tc.h.saved("/offsite/db", "db", "fs")
 			if tc.sock != "" {
 				tc.h.sock = tc.sock
 			}
@@ -380,7 +430,7 @@ func TestDestinationWorksWithoutTheLabels(t *testing.T) {
 // restore from somewhere else.
 func TestFlagsThatCannotTakeEffect(t *testing.T) {
 	h := newHost(t, ctr("app-1", "app", "running", nil))
-	h.saved("/repos/app", "fs")
+	h.saved("/repos/app", "app", "fs")
 	restore := []string{"restore", "app", "--target", h.dir + "/out"}
 	for _, tc := range []struct {
 		args []string
@@ -445,7 +495,7 @@ func TestRestoreChoosesTheKind(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHost(t, ctr("app-1", "app", "running", nil))
-			h.saved("/repos/app", tc.tags...)
+			h.saved("/repos/app", "app", tc.tags...)
 			args := []string{"restore", "app", "--target", h.dir + "/out"}
 			if tc.snapshot != "" {
 				args = append(args, "--snapshot", tc.snapshot)
@@ -478,8 +528,8 @@ func TestSnapshotsListsWhatItCan(t *testing.T) {
 		ctr("b", "b", "running", map[string]string{"ballast.repo": "nowhere"}),
 		ctr("c", "c", "running", nil),
 		ctr("d", "d", "running", nil))
-	h.saved("/repos/a", "fs")
-	h.saved("/repos/d", "fs")
+	h.saved("/repos/a", "a", "fs")
+	h.saved("/repos/d", "d", "fs")
 	r := h.run("snapshots")
 	if r.exit != 1 || strings.Count(r.stdout, "11111111") != 2 {
 		t.Errorf("exit %d, want 1 and the snapshots of a and d\n%v", r.exit, r)
@@ -487,8 +537,8 @@ func TestSnapshotsListsWhatItCan(t *testing.T) {
 	says(t, "stderr", r.stderr, `"b" in nowhere:b`, `"c" in local:c`, "repository does not exist", "2 of 4 services are missing")
 
 	h = newHost(t, ctr("a", "a", "running", nil), ctr("d", "d", "running", nil))
-	h.saved("/repos/a", "fs")
-	h.saved("/repos/d", "fs")
+	h.saved("/repos/a", "a", "fs")
+	h.saved("/repos/d", "d", "fs")
 	if r := h.run("snapshots"); r.exit != 0 || r.stderr != "" || strings.Count(r.stdout, "11111111") != 2 {
 		t.Errorf("exit %d, want 0 and two snapshots\n%v", r.exit, r)
 	}
@@ -570,5 +620,48 @@ func TestConfigWarningsOnTheCommandLine(t *testing.T) {
 			t.Errorf("%s: exit %d, want 0\n%v", args[0], r.exit, r)
 		}
 		says(t, args[0]+": stderr", r.stderr, "level=WARN", h.dir+"/ballast.yaml does not exist")
+	}
+}
+
+// Every command reads its config once, so one that comes through a pipe counts. The
+// second read of a pipe finds nothing, and the command would go on with defaults.
+func TestConfigFromAPipe(t *testing.T) {
+	h := newHost(t, ctr("app-1", "app", "running", nil))
+	h.saved("/repos/app", "app", "fs")
+	h.write("state/host_id", "h_aaaa\n", 0o644)
+	cfg, err := os.ReadFile(filepath.Join(h.dir, "ballast.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args        []string
+		stdout, log string
+	}{
+		{[]string{"key", "app"}, derived(t, "app") + "\n", `"msg":"config: `},
+		{[]string{"identity"}, "h_aaaa\n", `"msg":"config: `},
+		{[]string{"restore", "app", "--target", h.dir + "/out"}, "restored app", `"msg":"config: `},
+		{[]string{"backup", "app"}, "backup complete: app", `"msg":"config: `},
+		{[]string{"daemon"}, "", `"msg":"daemon: config: `},
+	} {
+		t.Run(tc.args[0], func(t *testing.T) {
+			var out, errs lockedBuffer
+			cmd := exec.Command(filepath.Join(h.dir, "ballast"), append(tc.args, "--config", "/dev/stdin")...)
+			cmd.Env = append(os.Environ(), "PATH="+filepath.Join(h.dir, "bin")+":"+os.Getenv("PATH"), "BALLAST_SOCKET="+h.sock)
+			cmd.Stdin = strings.NewReader("log: {format: json}\nretentions: daily=365\n" + string(cfg))
+			cmd.Stdout, cmd.Stderr = &out, &errs
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.args[0] == "daemon" { // it runs until it is told to stop
+				for deadline := time.Now().Add(10 * time.Second); !strings.Contains(errs.String(), tc.log) && time.Now().Before(deadline); {
+					time.Sleep(20 * time.Millisecond)
+				}
+				_ = cmd.Process.Signal(os.Interrupt)
+			}
+			if err := cmd.Wait(); err != nil || !strings.HasPrefix(out.String(), tc.stdout) {
+				t.Errorf("%v, want %q\nstdout: %s", err, tc.stdout, out.String())
+			}
+			says(t, "stderr", errs.String(), tc.log, "retentions")
+		})
 	}
 }

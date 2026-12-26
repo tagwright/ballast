@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -43,16 +44,12 @@ type commonDeps struct {
 	Logger   *slog.Logger
 }
 
-// loadConfig loads the config of a command and builds its logger, and logs what
-// in the config does not work.
-func loadConfig(configPath string) (*config.Config, *slog.Logger, error) {
-	logger, err := newLogger()
+// loadConfigAndWarn is loadConfig for every command but the daemon, which has its
+// own way to say what in the config does not work. Here it goes to the log.
+func loadConfigAndWarn(configPath string) (*config.Config, *slog.Logger, error) {
+	cfg, logger, err := loadConfig(configPath)
 	if err != nil {
 		return nil, nil, err
-	}
-	cfg, err := config.Load(configPath)
-	if err != nil {
-		return nil, nil, fmt.Errorf("load config: %w", err)
 	}
 	for _, w := range cfg.Warnings {
 		logger.Warn("config: " + w)
@@ -67,7 +64,7 @@ func loadConfig(configPath string) (*config.Config, *slog.Logger, error) {
 // so a missing master is never an error at wiring time (and a per-service
 // ballast.password-secret works with no master at all).
 func buildCommonDeps(configPath string) (*commonDeps, error) {
-	cfg, logger, err := loadConfig(configPath)
+	cfg, logger, err := loadConfigAndWarn(configPath)
 	if err != nil {
 		return nil, err
 	}
@@ -237,15 +234,39 @@ func named(found []candidate, service string) []candidate {
 	return stopped
 }
 
+// byEnable splits found into the containers that ask for a backup and those that
+// never did and are only in it for a label that ballast does not know.
+func byEnable(found []candidate) (asked, never []candidate) {
+	for _, c := range found {
+		if discovery.HasEnable(c.container) {
+			asked = append(asked, c)
+		} else {
+			never = append(never, c)
+		}
+	}
+	return asked, never
+}
+
 // findService returns the container of service, or nil when there is none. More
 // than one is an error that lists them. A container whose labels do not work
-// comes back with an error too.
+// comes back with an error too, unless another one has the name: the daemon leaves
+// out a container that does not work, or that never asked for a backup, and backs
+// up the other. A running one that does not work still counts for more than a
+// stopped one that does, so that no command takes a stale copy for the service.
 func findService(ctx context.Context, d *commonDeps, service string) (*candidate, error) {
 	found, err := discoverContainers(ctx, d.Runtime, d.Config)
 	if err != nil {
 		return nil, err
 	}
-	switch same := named(found, service); len(same) {
+	asked, never := byEnable(found)
+	same := named(asked, service)
+	if len(same) == 0 {
+		same = named(never, service)
+	}
+	if working := slices.DeleteFunc(slices.Clone(same), func(c candidate) bool { return c.err != nil }); len(working) > 0 {
+		same = working
+	}
+	switch len(same) {
 	case 0:
 		return nil, nil
 	case 1:
@@ -287,6 +308,7 @@ func discoverServices(ctx context.Context, d *commonDeps, stderr io.Writer) (spe
 	if err != nil {
 		return nil, 0, err
 	}
+	asked, never := byEnable(found)
 	seen := make(map[string]bool)
 	for _, c := range found {
 		service := c.spec.Service
@@ -296,7 +318,7 @@ func discoverServices(ctx context.Context, d *commonDeps, stderr io.Writer) (spe
 		seen[service] = true
 
 		var working []candidate
-		for _, c := range named(found, service) {
+		for _, c := range slices.Concat(named(asked, service), named(never, service)) {
 			if c.err != nil {
 				skipped++
 				fmt.Fprintf(stderr, "skipped service %q (container %s), its labels do not work: %v\n", service, c.container.Name, c.err)

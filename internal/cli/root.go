@@ -151,25 +151,30 @@ func newVersionCmd(version string) *cobra.Command {
 	}
 }
 
+// loadConfig loads the config at path and builds the logger it asks for. It is
+// the only place where a command reads its config, because one that comes through
+// a pipe is empty the second time.
+func loadConfig(path string) (*config.Config, *slog.Logger, error) {
+	cfg, err := config.Load(path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load config: %w", err)
+	}
+	logger, err := newLogger(cfg.Log.Format)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, logger, nil
+}
+
 // newLogger builds a slog.Logger from the --log-level persistent flag and the
 // config's log.format (default "text", or "json"), writing to stderr so stdout
 // stays free for command output that's meant to be captured or piped (snapshot
 // listings, restore confirmations, "ballast key", and the "backup --json" run
 // record).
-//
-// The format is read via a best-effort config load: a config that fails to
-// load leaves the handler at text, and the real config load on the command's
-// own path surfaces the error. That keeps newLogger's signature and its
-// callers (which build the logger before loading config) unchanged.
-func newLogger() (*slog.Logger, error) {
+func newLogger(format string) (*slog.Logger, error) {
 	var level slog.Level
 	if err := level.UnmarshalText([]byte(logLevel)); err != nil {
 		return nil, fmt.Errorf("invalid --log-level %q: %w", logLevel, err)
-	}
-
-	format := "text"
-	if cfg, err := config.Load(cfgFile); err == nil {
-		format = cfg.Log.Format
 	}
 
 	opts := &slog.HandlerOptions{Level: level}
