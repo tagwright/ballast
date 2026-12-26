@@ -84,6 +84,20 @@ fi
 log "building $IMAGE"
 docker build -f "$REPO_ROOT/Dockerfile" -t "$IMAGE" "$REPO_ROOT"
 
+# --- licenses ------------------------------------------------------------
+
+log "the license texts in the image"
+SOURCE="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.source"}}' "$IMAGE")"
+if [ "$SOURCE" != "https://github.com/tagwright/ballast" ]; then
+  echo "FAIL: the image's org.opencontainers.image.source label is \"$SOURCE\"" >&2
+  exit 1
+fi
+# The Go image reads the modules out of the binaries that are in the image.
+docker run --rm --entrypoint tar "$IMAGE" -C / -cf - usr/local/bin usr/share/doc/ballast |
+  docker run --rm -i -v "$REPO_ROOT":/src:ro golang:1.26.12 \
+    sh -c 'mkdir /image && tar -xf - -C /image && /src/scripts/licenses.sh check /image'
+echo "PASS: every license text is in the image"
+
 # --- test service ----------------------------------------------------------
 
 log "creating $SVC with canary data in $VOL"

@@ -99,7 +99,12 @@ repository. Ballast then deletes no old snapshots, and the runs fail. See [docs/
 ## Releases
 
 Images are published to `ghcr.io/tagwright/ballast` automatically when a
-`v*` tag is pushed.
+`v*` tag is pushed. An image tag is the git tag without its `v`, so
+`ghcr.io/tagwright/ballast:00.07.01` is built from
+[v00.07.01](https://github.com/tagwright/ballast/tree/v00.07.01), and that is where
+its source is. `latest` is the newest of them, and `ballast --version` says which.
+The restic in the image is restic's own release, unchanged. `restic version` names
+it, and its source is on [restic's release page](https://github.com/restic/restic/releases).
 
 ## Podman
 
@@ -327,3 +332,7 @@ a 1.0.
 GPL-3.0-or-later. You can run it, charge for it, and modify it. If you distribute a
 modified version, it stays open under the same license. Each source file carries an
 `SPDX-License-Identifier: GPL-3.0-or-later` header. See [LICENSE](LICENSE).
+
+The image has the license texts in `/usr/share/doc/ballast`: `LICENSE` for Ballast,
+`LICENSE.restic` for restic, and `NOTICE` for the Go standard library and every
+module linked into the two.
