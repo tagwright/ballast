@@ -170,16 +170,18 @@ else there is, so check it before you use the files:
 - When `latest` restores the files and the repository also holds dumps, stderr
   gives the time of both and the flag that restores the newest dump. After a
   service has moved from files to dumps, its last files snapshot can be years old.
-- When the repository holds dumps only, `latest` restores the newest one.
+- When the service has dumps only, `latest` restores the newest one.
 - When more than one host saved snapshots of the service, stderr names the host of
-  the one that is restored, and the newest of each other host. It also names the
-  host when it is not the one you are on, as after a host was rebuilt.
+  the one that is restored, and the newest of each other host, and says which of
+  them is the one you are on. It also names the host when it is not that one, as
+  after a host was rebuilt.
 
 `latest` and `stream=<id>` take only snapshots that were saved under the service
 name you give, which is the HOST column of `ballast snapshots`. Services can share
 a repository, and a service can have been renamed. When there are only snapshots
-of other names, the restore stops and lists those names. To restore one of them,
-pass its ID.
+of other names, the restore stops and lists those names. It also lists them when the
+service has no snapshot of the kind you want, since that one can be there under its
+old name. To restore one of them, pass its ID.
 
 Repeat `--include <pattern>` to restore a subset of paths.
 

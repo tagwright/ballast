@@ -503,6 +503,10 @@ func TestRestoreChoosesTheSnapshot(t *testing.T) {
 		{"another service is newer", []string{"fs", "stream=db@web", "fs@web"}, "", "11111111aaaa", nil},
 		{"a dump of another service is newer", []string{"stream=db", "stream=db@web"}, "stream=db", "11111111aaaa", nil},
 		{"a dump that only another service has", []string{"fs", "stream=db@web"}, "stream=db", "", []string{"no snapshot of app", "stream=db", "holds: fs"}},
+		{"a renamed service, and a dump that is there under the old name", []string{"stream=db@shop", "fs"}, "stream=db", "",
+			[]string{"no snapshot of app in the repository is tagged stream=db. For app it holds: fs. It also holds snapshots saved for \"shop\".", "--snapshot", `"ballast snapshots app"`}},
+		{"a renamed service, and files that are there under the old name", []string{"fs@shop", "stream=db"}, "", "22222222aaaa",
+			[]string{"no snapshot of app holds files", "For app the repository holds: stream=db. It also holds snapshots saved for \"shop\".", `"ballast snapshots app"`}},
 		{"only other services", []string{"fs@web", "stream=db@db", "fs@web"}, "", "",
 			[]string{`saved for service "app", only for "db", "web"`, "--snapshot", `"ballast snapshots app"`}},
 		{"only another service, by name", []string{"fs@web"}, "latest:/data", "", []string{`only for "web"`}},
@@ -513,16 +517,18 @@ func TestRestoreChoosesTheSnapshot(t *testing.T) {
 
 		{"this host", []string{"fs" + a, "fs" + a}, "", "22222222aaaa", nil},
 		{"another host is newer", []string{"fs" + a, "fs" + b, "stream=db" + a}, "", "22222222aaaa",
-			[]string{"more than one host", "22222222 of 2026-01-02T03:00:00Z (fs), is from host h_bbbb", "11111111 of 2026-01-01T03:00:00Z (fs) from host h_aaaa", "--snapshot"}},
+			[]string{"more than one host", "22222222 of 2026-01-02T03:00:00Z (fs), is from host h_bbbb", "11111111 of 2026-01-01T03:00:00Z (fs) from this host (h_aaaa).", "--snapshot"}},
 		{"a dump of another host is newer", []string{"stream=db" + a, "stream=db" + b}, "stream=db", "22222222aaaa", []string{"from host h_bbbb"}},
-		{"dumps only, of two hosts", []string{"stream=db" + b, "stream=log" + a}, "", "22222222aaaa", []string{"holds files", "is from host h_aaaa", "11111111 of 2026-01-01T03:00:00Z (stream=db) from host h_bbbb"}},
-		{"another host is newer, with another kind", []string{"stream=db" + a, "fs" + b}, "stream=db", "11111111aaaa", []string{"is from host h_aaaa", "22222222 of 2026-01-02T03:00:00Z (fs) from host h_bbbb"}},
+		{"dumps only, of two hosts", []string{"stream=db" + b, "stream=log" + a}, "", "22222222aaaa", []string{"holds files", "is from this host (h_aaaa).", "11111111 of 2026-01-01T03:00:00Z (stream=db) from host h_bbbb"}},
+		{"another host is newer, with another kind", []string{"stream=db" + a, "fs" + b}, "stream=db", "11111111aaaa", []string{"is from this host (h_aaaa).", "22222222 of 2026-01-02T03:00:00Z (fs) from host h_bbbb"}},
 		{"only another host", []string{"fs" + b}, "", "11111111aaaa", []string{"from host h_bbbb", "this host is h_aaaa"}},
 		{"a host of another service", []string{"fs" + a, "fs" + b + "@web"}, "", "11111111aaaa", nil},
 		{"from before snapshots named their host", []string{"fs", "fs"}, "", "22222222aaaa", nil},
 		{"the first run of this release", []string{"fs", "fs" + a}, "", "22222222aaaa", nil},
 		{"a host of an earlier release is newer", []string{"fs" + a, "fs"}, "", "22222222aaaa",
-			[]string{"is from a host that it does not name", "11111111 of 2026-01-01T03:00:00Z (fs) from host h_aaaa"}},
+			[]string{"is from a host that it does not name", "11111111 of 2026-01-01T03:00:00Z (fs) from this host (h_aaaa)."}},
+		{"two hosts, and this one has a new identity", []string{"fs,host_id=h_cccc", "fs" + b}, "", "22222222aaaa",
+			[]string{"is from host h_bbbb", "from host h_cccc", "--snapshot. This host is h_aaaa\n"}},
 		{"a dump that ended with the earlier release", []string{"stream=db", "fs" + a}, "stream=db", "11111111aaaa", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -547,6 +553,9 @@ func TestRestoreChoosesTheSnapshot(t *testing.T) {
 				t.Errorf("stderr is %q, want nothing", r.stderr)
 			}
 			says(t, "stderr", r.stderr, tc.says...)
+			if strings.Contains(r.stderr, "This host is") != strings.Contains(strings.Join(tc.says, ""), "This host is") {
+				t.Errorf("stderr is %q, and the message names this host once or not at all", r.stderr)
+			}
 			if tc.want != "" {
 				says(t, "stdout", r.stdout, "restored app (snapshot "+tc.want+")")
 			}

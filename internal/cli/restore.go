@@ -122,8 +122,7 @@ func chooseSnapshot(ctx context.Context, d *commonDeps, repo engine.Repo, servic
 	}
 	snaps, others := engine.SavedFor(all, service)
 	if len(snaps) == 0 {
-		return "", fmt.Errorf("no snapshot in the repository was saved for service %q, only for %s. To restore one of those, pass its ID with --snapshot. \"ballast snapshots %s\", with the same repository flags, lists them",
-			service, discovery.QuoteList(others), service)
+		return "", fmt.Errorf("no snapshot in the repository was saved for service %q, only for %s", service, otherServices(service, others))
 	}
 	var kinds []string
 	for _, s := range snaps {
@@ -132,6 +131,10 @@ func chooseSnapshot(ctx context.Context, d *commonDeps, repo engine.Repo, servic
 		}
 	}
 	slices.Sort(kinds)
+	holds := strings.Join(kinds, ", ")
+	if len(others) > 0 {
+		holds += ". It also holds snapshots saved for " + otherServices(service, others)
+	}
 
 	is := func(k string) bool { return k == kind }
 	s, ok := engine.Latest(snaps, is)
@@ -147,13 +150,20 @@ func chooseSnapshot(ctx context.Context, d *commonDeps, repo engine.Repo, servic
 			service, shortID(s.ID), s.Time.Format(time.RFC3339))
 	case kind == "fs":
 		s, _ = engine.Latest(snaps, func(k string) bool { return k != "" })
-		fmt.Fprintf(stderr, "no snapshot of %s holds files. Restoring its newest dump, %s. The repository holds: %s. Name one with --snapshot\n",
-			service, describe(s), strings.Join(kinds, ", "))
+		fmt.Fprintf(stderr, "no snapshot of %s holds files. Restoring its newest dump, %s. To restore another one, name it with --snapshot. For %s the repository holds: %s\n",
+			service, describe(s), service, holds)
 	default:
-		return "", fmt.Errorf("no snapshot of %s in the repository is tagged %s. It holds: %s", service, kind, strings.Join(kinds, ", "))
+		return "", fmt.Errorf("no snapshot of %s in the repository is tagged %s. For %s it holds: %s", service, kind, service, holds)
 	}
 	sayHost(stderr, d.Config.StateDir, service, snaps, s)
 	return s.ID + path, nil
+}
+
+// otherServices ends a sentence that names the services whose snapshots are in the
+// repository too, one that was renamed to service among them, and says how to
+// restore those.
+func otherServices(service string, others []string) string {
+	return fmt.Sprintf("%s. To restore one of those, pass its ID with --snapshot. \"ballast snapshots %s\", with the same repository flags, lists them", discovery.QuoteList(others), service)
 }
 
 // describe names a snapshot and what it holds in a message.
@@ -175,7 +185,8 @@ func sayHost(stderr io.Writer, stateDir, service string, snaps []engine.Snapshot
 			mixed = mixed || from != "" || s.Time.After(o.Time)
 		}
 	}
-	if this, err := hostid.Load(stateDir); !mixed {
+	this, err := hostid.Load(stateDir)
+	if !mixed {
 		if err == nil && from != "" && from != this {
 			fmt.Fprintf(stderr, "this snapshot of %s, %s, is from host %s, and this host is %s\n", service, describe(s), from, this)
 		}
@@ -187,12 +198,24 @@ func sayHost(stderr io.Writer, stateDir, service string, snaps []engine.Snapshot
 		if !ok {
 			o, _ = engine.Latest(others[h], func(string) bool { return true })
 		}
-		rest = append(rest, fmt.Sprintf("%s from host %s", describe(o), h))
+		rest = append(rest, fmt.Sprintf("%s from %s", describe(o), hostName(h, this)))
 	}
-	host := "host " + from
+	host := hostName(from, this)
 	if from == "" {
 		host = "a host that it does not name"
 	}
-	fmt.Fprintf(stderr, "more than one host saved snapshots of %s in this repository. This one, %s, is from %s. There is also %s. To restore another one, pass its ID with --snapshot\n",
+	fmt.Fprintf(stderr, "more than one host saved snapshots of %s in this repository. This one, %s, is from %s. There is also %s. To restore another one, pass its ID with --snapshot",
 		service, describe(s), host, strings.Join(rest, ", "))
+	if _, ok := others[this]; err == nil && from != this && !ok {
+		fmt.Fprintf(stderr, ". This host is %s", this) // a rebuilt one, so none of them says so
+	}
+	fmt.Fprintln(stderr)
+}
+
+// hostName names the host with an identity, and says when it is this one.
+func hostName(id, this string) string {
+	if id == this {
+		return "this host (" + id + ")"
+	}
+	return "host " + id
 }
