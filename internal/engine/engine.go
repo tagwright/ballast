@@ -230,6 +230,18 @@ func (s Snapshot) Kind() string {
 	return ""
 }
 
+// Latest returns the newest snapshot of a kind that is accepts, see
+// Snapshot.Kind. Only when no snapshot says its kind is it the newest of all.
+func Latest(snaps []Snapshot, is func(kind string) bool) (latest Snapshot, ok bool) {
+	tagged := slices.ContainsFunc(snaps, func(s Snapshot) bool { return s.Kind() != "" })
+	for _, s := range snaps {
+		if (!tagged || is(s.Kind())) && (!ok || s.Time.After(latest.Time)) {
+			latest, ok = s, true
+		}
+	}
+	return latest, ok
+}
+
 // Node is one entry in a snapshot's file tree.
 type Node struct {
 	Name string // last path segment

@@ -51,7 +51,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -666,15 +665,7 @@ func (r *run) resolveSnapshot(snapshotReq string) (engine.Snapshot, bool) {
 		if r.spec.Verify.Mode == discovery.VerifyModeStreamRestore {
 			want, holds = "stream=", "a stream"
 		}
-		tagged := slices.ContainsFunc(snaps, func(s engine.Snapshot) bool { return s.Kind() != "" })
-		for _, s := range snaps {
-			if tagged && !strings.HasPrefix(s.Kind(), want) {
-				continue
-			}
-			if !found || s.Time.After(chosen.Time) {
-				chosen, found = s, true
-			}
-		}
+		chosen, found = engine.Latest(snaps, func(kind string) bool { return strings.HasPrefix(kind, want) })
 		if !found {
 			r.inconclusive("snapshot_missing", fmt.Sprintf("no snapshot in the repository holds %s, which mode %s restores", holds, r.spec.Verify.Mode))
 			return engine.Snapshot{}, false
