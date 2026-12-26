@@ -6,10 +6,14 @@ package check
 import (
 	"context"
 	"errors"
-	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
@@ -107,30 +111,198 @@ func TestRun_ReadDataMethod(t *testing.T) {
 	}
 }
 
-func TestRun_FailCheckErrors(t *testing.T) {
-	eng := &fakeEngine{checkErr: errors.New("engine: check: restic exited 1: pack 0abc is damaged")}
-	c := Run(context.Background(), eng, engine.Repo{}, Params{Spec: testSpec(), Now: fixedClock()})
+// scriptEngine is the real restic driver over a shell script, for whatever
+// command body stands in for. An unlock always works. The script says when it is
+// under way through the file ready.
+func scriptEngine(t *testing.T, body string) (eng *engine.Restic, ready string) {
+	t.Helper()
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "restic")
+	ready = filepath.Join(dir, "ready")
+	script := "#!/bin/sh\ncase \"$1\" in version) echo 'restic 0.20.0 compiled'; exit;; unlock) exit;; esac\n" +
+		"on_term() { trap \"$1\" TERM; : > '" + ready + "'; while :; do sleep 0.05; done; }\n" + body + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return engine.NewRestic(bin), ready
+}
 
-	if c.Result != "fail" {
-		t.Fatalf("result = %q, want fail", c.Result)
+// valid checks c against what ballast.check.v1 says about a result, its code and
+// its reason, and writes it to BALLAST_RECORD_OUT, if that is set, for a pass
+// with the schema itself.
+func valid(t *testing.T, name string, c *record.Check) {
+	t.Helper()
+	if c.Result == "pass" {
+		if c.Reason != nil || c.ReasonCode != nil {
+			t.Errorf("a pass with the reason %v and the code %v", c.Reason, c.ReasonCode)
+		}
+	} else if c.Reason == nil || *c.Reason == "" || c.ReasonCode == nil {
+		t.Fatalf("a %s without a reason or a code", c.Result)
+	} else {
+		if !slices.Contains([]string{"check_errors", "repo_unreachable", "cancelled", "other"}, *c.ReasonCode) {
+			t.Errorf("the code %q is not in the contract", *c.ReasonCode)
+		}
+		if len(*c.Reason) > 4096 || !utf8.ValidString(*c.Reason) {
+			t.Errorf("a reason of %d bytes, valid UTF-8: %v", len(*c.Reason), utf8.ValidString(*c.Reason))
+		}
 	}
-	if c.ReasonCode == nil || *c.ReasonCode != "check_errors" {
-		t.Errorf("reason_code = %v, want check_errors", c.ReasonCode)
+	dir := os.Getenv("BALLAST_RECORD_OUT")
+	if dir == "" {
+		return
 	}
-	if c.Reason == nil || !strings.Contains(*c.Reason, "damaged") {
-		t.Errorf("reason = %v, want the restic error text", c.Reason)
+	data, err := record.MarshalCheck(c)
+	if err == nil {
+		err = errors.Join(os.MkdirAll(dir, 0o755), os.WriteFile(filepath.Join(dir, "check-"+strings.ReplaceAll(name, " ", "-")+".json"), data, 0o644))
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestRun_CancelledInconclusive(t *testing.T) {
-	eng := &fakeEngine{checkErr: fmt.Errorf("engine: check: %w", context.Canceled)}
-	c := Run(context.Background(), eng, engine.Repo{}, Params{Spec: testSpec(), Now: fixedClock()})
+// What restic 0.20.0 prints, which TestRealResticCheckRecords has from restic
+// itself.
+const (
+	packGone    = "pack 46f74c8cae1c57d06d12b5bb89e5dda618c0885149cc47b72db317587f54dd8b: does not exist"
+	packDamaged = "pack a93752ff9702782c6cb0ae61d409a6d67acd74dcfe562805271a3ae192d434c7 contains 1 errors: [blob 8e403d12: ciphertext verification failed]"
+	gotTerm     = "\rsignal terminated received, cleaning up "
+)
 
-	if c.Result != "inconclusive" {
-		t.Fatalf("result = %q, want inconclusive", c.Result)
+// TestRun_Outcomes runs the check over a real child process for every way it can
+// end. A repository with errors in it is a fail, whatever ended the check after
+// restic had named them. One that nobody looked at is inconclusive, and its
+// reason opens with the cause and goes on with restic's own message.
+func TestRun_Outcomes(t *testing.T) {
+	const (
+		runs    = iota // to its end
+		cancels        // the context is cancelled once the child is under way
+		expires        // the context has a limit of 2 seconds
+	)
+	say := func(lines ...string) string {
+		return "cat >&2 <<'END'\n" + strings.Join(lines, "\n") + "\nEND\n"
 	}
-	if c.ReasonCode == nil || *c.ReasonCode != "cancelled" {
-		t.Errorf("reason_code = %v, want cancelled", c.ReasonCode)
+	// whenStopped prints first, waits for the SIGTERM, prints then and exits.
+	whenStopped := func(first, then string, exit int) string {
+		return first + "stopped() {\n" + then + "exit " + strconv.Itoa(exit) + "\n}\non_term stopped"
+	}
+	for _, tc := range []struct {
+		name   string
+		ctx    int
+		body   string
+		result string
+		code   string
+		opens  string
+		holds  string
+	}{
+		{"no errors", runs, "exit 0", "pass", "", "", ""},
+
+		{"a pack is gone", runs, say(packGone, "", "Fatal: repository contains errors") + "exit 1",
+			"fail", "check_errors", "restic reported errors: ", packGone},
+		{"a key file is damaged", runs, say("Fatal: LoadRaw(<key/a5a45bf701>): invalid data returned") + "exit 1",
+			"fail", "check_errors", "restic reported errors: ", "invalid data returned"},
+		{"a backend that refuses", runs, say("Fatal: unable to open config file: 403 Forbidden") + "exit 1",
+			"fail", "check_errors", "restic reported errors: ", "403 Forbidden"},
+		{"an exit code of a later restic", runs, say("Fatal: something new") + "exit 13",
+			"fail", "check_errors", "restic reported errors: ", "something new"},
+		{"more errors than a reason holds", runs, "i=0; while [ $i -lt 200 ]; do echo '" + packGone + "é' >&2; i=$((i+1)); done; exit 1",
+			"fail", "check_errors", "restic reported errors: ", "[truncated]"},
+		{"a message that is not UTF-8", runs, `printf 'Fatal: caf\351\n' >&2; exit 1`,
+			"fail", "check_errors", "restic reported errors: ", "Fatal: caf�"},
+
+		{"no repository", runs, say("Fatal: repository does not exist: unable to open config file: stat /repo/config: no such file or directory") + "exit 10",
+			"inconclusive", "repo_unreachable", "there is no repository at this location: ", "stat /repo/config"},
+		{"locked", runs, say("unable to create lock in backend: repository is already locked by PID 541 on db by root (UID 0, GID 0)") + "exit 11",
+			"inconclusive", "other", "the repository is locked by another process, and stayed locked for 2m: ", "PID 541 on db"},
+		{"wrong password", runs, say("Fatal: wrong password or no key found") + "exit 12",
+			"inconclusive", "repo_unreachable", "the repository refused the password: ", "wrong password or no key found"},
+		{"no memory", runs, say("fatal error: failed to reserve page summary memory", "", "runtime stack:") + "exit 2",
+			"inconclusive", "other", "restic crashed before it finished: ", "page summary memory"},
+		{"killed", runs, "kill -9 $$",
+			"inconclusive", "other", "restic was killed before it finished: ", "killed"},
+		{"interrupted by someone else", runs, say("\rsignal interrupt received, cleaning up ", "context canceled") + "exit 130",
+			"inconclusive", "cancelled", "the check was cancelled before it finished: ", "exit 130"},
+		{"interrupted by someone else while it opens the key", runs, say("\rsignal interrupt received, cleaning up ", "Fatal: wrong password or no key found") + "exit 12",
+			"inconclusive", "cancelled", "the check was cancelled before it finished: ", "exit 12"},
+		{"interrupted by someone else while it reads the config", runs, say("\rsignal interrupt received, cleaning up ", "Fatal: unable to open config file: context canceled") + "exit 1",
+			"inconclusive", "cancelled", "the check was cancelled before it finished: ", "exit 1"},
+		{"interrupted without a word", runs, "exit 130",
+			"inconclusive", "cancelled", "the check was cancelled before it finished: ", "exit 130"},
+
+		{"cancelled", cancels, "on_term -",
+			"inconclusive", "cancelled", "the check was cancelled before it finished: ", "restic check"},
+		{"out of time", expires, "on_term -",
+			"inconclusive", "cancelled", "the check ran out of time after 2s: ", "restic check"},
+		{"cancelled while it reads the config", cancels, whenStopped("", say(gotTerm, "Fatal: unable to open config file: context canceled"), 1),
+			"inconclusive", "cancelled", "the check was cancelled before it finished: ", "unable to open config file"},
+		{"out of time while it opens the key", expires, whenStopped("", say(gotTerm, "Fatal: wrong password or no key found"), 12),
+			"inconclusive", "cancelled", "the check ran out of time after 2s: ", "exit 12"},
+		{"cancelled while it lists the packs", cancels, whenStopped("", say(gotTerm, "context canceled", packGone, "context canceled"), 130),
+			"inconclusive", "cancelled", "the check was cancelled before it finished: ", "exit 130"},
+
+		{"a damaged pack, then cancelled", cancels, whenStopped(say(packDamaged), say(gotTerm, "context canceled"), 130),
+			"fail", "check_errors", "restic reported errors: ", packDamaged},
+		{"a damaged tree, then out of time", expires, whenStopped(say("error for tree 6c95fbdd:", "  id 6c95fbdd8dcc not found in repository"), say(gotTerm, "context canceled"), 130),
+			"fail", "check_errors", "restic reported errors: ", "error for tree 6c95fbdd"},
+		{"a damaged snapshot, then killed", runs, say("snapshot error b093264e4dec: failed to load snapshot b093264e: invalid data returned") + "kill -9 $$",
+			"fail", "check_errors", "restic reported errors: ", "snapshot error b093264e4dec"},
+		{"its verdict comes as the signal does", cancels, whenStopped("", say(gotTerm, "Fatal: repository contains errors"), 1),
+			"fail", "check_errors", "restic reported errors: ", "repository contains errors"},
+		{"an exit of its own as the time runs out", cancels, whenStopped("", say("Fatal: config cannot be loaded: invalid data in config file, too short"), 1),
+			"fail", "check_errors", "restic reported errors: ", "invalid data in config file"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The script is written first: a child another test starts meanwhile
+			// would have it open, and a file open for writing does not run.
+			eng, ready := scriptEngine(t, tc.body)
+			t.Parallel()
+			ctx, cancel := context.WithCancel(context.Background())
+			if tc.ctx == expires {
+				ctx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+			}
+			defer cancel()
+			if tc.ctx == cancels {
+				go func() {
+					for ctx.Err() == nil {
+						if _, err := os.Stat(ready); err == nil {
+							cancel()
+						}
+						time.Sleep(10 * time.Millisecond)
+					}
+				}()
+			}
+			outcome(t, tc.name, ctx, eng, testRepo(), tc.result, tc.code, tc.opens, tc.holds)
+		})
+	}
+
+	t.Run("no restic", func(t *testing.T) {
+		outcome(t, "no restic", context.Background(), engine.NewRestic(filepath.Join(t.TempDir(), "restic")), testRepo(),
+			"inconclusive", "other", "restic could not be started: ", "no such file or directory")
+	})
+	t.Run("no password", func(t *testing.T) {
+		eng, _ := scriptEngine(t, "exit 0")
+		repo := engine.Repo{Password: func() (string, error) { return "", errors.New("no master secret") }}
+		outcome(t, "no password", context.Background(), eng, repo,
+			"inconclusive", "other", "restic could not be started: ", "no master secret")
+	})
+}
+
+func testRepo() engine.Repo {
+	return engine.Repo{URL: "/repo", Password: func() (string, error) { return "synthetic", nil }}
+}
+
+// outcome runs one check and compares its record.
+func outcome(t *testing.T, name string, ctx context.Context, eng Engine, repo engine.Repo, result, code, opens, holds string) {
+	t.Helper()
+	c := Run(ctx, eng, repo, Params{Spec: testSpec(), HostID: "h_3f9c1a2b7e8d4c5f"})
+	valid(t, name, c)
+	var gotCode, reason string
+	if c.Reason != nil {
+		gotCode, reason = *c.ReasonCode, *c.Reason
+	}
+	if c.Result != result || gotCode != code {
+		t.Errorf("%s with %q, want %s with %q. Its reason: %s", c.Result, gotCode, result, code, reason)
+	}
+	if !strings.HasPrefix(reason, opens) || !strings.Contains(reason, holds) {
+		t.Errorf("reason = %q, want it to open with %q and to hold %q", reason, opens, holds)
 	}
 }
 

@@ -15,8 +15,10 @@
 package check
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/tagwright/ballast/internal/discovery"
@@ -25,7 +27,7 @@ import (
 	"github.com/tagwright/ballast/internal/ulid"
 )
 
-// reasonMaxBytes bounds the restic error text stored on a fail record, matching
+// reasonMaxBytes bounds the reason of a record that is not a pass, matching
 // the 4096-byte cap the verify record uses for captured output.
 const reasonMaxBytes = 4096
 
@@ -64,20 +66,22 @@ func Run(ctx context.Context, eng Engine, repo engine.Repo, p Params) *record.Ch
 		now = time.Now
 	}
 
+	var limit time.Duration
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = time.Until(deadline)
+	}
 	started := now()
 	err := eng.Check(ctx, repo, p.ReadData)
 	finished := now()
 
-	return build(p, err, started, finished, eng)
+	return build(p, err, limit, started, finished, eng)
 }
 
-// build maps a check outcome onto a record. It is the honest outcome mapping,
-// factored out so it is unit-testable without a live restic:
-//
-//   - no error            -> pass, reason and reason_code null
-//   - context.Canceled    -> inconclusive, reason_code "cancelled"
-//   - any other error      -> fail, reason_code "check_errors", bounded reason
-func build(p Params, checkErr error, started, finished time.Time, eng Engine) *record.Check {
+// build maps a check outcome onto a record. A fail needs a check that found
+// errors in the repository. One that did not get to a verdict is inconclusive,
+// since the state of the repository is not known then. Every reason opens with
+// the cause in plain words, and the engine's own message follows.
+func build(p Params, checkErr error, limit time.Duration, started, finished time.Time, eng Engine) *record.Check {
 	c := &record.Check{
 		Record:         record.CheckRecordType,
 		CheckID:        newULID(),
@@ -96,30 +100,34 @@ func build(p Params, checkErr error, started, finished time.Time, eng Engine) *r
 		Engine:         record.Engine{Name: eng.Name(), Version: engine.VersionOf(eng)},
 	}
 
+	set := func(result, code, cause string) {
+		reason := bounded(cause + ": " + strings.TrimPrefix(checkErr.Error(), "engine: check: "))
+		c.Result, c.ReasonCode, c.Reason = result, &code, &reason
+	}
 	switch {
 	case checkErr == nil:
 		c.Result = "pass"
-		c.Reason = nil
-		c.ReasonCode = nil
+	case errors.Is(checkErr, engine.ErrCheckErrors):
+		set("fail", "check_errors", "restic reported errors")
+	case errors.Is(checkErr, context.DeadlineExceeded):
+		set("inconclusive", "cancelled", "the check ran out of time after "+roundLimit(limit).String())
 	case errors.Is(checkErr, context.Canceled):
-		// The check was cancelled (parent context) before it could reach a
-		// verdict: the repository's integrity is not known, not proven bad.
-		c.Result = "inconclusive"
-		setReason(c, "cancelled", checkErr.Error())
+		set("inconclusive", "cancelled", "the check was cancelled before it finished")
+	case errors.Is(checkErr, engine.ErrNoRepository), errors.Is(checkErr, engine.ErrWrongPassword):
+		set("inconclusive", "repo_unreachable", engine.Cause(checkErr))
 	default:
-		// restic returned errors: the repository failed its integrity check.
-		c.Result = "fail"
-		setReason(c, "check_errors", checkErr.Error())
+		set("inconclusive", "other", cmp.Or(engine.Cause(checkErr), "restic could not be started"))
 	}
 	return c
 }
 
-// setReason stamps a non-pass reason_code and its bounded human reason on the
-// record, keeping the pointer-and-bound handling in one place.
-func setReason(c *record.Check, code, reason string) {
-	b := bounded(reason)
-	c.Reason = &b
-	c.ReasonCode = &code
+// roundLimit drops the moments that went by between setting a time limit and
+// reading what is left of it.
+func roundLimit(d time.Duration) time.Duration {
+	if d >= time.Second {
+		return d.Round(time.Second)
+	}
+	return max(d, 0).Round(time.Millisecond)
 }
 
 // methodFor names the check method, the record's must-not-be-lost distinction
@@ -187,6 +195,7 @@ func durMs(d time.Duration) uint64 {
 // UTF-8 sequence left at the cut so the stored reason is always valid UTF-8. A
 // truncation marker is appended when anything was dropped.
 func bounded(s string) string {
+	s = strings.ToValidUTF8(s, "\uFFFD")
 	if len(s) <= reasonMaxBytes {
 		return s
 	}

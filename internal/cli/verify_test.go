@@ -37,27 +37,10 @@ func TestVerifyLooksBehindASymlinkedMount(t *testing.T) {
 		}
 	}
 
-	sockDir, err := os.MkdirTemp("", "api") // a socket path is limited to about 100 bytes
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	l, err := net.Listen("unix", filepath.Join(sockDir, "d.sock"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = l.Close() })
-	go func() {
-		_ = http.Serve(l, &fakeEngineAPI{
-			labels: `{"ballast.enable":"true","ballast.password-secret":"pw","ballast.verify.include":"/photos/2026"}`,
-			mounts: `[{"Type":"bind","Source":"/srv/photos","Destination":"/photos","RW":true}]`,
-		})
-	}()
-	t.Setenv("PATH", filepath.Join(dir, "bin")+":"+os.Getenv("PATH"))
-	t.Setenv("BALLAST_SOCKET", filepath.Join(sockDir, "d.sock"))
-	t.Setenv("BALLAST_SECRET_PW", "synthetic-password")
-	previous := cfgFile
-	t.Cleanup(func() { cfgFile = previous })
+	commandHost(t, dir, &fakeEngineAPI{
+		labels: `{"ballast.enable":"true","ballast.password-secret":"pw","ballast.verify.include":"/photos/2026"}`,
+		mounts: `[{"Type":"bind","Source":"/srv/photos","Destination":"/photos","RW":true}]`,
+	})
 
 	cmd := newRootCmd("test")
 	cmd.SetArgs([]string{"verify", "app", "--config", filepath.Join(dir, "ballast.yml")})
@@ -71,4 +54,26 @@ func TestVerifyLooksBehindASymlinkedMount(t *testing.T) {
 	if want := "ls --no-lock --json 0123abcd " + filepath.Join(dir, "disk/photos") + "\n"; !strings.Contains(string(b), want) {
 		t.Errorf("restic ran\n%swant %s", b, want)
 	}
+}
+
+// commandHost has a command of this test find the restic in dir/bin, the engine
+// API api and the password pw, and leaves no --config behind.
+func commandHost(t *testing.T, dir string, api *fakeEngineAPI) {
+	t.Helper()
+	sockDir, err := os.MkdirTemp("", "api") // a socket path is limited to about 100 bytes
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	l, err := net.Listen("unix", filepath.Join(sockDir, "d.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	go func() { _ = http.Serve(l, api) }()
+	t.Setenv("PATH", filepath.Join(dir, "bin")+":"+os.Getenv("PATH"))
+	t.Setenv("BALLAST_SOCKET", filepath.Join(sockDir, "d.sock"))
+	t.Setenv("BALLAST_SECRET_PW", "synthetic-password")
+	previous := cfgFile
+	t.Cleanup(func() { cfgFile = previous })
 }

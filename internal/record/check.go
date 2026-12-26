@@ -67,7 +67,7 @@ type Check struct {
 	FinishedAt     string            `json:"finished_at"`
 	DurationMs     uint64            `json:"duration_ms"`
 	Result         string            `json:"result"`      // pass | fail | inconclusive
-	Reason         *string           `json:"reason"`      // null on pass; bounded restic error text on fail
+	Reason         *string           `json:"reason"`      // null on pass; the cause in plain words, then restic's message, bounded
 	ReasonCode     *string           `json:"reason_code"` // null on pass; check_errors | repo_unreachable | cancelled | other
 	BallastVersion string            `json:"ballast_version"`
 	Engine         Engine            `json:"engine"`

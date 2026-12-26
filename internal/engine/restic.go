@@ -377,10 +377,45 @@ func (r *Restic) Check(ctx context.Context, repo Repo, readData bool) error {
 		args = append(args, "--read-data")
 	}
 
-	if _, err := r.run(ctx, repo, nil, args...); err != nil {
-		return fmt.Errorf("engine: check: %w", err)
+	res, err := r.run(ctx, repo, nil, args...)
+	if err == nil {
+		return nil
 	}
-	return nil
+	if rerr := (*resticError)(nil); errors.As(err, &rerr) {
+		rerr.foundErrors = foundErrors(rerr.exitCode, string(res.Stderr))
+	}
+	return fmt.Errorf("engine: check: %w", err)
+}
+
+// What restic check prints on stderr. The first is its verdict, which it gives
+// only when nothing cut the check off. The second is one damaged pack, tree or
+// snapshot.
+var (
+	checkVerdict = regexp.MustCompile(`(?m)^Fatal: repository contains errors`)
+	checkFinding = regexp.MustCompile(`(?m)^(?:pack [0-9a-f]{64}(?:: | contains | has )|error for tree |snapshot error )`)
+)
+
+// foundErrors reports whether a failed restic check found errors in the
+// repository, from its exit code and all of its stderr.
+//
+// The exit code alone does not tell. restic can exit 1 because a signal ended it
+// while it opened the repository, and a check that is cut off after it named a
+// damaged pack exits 130. What it names after the signal does not count: the
+// listing of the packs is cut off too then, and restic calls the ones it did not
+// get to missing.
+func foundErrors(exitCode int, stderr string) bool {
+	before, signalled := stderr, false
+	if at := signalReceived.FindStringIndex(stderr); at != nil {
+		before, signalled = stderr[:at[0]], true
+	}
+	if checkVerdict.MatchString(stderr) || checkFinding.MatchString(before) {
+		return true
+	}
+	switch exitCode {
+	case exitNoExit, exitCrashed, exitNoRepository, exitLocked, exitWrongPassword, exitInterrupted:
+		return false
+	}
+	return !signalled
 }
 
 // resticSnapshot is the shape of one entry in `restic snapshots --json`
@@ -533,12 +568,30 @@ type runResult struct {
 // ended while the command ran, it also unwraps to the context's error, so a
 // command stopped by a cancel or a timeout reports that and not "signal".
 type resticError struct {
-	command  string
-	exitCode int
-	stderr   string
-	cause    error
-	ctxErr   error
+	command     string
+	exitCode    int
+	signalled   bool // see signalReceived
+	stderr      string
+	cause       error
+	ctxErr      error
+	foundErrors bool // set by Check, see ErrCheckErrors
 }
+
+// signalReceived is what restic prints on stderr when it gets a signal, before it
+// acts on it. What it says and which code it exits with after that depends on
+// what it was doing.
+var signalReceived = regexp.MustCompile(`signal [a-z ]+ received, cleaning up`)
+
+// restic's documented exit codes, apart from 1, which is any other failure.
+// exitNoExit is not one of them: the child was ended by a signal, or never ran.
+const (
+	exitNoExit        = -1
+	exitCrashed       = 2
+	exitNoRepository  = 10
+	exitLocked        = 11
+	exitWrongPassword = 12
+	exitInterrupted   = 130
+)
 
 func (e *resticError) Error() string {
 	if e.stderr == "" {
@@ -554,17 +607,48 @@ func (e *resticError) Unwrap() []error {
 	return []error{e.cause}
 }
 
-// Is reports whether target is the sentinel for this error's exit code.
+// Is reports whether target is the sentinel for this error. A restic that was
+// interrupted reports a cancel, also when the signal did not come from ballast,
+// as with Ctrl-C in a terminal, which every process there gets.
 func (e *resticError) Is(target error) bool {
+	switch target {
+	case ErrCheckErrors:
+		return e.foundErrors
+	case context.Canceled:
+		return e.ctxErr == nil && (e.signalled || e.exitCode == exitInterrupted)
+	}
 	switch e.exitCode {
-	case 10:
+	case exitNoRepository:
 		return target == ErrNoRepository
-	case 11:
+	case exitLocked:
 		return target == ErrLocked
-	case 12:
+	case exitWrongPassword:
 		return target == ErrWrongPassword
 	}
 	return false
+}
+
+// Cause says in plain words why the engine could not work on a repository, or ""
+// when err does not tell. It is for the reason of a record, in front of the
+// engine's own message.
+func Cause(err error) string {
+	switch {
+	case errors.Is(err, ErrLocked):
+		return "the repository is locked by another process, and stayed locked for " + retryLockArg(retryLockWait)
+	case errors.Is(err, ErrNoRepository):
+		return "there is no repository at this location"
+	case errors.Is(err, ErrWrongPassword):
+		return "the repository refused the password"
+	}
+	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) {
+		switch exit.ExitCode() {
+		case exitNoExit:
+			return "restic was killed before it finished"
+		case exitCrashed:
+			return "restic crashed before it finished"
+		}
+	}
+	return ""
 }
 
 // retryLockArg formats d the way restic reads a duration, with whole minutes
@@ -681,18 +765,19 @@ func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, stdout
 		return res, nil
 	}
 
-	exitCode := -1
+	exitCode := exitNoExit
 	var exitErr *exec.ExitError
 	if errors.As(runErr, &exitErr) {
 		exitCode = exitErr.ExitCode()
 	}
 
 	return res, &resticError{
-		command:  strings.Join(args, " "),
-		exitCode: exitCode,
-		stderr:   truncateOutput(HideURLCredentials(string(res.Stderr)), maxStderrInError),
-		cause:    runErr,
-		ctxErr:   ctx.Err(),
+		command:   strings.Join(args, " "),
+		exitCode:  exitCode,
+		signalled: signalReceived.Match(res.Stderr),
+		stderr:    truncateOutput(HideURLCredentials(string(res.Stderr)), maxStderrInError),
+		cause:     runErr,
+		ctxErr:    ctx.Err(),
 	}
 }
 

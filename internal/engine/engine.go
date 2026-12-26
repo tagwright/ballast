@@ -35,6 +35,11 @@ var (
 	ErrWrongPassword = errors.New("engine: wrong repository password")
 )
 
+// ErrCheckErrors is what an error of Check matches when the check found errors
+// in the repository, also when it was cut off after that. Any other error of
+// Check says nothing about the state of the repository.
+var ErrCheckErrors = errors.New("engine: the repository has errors")
+
 // Engine is a backup engine Ballast can drive. Implementations shell out to a
 // proven backup tool and parse its structured output. They must not lose or
 // mutate data on their own initiative: Ballast decides when to forget and prune.
@@ -63,7 +68,8 @@ type Engine interface {
 	// Prune reclaims space from data no snapshot references.
 	Prune(ctx context.Context, repo Repo) error
 
-	// Check verifies repository integrity.
+	// Check verifies repository integrity. See ErrCheckErrors for what its error
+	// means.
 	Check(ctx context.Context, repo Repo, readData bool) error
 
 	// Snapshots lists the snapshots in a repository.
