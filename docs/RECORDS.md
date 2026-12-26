@@ -37,8 +37,9 @@ across container recreation, which is what lets a fleet view join a host's
 records over time. `ballast identity` prints it (generating it on first run).
 A corrupt or unreadable `host_id` file is an error, never silently replaced,
 so a host's identity cannot drift out from under the records already keyed on
-it. Only an empty file is replaced, because it never held one. Without an identity the daemon writes no records and runs no scheduled
-verifies. Backups go on, and an Error alert says so when the daemon starts.
+it. Only an empty file is replaced, because it never held one. Without an
+identity the daemon writes no records and runs no scheduled verifies. Backups go
+on, and an Error alert says so when the daemon starts.
 
 ## What a record contains
 
@@ -130,20 +131,20 @@ config records `manifest: null` and runs no hash pass.
 
 ## The canonical schema
 
-The `ballast.run.v1` and `ballast.verify.v1` schemas are frozen and live in the
-billet-evidence repository, not in this one, alongside `common.v1.json` and
-worked golden examples:
+The `ballast.run.v1`, `ballast.verify.v1` and `ballast.check.v1` schemas are
+frozen and live in the billet-evidence repository, not in this one, alongside
+`common.v1.json` and worked golden examples:
 
 ```
 billet-evidence/schema/ballast/run.v1.json
 billet-evidence/schema/ballast/verify.v1.json
+billet-evidence/schema/ballast/check.v1.json
 billet-evidence/schema/ballast/common.v1.json
 billet-evidence/golden/ballast/run-pass.json
 billet-evidence/golden/ballast/run-fail.json
 billet-evidence/golden/ballast/verify-pass.json
 billet-evidence/golden/ballast/verify-fail.json
 billet-evidence/golden/ballast/verify-inconclusive.json
-billet-evidence/schema/ballast/check.v1.json
 billet-evidence/golden/ballast/check-pass.json
 billet-evidence/golden/ballast/check-fail.json
 ```
@@ -178,8 +179,9 @@ Field by field (see the schema for exact types and the null rules):
   id). `latest` is the newest snapshot of what the mode restores: the files of
   the service for `files` and `container`, and a stream for `stream-restore`. A
   repository that has none of that kind gives `snapshot_missing`. So does one that
-  only has snapshots of other services. An id is taken as given. `snapshot_id` and `snapshot_time` are the snapshot actually resolved and
-  restored, `null` only when none could be resolved (`snapshot_missing`).
+  only has snapshots of other services. An id is taken as given. `snapshot_id` and
+  `snapshot_time` are the snapshot actually resolved and restored, `null` only
+  when none could be resolved (`snapshot_missing`).
 - `mode` is the one closed enum on this seam: `files`, `container`, or
   `stream-restore`.
 - `dataset` is human text describing what was restored; `restored` is its
@@ -259,6 +261,8 @@ anything of its own, it holds a lock on
 `<state_dir>/verify-scratch/ballast-verify-<verify_id>.lock`. Each verify starts by
 removing what crashed ones left: scratch folders, containers and networks that
 carry the id of a verify whose lock is free, also when the container still runs.
+Ballast cannot find a scratch volume that way, so one that a crash left stays until
+you remove it.
 What has no lock file comes from a release before 00.07.01, or from a Ballast with
 another `state_dir`. It is removed once its verify began over 24 hours ago and none
 of its containers runs. If one still runs after that time, it stays, and each verify
@@ -277,8 +281,9 @@ selection as the snapshot holds it, the host path Ballast backed up from after
 `manifest_compare` cover the selected set only. The backup-time manifest is
 narrowed to the selection on a `/` boundary (`/backups/2026-12-2` takes in
 nothing under `/backups/2026-12-24`). So `checked.files` and `checked.bytes`
-are that set's count and size, and `extra` counts files restored beyond it. A service with neither label gets the record it always did, a `dataset` of
-`<service> (files: N paths)` and `items` naming every path in the snapshot.
+are that set's count and size, and `extra` counts files restored beyond it. A service with
+neither label has a `dataset` of `<service> (files: N paths)` and `items` naming
+every path in the snapshot.
 
 **A mount that is a symlink.** The paths are those of the snapshot, and not where
 the link leads when the verify runs. The manifest says where the data was. Without
@@ -307,24 +312,23 @@ into `pass` or `fail`. Everything that stops the assertion from running at all,
 a missing snapshot, an unpullable image, a failed or timed-out restore, is
 `inconclusive`, never a silent pass.
 
-**Design guardrail (patent):** every mode restores the actual backed-up
-artifact into a fresh throwaway container and probes it. Do not add a shared
+**Design guardrail (patent):** the container modes restore the actual backed-up
+artifact into a fresh throwaway container and probe it. Do not add a shared
 library or cache of common base images with automatic select-the-closest-match
 ("most similar template") behavior as a verify-time speed optimization: that
 specific mechanism (recurrence counting, a popularity threshold, a persistent
 shared central repository of pre-built restore-container templates, and a
 closest-match substitute when the popular template is missing) is claim 1 of
 an active patent, US10678656B2 (Kyndryl, expires 2033-06-01). See the code
-comment at the top of `internal/verify/verify.go` and the wiki page
-billet/Patent and Competitor Follow-up for the full write-up.
+comment at the top of `internal/verify/verify.go`.
 
 ## The check record: ballast.check.v1
 
 `ballast check <service>` runs an integrity check on the service's repository
 and writes one `ballast.check.v1` document per invocation, the machine-readable
 evidence that the repository is internally consistent. The daemon writes the
-same record on its maintenance schedule (a metadata check), closing the gap
-where a scheduled check used to leave only a log line. It goes to:
+same record for each check on its maintenance schedule (a metadata check). It
+goes to:
 
 ```
 <state_dir>/checks/<service>/<check_id>.json

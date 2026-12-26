@@ -183,9 +183,9 @@ pass its ID.
 
 Repeat `--include <pattern>` to restore a subset of paths.
 
-Only reach for the raw-restic recipe below when the `ballast` binary itself
-is unavailable, or the config it needs isn't recoverable, either of which
-`ballast key` (see above) plus this section's derivation walks you through.
+Use raw `restic` only when you have to: with a password from `ballast key` when
+the config is gone, and with the [recipe below](#recovery-without-ballast) when
+the `ballast` binary is gone too.
 
 ## Locked repositories
 
@@ -203,7 +203,7 @@ restic commands exits 11, Ballast runs a plain `restic unlock` once, then runs
 the same command once more and waits up to two minutes for the lock. If the
 repository is still locked, the run fails with restic's own error. An integrity
 check is recorded as `inconclusive` then, and its reason says the repository is
-locked. A command that finds no lock runs once, as before.
+locked. A command that finds no lock runs once.
 
 A plain `restic unlock` removes only locks restic itself calls stale: a lock
 more than 30 minutes old, or a lock made on the same host name by a process that
@@ -312,6 +312,4 @@ master key, the service name, and this recipe. For a service with
 
 - [README](../README.md), for how Ballast resolves secrets in normal
   operation.
-- Ballast Architecture, in the tagwright section of the wiki, for how the
-  master key and per-service derivation fit into the rest of Ballast's
-  design.
+- [SECURITY.md](SECURITY.md), for what the master key protects.

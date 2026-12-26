@@ -41,7 +41,9 @@ The full label reference is in [docs/LABELS.md](docs/LABELS.md).
 Repository passwords and object-storage credentials never go in labels, where
 `docker inspect` would print them in plaintext. Labels reference a secret by
 name, and Ballast resolves the value at runtime from files that SOPS decrypts at
-deploy time.
+deploy time into the directory mounted at `/run/ballast/secrets`, one file per
+name. The master key, which every repository's password derives from, is the secret
+named `repo-master-key`. [Secrets with SOPS](#secrets-with-sops) is the recipe.
 
 ## Deploy
 
@@ -92,16 +94,12 @@ symlink.
 
 If you run Ballast on more than one host, give each host its own destination
 path. Two hosts that back up a service of the same name to one path share a
-repository. Ballast then keeps every snapshot, deletes no old ones, and fails
-the runs. See [docs/LABELS.md](docs/LABELS.md#notes).
+repository. Ballast then deletes no old snapshots, and the runs fail. See [docs/LABELS.md](docs/LABELS.md#notes).
 
 ## Releases
 
 Images are published to `ghcr.io/tagwright/ballast` automatically when a
-`v*` tag is pushed. After the first publish, the ghcr package's visibility
-needs to be flipped to public once in the GitHub package settings, since a
-newly created package defaults to private regardless of what the workflow
-pushes.
+`v*` tag is pushed.
 
 ## Podman
 
@@ -147,16 +145,18 @@ actually running, and Ballast finds it on its own with no `socket` setting
 needed. Set `socket:` in `ballast.yml` (or `BALLAST_SOCKET`) only to point at
 a nonstandard path.
 
-Rootless Podman stores named-volume data under
-`$HOME/.local/share/containers/storage/volumes`, not
-`/var/lib/docker/volumes`, so the zero-configuration volume discovery the
-Docker deploy above gets for free does not apply. Add an explicit
-`host_roots` entry mapping that path (mounted read-only into the Ballast
-container) to itself, the same way you would for any bind mount outside the
-Docker volumes root. See [ballast.example.yml](ballast.example.yml).
+Podman does not store named volumes under `/var/lib/docker/volumes`, so the
+zero-configuration volume discovery of the Docker deploy above does not apply.
+The path is `/var/lib/containers/storage/volumes` for rootful Podman and
+`$HOME/.local/share/containers/storage/volumes` for rootless. Mount it read-only
+into the Ballast container and add a `host_roots` entry that maps it to itself, as
+for any bind mount outside the Docker volumes root. See
+[ballast.example.yml](ballast.example.yml).
 
-A service opts in the same way regardless of where Ballast itself runs, with
-labels next to the service they describe:
+## Destination and retention
+
+Under Docker and Podman alike, more labels next to `ballast.enable` say where a
+service is saved and how long its snapshots stay:
 
 ```yaml
 services:
@@ -180,12 +180,6 @@ falls back to the global `retention:` default in `ballast.yml` (or
 `daily=7,weekly=4,monthly=6` if that is unset too). `keep-tags` alone adds to
 that default. See
 [docs/LABELS.md](docs/LABELS.md) for the complete list.
-
-Secrets never live in the compose file or the labels. SOPS decrypts them at
-deploy time into the directory mounted at `/run/ballast/secrets`, one file per
-secret name, and `ballast.yml` and any `ballast.*` label reference a secret by
-that name. The repository master key, which every service's per-repo password
-derives from, is the secret named `repo-master-key`.
 
 See [ballast.example.yml](ballast.example.yml) for a full annotated config.
 
@@ -301,22 +295,16 @@ named after each secret, and that resolution (file first, then a
 Unit tests (`go test ./...`) plus a `test/integration/` harness that drives
 the real binary against a live Docker socket: filesystem backup/restore,
 the daemon scheduler, the stream (exec-to-`restic --stdin`) dump path, and
-the S3 backend via a local MinIO. See [docs/TESTING.md](docs/TESTING.md)
+the S3 backend via a local SeaweedFS. See [docs/TESTING.md](docs/TESTING.md)
 for the full methodology and a coverage matrix that's honest about what
 remains unproven.
 
 ## Status
 
 Ballast is built and running: discovery, scheduling, restic-backed backup and
-restore, retention, and notifications all work end to end. What's not there
-yet:
-
-- Docker and Podman are both supported, talking to the same
-  Docker-compatible socket API. Podman is the non-default choice: set
-  `runtime: podman` in `ballast.yml` (or `BALLAST_RUNTIME=podman`) and mount
-  Podman's socket instead of Docker's. See [Podman](#podman) below.
-- restic is the only backup engine. The engine interface is designed to hold
-  a second one, but nothing else implements it yet.
+restore, retention, and notifications all work end to end, with Docker and with
+[Podman](#podman). restic is the only backup engine. The engine interface is
+designed to hold a second one, but nothing else implements it yet.
 
 Pin a version if you build on it. The label grammar can still change before
 a 1.0.

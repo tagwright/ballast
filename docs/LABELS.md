@@ -1,8 +1,7 @@
 # Label reference
 
-This is the complete set of labels Ballast reads off a container, generated
-from the label grammar the code actually implements
-(`internal/discovery/*.go`).
+This is the complete set of labels Ballast reads off a container. A test keeps
+it in step with the code (`internal/discovery/*.go`).
 
 ## Prefixes
 
@@ -11,6 +10,12 @@ is accepted as an identical alias for every one of them: `ballast.repo` and
 `tagwright.backup.repo` mean exactly the same thing. A label under any other
 namespace (`backup.*`, `com.example.*`, anything that is neither `ballast.`
 nor `tagwright.backup.`) is not Ballast's and is silently ignored.
+
+You can mix the two prefixes on the same service, but not on the same key:
+setting both `ballast.repo` and `tagwright.backup.repo` to the *same* value
+is fine, and setting them to *different* values is a validation error (the
+service is skipped and the conflict is reported), since there is no silent
+precedence between the two.
 
 An unrecognized *suffix* under Ballast's own namespace is different, because
 it is almost always a typo (`ballast.retenton.last` for
@@ -63,12 +68,6 @@ other one is backed up instead, as long as it is running. Containers made by
 `docker compose run` carry the labels of their service and are always left out.
 The commands pick a container in the same way, except that two running ones with
 the name are an error that lists them.
-
-You can mix the two prefixes on the same service, but not on the same key:
-setting both `ballast.repo` and `tagwright.backup.repo` to the *same* value
-is fine, and setting them to *different* values is a validation error (the
-service is skipped and the conflict is reported), since there is no silent
-precedence between the two.
 
 ## Table
 
@@ -143,7 +142,7 @@ precedence between the two.
   snapshots for one series. Give each host its own path in the destination's
   `url`, such as `/repos/host-a` and `/repos/host-b`.
 - **What Ballast does when two hosts share a repository.** Both go on backing up,
-  and neither deletes old snapshots:
+  and neither deletes a snapshot of a host that may still be in use:
   - A run fails when another host has saved a snapshot since this host's last run
     but one, or since its last when there was only one. The new snapshot is kept.
   - A run passes with a Warning when another host's snapshot is older than that,
@@ -212,8 +211,8 @@ precedence between the two.
   which is a `ballast.yml`/env setting, not a label.
 - **Per-service channel routing is a possible future addition**, not
   implemented today: `notify.suppress` and `notify.on-success` only control
-  whether and at what level a service notifies, not which configured beacon
-  channel(s) receive it. Every channel in `ballast.yml` still sees every
+  whether and at what level a service notifies, not which configured
+  channels receive it. Every channel in `ballast.yml` still sees every
   non-suppressed notification.
 - **Verify is engine-agnostic.** `verify.mode` is the only closed vocabulary
   in the verify family; `verify.probe`, `verify.image`, `verify.restore`,
@@ -224,9 +223,11 @@ precedence between the two.
 - **Verify never touches the live service.** Every restored byte lands in a
   fresh scratch directory or fresh named volumes that ballast created, and any
   throwaway container is always placed on an isolated (internal) network with
-  no route to production or the internet. The scratch is destroyed on every
-  exit path (including failure and timeout), and the record reports whether it
-  was. In `files` mode the probe runs on the ballast host with the scratch
+  no route to production or the internet. The scratch is destroyed however
+  the verify ends, by failure and timeout too, and the record reports whether it
+  was. Only a Ballast that is killed in the middle leaves it behind. The next
+  verify then removes everything but the scratch volumes, which are named
+  `ballast-verify-<service>-<id>-vol<n>`. In `files` mode the probe runs on the ballast host with the scratch
   directory as its working directory, so use `files`-mode probes you trust.
 - **A verify verdict is `pass`, `fail`, or `inconclusive`.** Only the probe
   (or the manifest diff in probe-less `files` mode) produces `pass`/`fail`; a
