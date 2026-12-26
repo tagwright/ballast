@@ -16,6 +16,7 @@ import (
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/hostid"
+	"github.com/tagwright/ballast/internal/record"
 )
 
 // defaultRetentionSpec is the sane global default applied when a service's
@@ -74,7 +75,10 @@ func defaultRetentionPolicy(spec string) (engine.RetentionPolicy, error) {
 // Two things the policy would delete stay: a snapshot of this run, and what can be
 // of another host that may still run. That is each snapshot with that host's tag,
 // and each one with no host tag. Those are from before there was one, so right
-// after an upgrade they are all of the other host's history.
+// after an upgrade they are all of the other host's history. That host can have no
+// tag at all yet, when it has not run since its upgrade or was not upgraded. So
+// they stay as well while they look like the backups of a host that may still run,
+// unless this host's run records say that they are its own.
 func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine.Repo, d Deps, log *slog.Logger, out *runOutcome) error {
 	policy, err := retentionPolicy(spec.Retention, d.Config.Retention)
 	if err != nil {
@@ -93,9 +97,10 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 
 	var hosts map[string]history // nil without an identity, and then no host is told from another
 	var others []string          // those of them that may still run, this one left out
+	var untaggedRuns history     // of the snapshots without a host tag
+	var now time.Time
 	if d.HostID != "" {
-		var now time.Time
-		hosts, now = histories(listed, out.made())
+		hosts, untaggedRuns, now = histories(listed, out.made())
 		for _, id := range slices.Sorted(maps.Keys(hosts)) {
 			if id != d.HostID && hosts[id].mayRun(now) {
 				others = append(others, id)
@@ -115,6 +120,18 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 		return nil
 	}
 
+	noTag := "" // why the snapshots without a host tag stay
+	var noTagAttrs []any
+	if len(others) > 0 {
+		noTag = "they can be from another host that may still run"
+		noTagAttrs = []any{"hosts", others}
+	} else if d.HostID != "" && untaggedRuns.mayRun(now) {
+		if own, unread := savedLastUntagged(d, spec.Service, listed); !own {
+			noTag = "this host has no run record of the newest one, so they can be from another host that may still run"
+			noTagAttrs = []any{"last_backup", rfc3339(untaggedRuns.last), "until", rfc3339(untaggedRuns.overdue()), "unreadable_run_records", unread}
+		}
+	}
+
 	var ids, untagged []string
 	spared := map[string][]string{}
 	for _, s := range plan.Remove {
@@ -126,7 +143,7 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 			out.overtaken = append(out.overtaken, why)
 		case slices.Contains(others, host):
 			spared[host] = append(spared[host], s.ID)
-		case host == "" && len(others) > 0:
+		case host == "" && noTag != "":
 			untagged = append(untagged, s.ID)
 		default:
 			ids = append(ids, s.ID)
@@ -136,7 +153,7 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 		log.Info("orchestrator: old snapshots of another host kept, because that host may still run", "service", spec.Service, "host", host, "last_backup", rfc3339(hosts[host].last), "snapshots", kept)
 	}
 	if len(untagged) > 0 {
-		log.Info("orchestrator: old snapshots without a host tag kept, because they can be from another host that may still run", "service", spec.Service, "hosts", others, "snapshots", untagged)
+		log.Info("orchestrator: old snapshots without a host tag kept, because "+noTag, append(noTagAttrs, "service", spec.Service, "snapshots", untagged)...)
 	}
 	if len(ids) > 0 {
 		err = d.Engine.DeleteSnapshots(ctx, repo, ids...)
@@ -163,6 +180,27 @@ func snapshotHost(s engine.Snapshot) string {
 	return ""
 }
 
+// savedLastUntagged reports whether this host's last run before snapshots named
+// their host is the last such run in the repository, by its own run records. Then
+// the snapshots without a host tag are taken for this host's. A run record names
+// one snapshot of its run, so only those of the same kind are compared with it.
+//
+// Only a record that can be read and that names this host speaks for that. unread
+// counts the others that could not be read.
+func savedLastUntagged(d Deps, service string, listed []engine.Snapshot) (own bool, unread int) {
+	saved, unread := record.SavedSnapshots(d.StateDir, service, d.HostID)
+	untagged := slices.DeleteFunc(slices.Clone(listed), func(s engine.Snapshot) bool { return snapshotHost(s) != "" })
+	var last engine.Snapshot // the newest one with a record
+	for _, s := range untagged {
+		if slices.Contains(saved, s.ID) && s.Time.After(last.Time) {
+			last = s
+		}
+	}
+	return last.ID != "" && !slices.ContainsFunc(untagged, func(s engine.Snapshot) bool {
+		return s.Kind() == last.Kind() && s.Time.After(last.Time)
+	}), unread
+}
+
 // history is what the snapshots of one host in the repository say about when it
 // backed up. A run with dumps saves several snapshots, so runs are told apart by
 // the snapshots of one kind.
@@ -180,11 +218,12 @@ const latestGaps = 5
 // histories reads the runs of each host from the snapshots in the repository.
 // Those of this run are left out, and now is when it saved the last of them.
 //
-// Snapshots without a host tag, from before there was one, are no host's runs.
-// But the first host with a tag most likely made them, so its history.every looks
-// at the times between them too. Without that, a host that runs once a week would
-// pass for a nightly one until it has two runs with a tag.
-func histories(listed []engine.Snapshot, made []string) (hosts map[string]history, now time.Time) {
+// Snapshots without a host tag, from before there was one, are no host's runs, and
+// untagged is what they say together. But the first host with a tag most likely
+// made them, so its history.every looks at the times between them too. Without
+// that, a host that runs once a week would pass for a nightly one until it has two
+// runs with a tag.
+func histories(listed []engine.Snapshot, made []string) (hosts map[string]history, untagged history, now time.Time) {
 	kinds := map[[2]string][]time.Time{}
 	for _, s := range listed {
 		if isOneOf(s, made) {
@@ -206,9 +245,6 @@ func histories(listed []engine.Snapshot, made []string) (hosts map[string]histor
 
 	hosts = map[string]history{}
 	for k, times := range kinds {
-		if k[0] == "" {
-			continue
-		}
 		h, n := hosts[k[0]], len(times)
 		if h.first.IsZero() || times[0].Before(h.first) {
 			h.first = times[0]
@@ -221,8 +257,8 @@ func histories(listed []engine.Snapshot, made []string) (hosts map[string]histor
 		}
 		all := times
 		if times[0].Equal(first[k[1]]) {
-			untagged := slices.Clone(kinds[[2]string{"", k[1]}])
-			all = append(slices.DeleteFunc(untagged, func(t time.Time) bool { return !t.Before(times[0]) }), times...)
+			before := slices.Clone(kinds[[2]string{"", k[1]}])
+			all = append(slices.DeleteFunc(before, func(t time.Time) bool { return !t.Before(times[0]) }), times...)
 		}
 		// A run that is not there says nothing, so the time since it counts as
 		// a day, the usual schedule.
@@ -235,15 +271,18 @@ func histories(listed []engine.Snapshot, made []string) (hosts map[string]histor
 		}
 		hosts[k[0]] = h
 	}
-	return hosts, now
+	untagged = hosts[""]
+	delete(hosts, "")
+	return hosts, untagged, now
 }
 
-// mayRun reports whether the host may still be backing up here at now: no more
-// than one and a half times h.every has gone by since its last run. So the old
-// identity of a rebuilt host is given up on soon after its next run was due.
-func (h history) mayRun(now time.Time) bool {
-	return now.Sub(h.last) <= h.every*3/2
-}
+// overdue is when a host with this history has missed a run: one and a half times
+// h.every after its last. So the old identity of a rebuilt host is given up on soon
+// after its next run was due.
+func (h history) overdue() time.Time { return h.last.Add(h.every * 3 / 2) }
+
+// mayRun reports whether the host may still be backing up here at now.
+func (h history) mayRun(now time.Time) bool { return !now.After(h.overdue()) }
 
 // checkHosts looks for runs of another host among those in the repository, right
 // before retention. restic takes two hosts that back up one service for one

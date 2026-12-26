@@ -196,7 +196,7 @@ func TestSymlinkedMount(t *testing.T) {
 			if tc.set != nil {
 				tc.set(h)
 			}
-			eng := usedRepo()
+			eng := leftRepo()
 			spec, d := h.run(eng, tc.source)
 			for host, p := range tc.roots {
 				if d.Config.HostRoots[host] = h.path(p); p == "" {
@@ -266,7 +266,7 @@ func TestSymlinkedMountUnderTheWholeHost(t *testing.T) {
 	h.file("host/opt/photos/f", "x")
 	h.file("host/srv/f", "x")
 	h.link("host/srv/app", "/opt/photos")
-	eng := usedRepo()
+	eng := leftRepo()
 	_, d := h.run(eng, "/srv/app")
 	d.Config.HostRoots = map[string]string{"/": h.path("host")}
 	spec, _, err := discovery.Discover(runtime.Container{ID: "c1", Name: "app", Labels: map[string]string{"ballast.enable": "true"},

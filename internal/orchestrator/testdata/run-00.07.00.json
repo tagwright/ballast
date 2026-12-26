@@ -1,0 +1,68 @@
+{
+  "record": "ballast.run.v1",
+  "run_id": "01MARNKTT4CPNY5F7NSGFD5VAD",
+  "host_id": "h_891a69487289c606",
+  "runtime": "docker",
+  "runtime_ref": {
+    "container_id": "c1",
+    "container_name": "app"
+  },
+  "service": "app",
+  "repo_id": "local:app",
+  "repo_properties": {
+    "backend": "local",
+    "offsite": null,
+    "immutable": null,
+    "encrypted": true
+  },
+  "trigger": "schedule",
+  "requested_by": null,
+  "snapshot_id": "d269df31339a3b901f3ec482c0d26c1bbf90282bf75f21d361cd5b260aeba855",
+  "snapshot_time": "2026-12-26T07:56:29Z",
+  "started_at": "2026-12-26T07:56:29Z",
+  "finished_at": "2026-12-26T07:56:34Z",
+  "duration_ms": 4855,
+  "paths": [
+    "/tmp/TestRealResticCapturevolume_and_dumps1593134390/001/srv/app"
+  ],
+  "bytes_added": 2708,
+  "files_new": 3,
+  "bytes_processed": 16,
+  "files_processed": 3,
+  "streams": [
+    {
+      "id": "db",
+      "filename": "db",
+      "bytes": 7,
+      "exit": 0,
+      "duration_ms": 634,
+      "error": null
+    },
+    {
+      "id": "log",
+      "filename": "log",
+      "bytes": 8,
+      "exit": 0,
+      "duration_ms": 627,
+      "error": null
+    }
+  ],
+  "hooks": {
+    "pre": null,
+    "post": null
+  },
+  "stopped_for_backup": false,
+  "retention": {
+    "applied": true,
+    "snapshots_removed": 0,
+    "error": null
+  },
+  "manifest": null,
+  "exit": 0,
+  "error": null,
+  "ballast_version": "00.07.00",
+  "engine": {
+    "name": "restic",
+    "version": "0.20.0"
+  }
+}

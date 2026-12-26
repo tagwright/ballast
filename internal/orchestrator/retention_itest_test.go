@@ -135,10 +135,23 @@ func ended(rec runRecordView, err error) string {
 }
 
 // fromAnEarlierRelease fills the repository with a snapshot a night for the five
-// nights before the first, which do not name their host.
+// nights before the first, which do not name their host. Host a made them, and has
+// the run records.
 func (r *realRepo) fromAnEarlierRelease() {
 	r.t.Helper()
 	r.filled("", night(-4, 0), night(-3, 0), night(-2, 0), night(-1, 0), night(0, 0))
+	r.recorded("a")
+}
+
+// recorded leaves on the host what the last release wrote about the runs that
+// saved the snapshots without a host tag.
+func (r *realRepo) recorded(host string) {
+	r.t.Helper()
+	for _, s := range r.snapshots() {
+		if !slices.ContainsFunc(s.Tags, func(tag string) bool { return strings.HasPrefix(tag, "host_id=") }) {
+			recorded(r.t, r.path("own/"+host), "h_"+strings.Repeat(host, 8), s.ID)
+		}
+	}
 }
 
 // filled makes the repository, with a snapshot for each time. They have the tags
@@ -149,6 +162,12 @@ func (r *realRepo) filled(host string, times ...time.Time) {
 		r.t.Fatal(err)
 	}
 	r.restic("init")
+	r.saved(host, times...)
+}
+
+// saved adds a snapshot for each time, with the tags filled gives them.
+func (r *realRepo) saved(host string, times ...time.Time) {
+	r.t.Helper()
 	args := []string{"backup", "--host", "app", "--tag", "ballast", "--tag", "service=app", "--tag", "fs"}
 	if host != "" {
 		args = append(args, "--tag", "host_id=h_"+strings.Repeat(host, 8))
@@ -492,9 +511,16 @@ func TestRealResticTwoHostsKeepEverySnapshot(t *testing.T) {
 	// The way back that the notification names, once host a is gone.
 	r.restic("tag", "--remove", "host_id=h_aaaaaaaa")
 	r.passes("b", true, nil)
-	// restic keeps the newest of the day, and the oldest of all while the policy
-	// is not full.
-	r.wantSnapshots(2, "after host a's tag was removed")
+	// Its five snapshots can now be of a host that never had a tag, so they stay
+	// until the next run of such a host is overdue. Of its own, restic keeps the
+	// newest of the day, and the oldest of all while the policy is not full.
+	r.wantSnapshots(6, "after host a's tag was removed")
+	if got := ended(r.backupAt("b", time.Now().UTC().Add(37*time.Hour))); got != "f" {
+		t.Errorf("the run after a day and a half ended %s, want f", got)
+	}
+	if left := len(r.notOfHost("b")); left > 1 {
+		t.Errorf("%d of host a's snapshots are left after a day and a half", left)
+	}
 }
 
 // Two hosts whose backups overlap, night after night. The one that ends first
@@ -667,6 +693,7 @@ func TestRealResticSecondHostInTheDaytime(t *testing.T) {
 				nights = append(nights, night(n, 0))
 			}
 			r.filled(map[bool]string{false: "a", true: ""}[tc.upgraded], nights...)
+			r.recorded("a")
 			if got := ended(r.backupAt("a", night(10, 0))); got != "f" {
 				t.Fatalf("a's run ended %s, want f", got)
 			}
@@ -696,6 +723,75 @@ func TestRealResticSecondHostInTheDaytime(t *testing.T) {
 			run("a", tc.a, night(12, 0))
 			if got != tc.want {
 				t.Errorf("b's runs, a's next night, and one more run of each ended %s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// Host a has backed up for nine nights with the last release. At noon host b runs
+// for the first time, before host a has run since its upgrade, or beside a host a
+// that is not upgraded. No snapshot has a host tag then, and b's policy keeps only
+// three. None of a's may go. Once a is gone and overdue, all of them do.
+func TestRealResticSecondHostBeforeTheFirstHasATag(t *testing.T) {
+	const noon = 12 * time.Hour
+	for _, tc := range []struct {
+		name     string
+		at       []time.Duration // b's runs, from night 9
+		upgraded bool            // host a, before night 10
+		want     string          // how b's runs end, then those after nights 10 and 11
+	}{
+		{"once, then the first host has its first run since the upgrade", []time.Duration{noon}, true, "fFF"},
+		{"twice, then the first host has its first run since the upgrade", []time.Duration{noon, noon + time.Hour}, true, "ffFF"},
+		{"once, and the first host stays on the last release", []time.Duration{noon}, false, "fff"},
+		{"twice, and the first host stays on the last release", []time.Duration{noon, noon + time.Hour}, false, "ffff"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRealRepo(t)
+			var nights []time.Time
+			for n := 1; n <= 9; n++ {
+				nights = append(nights, night(n, 0))
+			}
+			r.filled("", nights...)
+			r.recorded("a")
+			before := r.notOfHost("b")
+			var got string
+			run := func(at time.Time) {
+				r.global = "last=3"
+				rec, err := r.backupAt("b", at)
+				got += ended(rec, err)
+				if left := r.notOfHost("b"); !slices.Equal(left, before) {
+					t.Fatalf("b's runs ended %s (%v), and %d of a's %d snapshots are left", got, err, len(left), len(before))
+				}
+			}
+			for _, at := range tc.at {
+				run(night(9, at))
+			}
+			for n := 10; n <= 11; n++ {
+				if tc.upgraded {
+					r.global = "daily=14"
+					rec, _ := r.backupAt("a", night(n, 0))
+					before = append(before, *rec.SnapshotID)
+				} else {
+					r.saved("", night(n, 0))
+					before = r.notOfHost("b")
+					if len(before) != n {
+						t.Fatalf("%d snapshots without a tag, want %d", len(before), n)
+					}
+				}
+				run(night(n, noon))
+			}
+			if got != tc.want {
+				t.Errorf("b's runs ended %s, want %s", got, tc.want)
+			}
+			if tc.upgraded {
+				return // b fails from now on, until a's tag is removed
+			}
+			// The newest one of a is among the last three once more.
+			for n := 12; n <= 13; n++ {
+				want := 13 - n
+				if got := ended(r.backupAt("b", night(n, noon+time.Minute))); got != "f" || len(r.notOfHost("b")) != want {
+					t.Errorf("b's run in night %d, when a was overdue, ended %s, and %d of a's snapshots are left, want f and %d", n, got, len(r.notOfHost("b")), want)
+				}
 			}
 		})
 	}
@@ -736,6 +832,7 @@ func TestRealResticRebuiltHostCleansUp(t *testing.T) {
 				before = append(before, night(1, at))
 			}
 			r.filled(map[bool]string{false: "a", true: ""}[tc.upgraded], before...)
+			r.recorded("a")
 			if got := ended(r.backupAt("a", night(1, tc.old[last]))); got != "f" {
 				t.Fatalf("the old host's run ended %s, want f", got)
 			}
@@ -806,7 +903,11 @@ func TestRealResticFirstRunAfterAnUpgrade(t *testing.T) {
 	}
 	want := []string{old[2].ID, old[3].ID, old[4].ID}
 	for run := 1; run <= 4; run++ {
-		want = append(want[1:], *r.passes("a", true, nil).SnapshotID)
+		rec, err := r.backupAt("a", night(run, 0))
+		if got := ended(rec, err); got != "f" {
+			t.Fatalf("run %d ended %s, want f", run, got)
+		}
+		want = append(want[1:], *rec.SnapshotID)
 		var got []string
 		for _, s := range r.snapshots() {
 			got = append(got, s.ID)

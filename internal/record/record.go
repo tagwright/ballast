@@ -145,6 +145,28 @@ func Marshal(r *Run) ([]byte, error) {
 // so one malformed record cannot wedge the guard; a directory that exists but
 // cannot be listed is a real error, returned to the caller to handle.
 func CountSuccessfulRuns(stateDir, service string) (int, error) {
+	count := 0
+	_, err := readRuns(stateDir, service, func(data []byte) error {
+		// Decode only the exit field: a partially-written or
+		// schema-drifted record should still be classifiable by the one
+		// field this signal depends on, without coupling the count to the
+		// full record shape.
+		var rec struct {
+			Exit int `json:"exit"`
+		}
+		err := json.Unmarshal(data, &rec)
+		if err == nil && rec.Exit == 0 {
+			count++
+		}
+		return err
+	})
+	return count, err
+}
+
+// readRuns hands each run record of service under stateDir to read, and counts
+// those that cannot be read or that read refuses. A service without a folder has
+// none.
+func readRuns(stateDir, service string, read func(data []byte) error) (unread int, err error) {
 	dir := filepath.Join(stateDir, "runs", service)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -153,31 +175,48 @@ func CountSuccessfulRuns(stateDir, service string) (int, error) {
 		}
 		return 0, fmt.Errorf("record: read runs dir %q: %w", dir, err)
 	}
-
-	count := 0
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err == nil {
+			err = read(data)
+		}
 		if err != nil {
-			continue
-		}
-		// Decode only the exit field: a partially-written or
-		// schema-drifted record should still be classifiable by the one
-		// field this signal depends on, without coupling the count to the
-		// full record shape.
-		var rec struct {
-			Exit int `json:"exit"`
-		}
-		if err := json.Unmarshal(data, &rec); err != nil {
-			continue
-		}
-		if rec.Exit == 0 {
-			count++
+			unread++
 		}
 	}
-	return count, nil
+	return unread, nil
+}
+
+// SavedSnapshots lists the snapshots that the host's run records of service under
+// stateDir name. Releases back to 00.05.00 wrote the snapshot into each record. It
+// is the filesystem snapshot of the run, or its last dump when it has none.
+//
+// A record with another host's identity does not count: a state folder that was
+// copied to a second host, and given an identity of its own there, still has the
+// first one's. unread counts the records that say nothing, because they cannot be
+// read or are cut short. A folder that cannot be listed counts as one of them.
+func SavedSnapshots(stateDir, service, hostID string) (ids []string, unread int) {
+	if stateDir == "" {
+		return nil, 0
+	}
+	unread, err := readRuns(stateDir, service, func(data []byte) error {
+		var rec struct {
+			HostID     string `json:"host_id"`
+			SnapshotID string `json:"snapshot_id"`
+		}
+		err := json.Unmarshal(data, &rec)
+		if err == nil && rec.HostID == hostID && rec.SnapshotID != "" {
+			ids = append(ids, rec.SnapshotID)
+		}
+		return err
+	})
+	if err != nil {
+		unread++
+	}
+	return ids, unread
 }
 
 // Write persists r under stateDir/runs/<service>/<run_id>.json and returns the

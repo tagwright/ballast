@@ -160,18 +160,28 @@ precedence between the two.
     backups, and counts a day for each one that is missing. A host may be in use
     until 1.5 times the longest gap has passed since its last backup.
   - After that time its snapshots come under the policy of the host that still
-    runs, and so do those without a host tag. That is how a rebuilt host cleans up. It also happens to a host that is
-    in use but has been off, or has saved nothing, for that long.
+    runs, and so do those without a host tag. That is how a rebuilt host cleans
+    up. It also happens to a host that is in use but has been off, or has saved
+    nothing, for that long.
   - Two hosts that have the same `state_dir`, because it was copied or is shared,
     have one identity, and Ballast does not see them as two.
   - A Ballast container without a volume for `state_dir` has a new identity each
     time it is created. A one-off `ballast backup` in such a container always
     looks like a rebuilt host, so it never deletes old snapshots.
-  - Snapshots from before version 00.07.01 have no host tag. Until another host
-    saves a snapshot with one, retention treats them as this host's own.
-  - Ballast cannot see a host that still runs an earlier version, or that has not
-    run since its upgrade. Another host's policy can delete all of that host's
-    snapshots. So give a second host its own path before its first run.
+  - Snapshots from before version 00.07.01 have no host tag. When no other host may
+    be in use, and the newest of them is in this host's run records in `state_dir`,
+    retention treats them all as this host's own. So a single host cleans up as
+    before from its first run after the upgrade.
+  - When no run record names it, they can be from another host that has not run since
+    its upgrade, or that still runs an earlier version. They are all kept until 1.5
+    times the longest of their last five gaps has passed since the newest one. The
+    log says so, and until when. The same wait applies to a rebuilt host, to a host
+    whose run records are gone, and to snapshots whose tag you removed with
+    `restic tag --remove`. As the policy thins them out, the gaps grow, and the last
+    few can stay for weeks.
+  - A host that still runs an earlier version does not know the tag. No run fails or
+    warns because of it, and its policy still deletes the other host's snapshots.
+    So give a second host its own path before its first run.
 - **A run keeps the snapshot it has just saved.** If the clock was ahead once, an
   older snapshot can have a later time, and the policy then keeps that one and not
   the new one. The run keeps both and passes with a Warning that names the one

@@ -4,7 +4,9 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -207,11 +209,19 @@ type repoEngine struct {
 }
 
 // usedRepo is a repository with one snapshot from before snapshots named their
-// host, so a run always has one it could delete.
+// host, a day old. A run could delete it, when the host has a record of it.
 func usedRepo() *repoEngine {
 	e := &repoEngine{next: time.Date(2025, 12, 31, 0, 0, 0, 0, time.UTC), step: time.Hour}
 	e.add("app", []string{"ballast", "service=app", "fs"}, nil)
 	e.next = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	return e
+}
+
+// leftRepo is usedRepo with that snapshot so old that no host that may still run
+// can have made it, so any run deletes it.
+func leftRepo() *repoEngine {
+	e := usedRepo()
+	e.snaps[0].Time = e.snaps[0].Time.AddDate(0, 0, -7)
 	return e
 }
 
@@ -322,7 +332,7 @@ func TestArgvOfAnUnchangedService(t *testing.T) {
 		dir := t.TempDir()
 		argv := filepath.Join(dir, "argv")
 		script := "#!/bin/sh\ncase \"$1\" in\nbackup) printf '%s\\n' \"$*\" >> '" + argv + "'; cat >/dev/null; echo '{\"message_type\":\"summary\",\"snapshot_id\":\"" + testSnapshotID + "\"}';;\n" +
-			"forget) printf '%s\\n' \"$*\" >> '" + argv + "'; echo '[{\"keep\":[{\"id\":\"" + testSnapshotID + "\"}],\"remove\":[{\"id\":\"0ld1\"},{\"id\":\"0ld2\"}]}]';;\nesac\n"
+			"forget) printf '%s\\n' \"$*\" >> '" + argv + "'; echo '[{\"keep\":[{\"id\":\"" + testSnapshotID + "\",\"time\":\"2026-01-09T00:00:00Z\"}],\"remove\":[{\"id\":\"0ld1\",\"time\":\"2026-01-01T00:00:00Z\"},{\"id\":\"0ld2\",\"time\":\"2026-01-02T00:00:00Z\"}]}]';;\nesac\n"
 		testscript.Write(t, filepath.Join(dir, "restic"), script)
 		spec, d := labeledRun(t, engine.NewRestic(filepath.Join(dir, "restic")), tc.labels)
 		d.Config.Retention = tc.global
@@ -432,7 +442,7 @@ func TestLabelsThatHoldRetention(t *testing.T) {
 		{"a zero", map[string]string{"ballast.retention.daily": "0"}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			eng := usedRepo()
+			eng := leftRepo()
 			spec, d := labeledRun(t, eng, tc.labels)
 			d.StateDir = t.TempDir()
 			notifier, sent := captureNotifier(t)
@@ -479,7 +489,7 @@ func checkOutcome(t *testing.T, sent *captureBackend, texts ...string) {
 // A negative number in the global policy fails the run after its snapshot, as
 // any other value it cannot read does.
 func TestNegativeGlobalPolicyFailsTheRun(t *testing.T) {
-	eng := usedRepo()
+	eng := leftRepo()
 	spec, d := labeledRun(t, eng, nil)
 	d.Config.Retention = "last=3,daily=-1"
 	err := RunBackup(context.Background(), spec, d)
@@ -491,8 +501,8 @@ func TestNegativeGlobalPolicyFailsTheRun(t *testing.T) {
 	}
 }
 
-// hostRun is one backup run of a host, at its time. The host "-" is a snapshot
-// from before snapshots named their host.
+// hostRun is one backup run of a host, at its time. A capital letter is the host
+// on the last release, whose snapshots do not name it.
 type hostRun struct {
 	host string
 	at   time.Duration // since midnight before the first night
@@ -531,26 +541,54 @@ func nightly(t *testing.T, seq string) (runs []hostRun) {
 	return runs
 }
 
+// recorded leaves in stateDir what the last release wrote about a run of the host
+// that saved the snapshot id. The rest is as one of its runs wrote it, with a
+// volume and two dumps, against real restic.
+func recorded(t *testing.T, stateDir, hostID, id string) {
+	t.Helper()
+	rec, err := os.ReadFile("testdata/run-00.07.00.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runID := "01" + strings.ToUpper(id[len(id)-24:])
+	text := strings.NewReplacer("01MARNKTT4CPNY5F7NSGFD5VAD", runID, "h_891a69487289c606", hostID,
+		"d269df31339a3b901f3ec482c0d26c1bbf90282bf75f21d361cd5b260aeba855", id).Replace(string(rec))
+	runs := filepath.Join(stateDir, "runs", "app")
+	if err := errors.Join(os.MkdirAll(runs, 0o755), os.WriteFile(filepath.Join(runs, runID+".json"), []byte(text), 0o644)); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // hostRuns plays runs against one repository and returns how each one ended. The
 // outcomes are f, the old snapshots were deleted by the policy, k, the same but the
 // ones without a host tag were all kept, h, they were all kept and the run passed,
-// and F, they were all kept and the run failed. The repository always has one
-// without a host tag that the policy does not keep. When snapshots of other hosts
+// and F, they were all kept and the run failed. A run of the last release is -, and
+// deletes nothing here. The repository always has one snapshot without a host tag
+// that the policy does not keep, from the host that runs first. When snapshots of other hosts
 // were among those deleted, their letters follow, as in f(a).
 func hostRuns(t *testing.T, runs []hostRun, labels map[string]string) (outcomes []string, last error) {
 	t.Helper()
 	eng := usedRepo()
 	midnight := eng.next
 	eng.step = time.Second
-	for _, run := range runs {
+	states := t.TempDir()
+	for i, run := range runs {
+		host := strings.ToLower(run.host)
+		hostID, stateDir := "h_"+strings.Repeat(host, 8), filepath.Join(states, host)
+		if i == 0 {
+			recorded(t, stateDir, hostID, eng.snaps[0].ID)
+		}
 		eng.next = midnight.Add(run.at)
-		if run.host == "-" {
-			eng.add("app", []string{"ballast", "service=app", "fs"}, nil)
+		if run.host != host {
+			recorded(t, stateDir, hostID, eng.add("app", []string{"ballast", "service=app", "fs"}, nil))
+			for _, id := range slices.Sorted(maps.Keys(labels)) {
+				eng.add("app", []string{"ballast", "service=app", "stream=" + strings.Split(id, ".")[2]}, nil)
+			}
 			outcomes = append(outcomes, "-")
 			continue
 		}
 		spec, d := labeledRun(t, eng, labels)
-		d.HostID, d.Logger = "h_"+strings.Repeat(run.host, 8), slog.New(slog.DiscardHandler)
+		d.HostID, d.StateDir, d.Logger = hostID, stateDir, slog.New(slog.DiscardHandler)
 		eng.deleted = nil
 		last = RunBackup(context.Background(), spec, d)
 		var others []string
@@ -621,7 +659,7 @@ func TestHostsOnOneRepository(t *testing.T) {
 		{"a rebuilt host, twenty hours after", "a1 a2 b2+20h b3+20h b4+20h", "ffhf(a)f(a)"},
 		{"a rebuilt host that is off for three nights", "a1 a2 b3 b7 b8", "ffhhf(a)"},
 		{"a host rebuilt twice", "a1 a2 b3 b4 c5 c6 c7", "ffhf(a)hf(ab)f(ab)"},
-		{"a rebuilt host that ran every hour", "a1 a1+1h a1+2h a1+3h a1+4h a1+5h b1+5h40m b1+6h40m b1+7h40m", "ffffffhf(a)f(a)"},
+		{"a rebuilt host that ran every hour", "a1 a1+1h a1+2h a1+3h a1+4h a1+5h b1+5h40m b1+6h40m b1+7h40m b3", "ffffffhk(a)k(a)f(a)"},
 		{"a rebuilt host that runs every hour, the old one every night", "a1 a2 a3 b3+12h b3+13h b3+20h b4+11h b4+12h b4+13h", "fffhkkkkf(a)"},
 		// a's last snapshot lies between b's, so a policy would delete it.
 		{"a dead host that ran once beside the new one", "a1 b1+9s a2 b3 b4 b5 b6", "fhFFFhh"},
@@ -642,19 +680,30 @@ func TestHostsOnOneRepository(t *testing.T) {
 
 		// The first run with a host tag is the first one after an upgrade. What is
 		// older has none, and is all of the first host's.
-		{"one host, after an upgrade", "-1 -2 -3 a4 a4+1m a5 a6", "---ffff"},
-		{"a second host at noon, after an upgrade", "-1 -2 -3 a4 b4+12h b4+12h30m b4+13h a5 b5+12h a6 b6+12h", "---fhkkFFFF"},
-		{"a second host at noon that runs every hour, two nights after an upgrade", "-1 -2 -3 a4 a5 b5+12h b5+13h b5+14h b5+23h a6 b6+1h a7", "---ffhkkkFFF"},
-		{"two hosts that shared it before the upgrade", "-1 -1+9s -2 -2+9s a3 b3+9s a4 b4+9s a5 b5+9s", "----fhFFFF"},
-		{"a second host beside a weekly one, after an upgrade", "-1 -8 -15 a22 b24 b25 b26 b27 b28 a29 b30", "---fhkkkkFF"},
-		{"a second host beside a weekly one, after two runs with a tag", "-1 -8 a15 a22 b24 b25 b26 b27 b28 a29 b30", "--ffhkkkkFF"},
-		{"a rebuilt host, a day after an upgrade", "-1 -2 -3 a4 b5 b6 b7", "---fhf(a)f(a)"},
-		{"a rebuilt host, two hours after an upgrade", "-1 -2 -3 a4 b4+2h b5 b6 b7", "---fhhf(a)f(a)"},
-		{"a rebuilt host that ran every week, after an upgrade", "-1 -8 -15 a22 b24 b25 b32 b33", "---fhkkf(a)"},
+		{"one host, after an upgrade", "A1 A2 A3 a4 a4+1m a5 a6", "---ffff"},
+		{"a second host at noon, after an upgrade", "A1 A2 A3 a4 b4+12h b4+12h30m b4+13h a5 b5+12h a6 b6+12h", "---fhkkFFFF"},
+		{"a second host at noon that runs every hour, two nights after an upgrade", "A1 A2 A3 a4 a5 b5+12h b5+13h b5+14h b5+23h a6 b6+1h a7", "---ffhkkkFFF"},
+		{"two hosts that shared it before the upgrade", "A1 B1+9s A2 B2+9s a3 b3+9s a4 b4+9s a5 b5+9s", "----hhFFFF"},
+		{"a second host beside a weekly one, after an upgrade", "A1 A8 A15 a22 b24 b25 b26 b27 b28 a29 b30", "---fhkkkkFF"},
+		{"a second host beside a weekly one, after two runs with a tag", "A1 A8 a15 a22 b24 b25 b26 b27 b28 a29 b30", "--ffhkkkkFF"},
+		{"a rebuilt host, a day after an upgrade", "A1 A2 A3 a4 b5 b6 b7", "---fhf(a)f(a)"},
+		{"a rebuilt host, two hours after an upgrade", "A1 A2 A3 a4 b4+2h b5 b6 b7", "---fhhf(a)f(a)"},
+		{"a rebuilt host that ran every week, after an upgrade", "A1 A8 A15 a22 b24 b25 b32 b33", "---fhkkf(a)"},
 
-		// These lose snapshots of a host that is alive.
+		// The first host has not run since its upgrade, or it was not upgraded, so
+		// no snapshot has a host tag when the second one runs.
+		{"a second host that runs before the first has run since the upgrade", "A1 A2 A3 b3+12h a4 b4+12h", "---hhF"},
+		{"a second host that runs twice before the first has run since the upgrade", "A1 A2 A3 b3+12h b3+13h a4 b4+12h", "---hkhF"},
+		{"a second host beside one that stays on the last release", "A1 A2 A3 b3+12h A4 b4+12h A5 b5+12h b5+13h", "---h-k-kk"},
+		{"a second host beside a weekly one that stays on the last release", "A1 A8 A15 b17 b18 b21 A22 b23 b30", "---hkk-kk"},
+		{"two hosts that shared it before the upgrade, and one stays on the last release", "A1 B1+9s A2 B2+9s a3 B3+9s a4 B4+9s a5", "----h-k-k"},
+		{"three hosts, one dead, one on the last release and one new", "c1 A2 A3 A4 b4+12h b4+13h A5 b5+12h", "f---hk(c)-k(c)"},
+		{"a rebuilt host that never ran with a host tag", "A1 A2 A3 b3+12h b4+13h b5+12h", "---hff"},
+		{"a rebuilt host that ran every week and never with a host tag", "A1 A8 A15 b17 b20 b25 b26", "---hkkf"},
+		{"the first host stays on the last release and is given up", "A1 A2 A3 b3+12h A4 b4+12h b5+13h", "---h-kf"},
+
+		// This one loses snapshots of a host that is alive.
 		{"a second host while the first is off for two nights", "a1 a2 a3 b4+12h b4+13h a6", "fffhf(a)F"},
-		{"a second host that runs before the first has run since the upgrade", "-1 -2 -3 b3+12h a4 b4+12h", "---fhF"},
 	} {
 		for _, labels := range []map[string]string{nil, dumps} {
 			t.Run(fmt.Sprintf("%s, %d dumps", tc.name, len(labels)), func(t *testing.T) {
@@ -665,6 +714,183 @@ func TestHostsOnOneRepository(t *testing.T) {
 		}
 	}
 
+}
+
+// A second host runs at any mix of times beside one on the last release, which
+// goes on or is upgraded meanwhile. It deletes no snapshot of that host. Once the
+// first host is overdue, it deletes them.
+func TestSecondHostBesideOneWithoutATag(t *testing.T) {
+	const slots = 7 // of the second host, over two periods of the first
+	for _, tc := range []struct {
+		period time.Duration
+		before int // runs of the first host
+	}{{time.Hour, 8}, {24 * time.Hour, 3}, {7 * 24 * time.Hour, 3}} {
+		for _, first := range []string{"A", "a"} { // from its next run on
+			for mask := 1; mask < 1<<slots; mask++ {
+				var runs []hostRun
+				for n := range tc.before {
+					runs = append(runs, hostRun{"A", time.Duration(n) * tc.period})
+				}
+				last := time.Duration(tc.before-1) * tc.period
+				for slot := range slots {
+					at := last + time.Duration(slot+1)*tc.period/4 + time.Minute
+					if slot == 3 {
+						runs = append(runs, hostRun{first, last + tc.period})
+					}
+					if mask&(1<<slot) != 0 {
+						runs = append(runs, hostRun{"b", at})
+					}
+				}
+				got, _ := hostRuns(t, runs, nil)
+				for i, run := range runs {
+					if run.host == "b" && strings.ContainsAny(got[i], "f?(!") {
+						t.Fatalf("period %v: %v ended %v, and run %d deleted snapshots of the first host", tc.period, runs, got, i+1)
+					}
+				}
+				if first == "a" {
+					continue
+				}
+				got, _ = hostRuns(t, append(runs, hostRun{"b", last + tc.period + tc.period*3/2 + time.Minute}), nil)
+				if end := got[len(got)-1]; end != "f" {
+					t.Fatalf("period %v: %v, and one run of b when the first host is overdue, ended %v, want f for that run", tc.period, runs, got)
+				}
+			}
+		}
+	}
+}
+
+// Snapshots without a host tag are deleted at once when a run record says that the
+// last of them is this host's. Whatever else is in the state folder, they stay
+// until a host that made them would be overdue, the run passes, and the log says
+// why and until when.
+func TestSnapshotsWithoutATagNeedARecord(t *testing.T) {
+	const host, other = "h_0123456789ab", "h_aaaaaaaa"
+	const night, day = 3, 24 * time.Hour // the last run of the last release
+	ulid := func(n int) string { return fmt.Sprintf("01MARNKTT4CPNY5F7NSGFD5V%02d.json", n) }
+	for _, tc := range []struct {
+		name string
+		// state fills the state folder. files and dumps are the snapshots of the
+		// last release, one of each a night.
+		state  func(t *testing.T, dir, runs string, files, dumps []string)
+		own    bool
+		unread int
+	}{
+		{"a record of every run", func(t *testing.T, dir, _ string, files, _ []string) {
+			for _, id := range files {
+				recorded(t, dir, host, id)
+			}
+		}, true, 0},
+		{"a record of the last run alone", func(t *testing.T, dir, _ string, files, _ []string) { recorded(t, dir, host, files[2]) }, true, 0},
+		{"a record that names the dump, because the files failed", func(t *testing.T, dir, _ string, _, dumps []string) { recorded(t, dir, host, dumps[2]) }, true, 0},
+		{"a good record beside one that is cut short", func(t *testing.T, dir, runs string, files, _ []string) {
+			recorded(t, dir, host, files[2])
+			write(t, filepath.Join(runs, ulid(1)), "{\"record\":")
+		}, true, 0},
+
+		{"no folder", func(*testing.T, string, string, []string, []string) {}, false, 0},
+		{"a record of the last run but one", func(t *testing.T, dir, _ string, files, _ []string) { recorded(t, dir, host, files[1]) }, false, 0},
+		{"the records of another host, in a copied folder", func(t *testing.T, dir, _ string, files, _ []string) {
+			for _, id := range files {
+				recorded(t, dir, other, id)
+			}
+		}, false, 0},
+		{"a record that is cut short after the snapshot", func(t *testing.T, dir, runs string, files, _ []string) {
+			recorded(t, dir, host, files[2])
+			all, _ := filepath.Glob(filepath.Join(runs, "*.json"))
+			text, err := os.ReadFile(all[0])
+			end := strings.Index(string(text), files[2]) + len(files[2]) + 2
+			if err := errors.Join(err, os.Truncate(all[0], int64(end))); err != nil || end < 100 {
+				t.Fatal(err, end)
+			}
+		}, false, 1},
+		{"records that are empty, zeros, no object, or name no snapshot", func(t *testing.T, _, runs string, files, _ []string) {
+			for n, text := range []string{"", strings.Repeat("\x00", 900), `["` + files[2] + `"]`, `{"host_id":"` + host + `","snapshot_id":["` + files[2] + `"]}`,
+				`{"host_id":"` + host + `","snapshot_id":null}`, `{"host_id":"` + host + `","snapshot_id":""}`, `{"host_id":"` + host + `","snapshot_id":"` + files[2][:8] + `"}`} {
+				write(t, filepath.Join(runs, ulid(n)), text)
+			}
+		}, false, 4},
+		{"a record that cannot be read", func(t *testing.T, _, runs string, _, _ []string) {
+			if err := errors.Join(os.MkdirAll(runs, 0o755), os.Symlink("gone", filepath.Join(runs, ulid(1)))); err != nil {
+				t.Fatal(err)
+			}
+		}, false, 1},
+		{"a folder that cannot be listed", func(t *testing.T, _, runs string, _, _ []string) { write(t, runs, "") }, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eng := usedRepo()
+			start := eng.next
+			var files, dumps, old []string
+			for n := range night {
+				eng.next = start.Add(time.Duration(n) * day)
+				files = append(files, eng.add("app", []string{"ballast", "service=app", "fs"}, nil))
+				dumps = append(dumps, eng.add("app", []string{"ballast", "service=app", "stream=db"}, nil))
+			}
+			for _, s := range eng.snaps {
+				old = append(old, s.ID)
+			}
+			last := start.Add((night - 1) * day)
+			dir := t.TempDir()
+			tc.state(t, dir, filepath.Join(dir, "runs", "app"), files, dumps)
+
+			// The next night, the last moment at which such a host may still run, and
+			// right after that. The dump of the last night is an hour after midnight.
+			due := last.Add(time.Hour + day*3/2)
+			for _, run := range []struct {
+				at      time.Time
+				deletes bool
+			}{{last.Add(day), tc.own}, {due, tc.own}, {due.Add(time.Second), true}} {
+				eng.next, eng.deleted = run.at, nil
+				spec, d := labeledRun(t, eng, nil)
+				var log bytes.Buffer
+				d.StateDir, d.HostID, d.Logger = dir, host, slog.New(slog.NewJSONHandler(&log, nil))
+				if err := RunBackup(context.Background(), spec, d); err != nil {
+					t.Fatalf("the run at %v failed: %v", run.at, err)
+				}
+				var gone []string
+				for _, id := range old {
+					if slices.Contains(eng.deleted, id) {
+						gone = append(gone, id)
+					}
+				}
+				if want := map[bool][]string{true: old}[run.deletes]; !slices.Equal(gone, want) {
+					t.Errorf("the run at %v deleted %d of the %d snapshots without a tag, want %d", run.at, len(gone), len(old), len(want))
+				}
+				var kept struct {
+					Msg        string
+					Service    string
+					LastBackup string `json:"last_backup"`
+					Until      string
+					Unreadable int `json:"unreadable_run_records"`
+					Snapshots  []string
+				}
+				for _, line := range strings.Split(log.String(), "\n") {
+					if strings.Contains(line, "without a host tag") {
+						if err := json.Unmarshal([]byte(line), &kept); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if run.deletes {
+					if kept.Msg != "" {
+						t.Errorf("the run at %v deleted them and logged %+v", run.at, kept)
+					}
+					continue
+				}
+				if !strings.Contains(kept.Msg, "no run record of the newest one") || kept.Service != "app" || kept.LastBackup != rfc3339(last.Add(time.Hour)) ||
+					kept.Until != rfc3339(due) || kept.Unreadable != tc.unread || !slices.Equal(kept.Snapshots, old) {
+					t.Errorf("the run at %v logged %+v, want the reason, the last backup, %s, the end, %s, %d unreadable records and %v", run.at, kept, rfc3339(last.Add(time.Hour)), rfc3339(due), tc.unread, old)
+				}
+			}
+		})
+	}
+}
+
+// write makes a file with its folder.
+func write(t *testing.T, path, text string) {
+	t.Helper()
+	if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte(text), 0o644)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestNoHostDeletesAnothersSnapshots goes through every way in which up to three
@@ -774,8 +1000,9 @@ func TestAnotherHostIsNamed(t *testing.T) {
 // The list that is decided on is the list that is deleted from. A backup of
 // another host that ends in between is not on it, and it stays.
 func TestOnlyListedSnapshotsAreDeleted(t *testing.T) {
-	eng := usedRepo()
+	eng := leftRepo()
 	eng.add("app", []string{"fs"}, nil)
+	eng.snaps[1].Time = eng.snaps[0].Time
 	want := []string{eng.snaps[0].ID, eng.snaps[1].ID}
 	eng.planned = func() { eng.add("app", []string{"fs", "host_id=h_bbbb2222"}, nil) }
 	spec, d := labeledRun(t, eng, nil)
@@ -801,7 +1028,7 @@ func TestSnapshotListThatCannotBeTrusted(t *testing.T) {
 		{"without this run's dump", func(e *repoEngine) { e.hide = fmt.Sprintf("%064x", 3) }, "is not on it. Another run of the same service may have removed it"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			eng := usedRepo()
+			eng := leftRepo()
 			tc.set(eng)
 			spec, d := labeledRun(t, eng, map[string]string{"ballast.stream.db.command": "dump"})
 			d.StateDir = t.TempDir()
@@ -836,7 +1063,7 @@ func TestOwnSnapshotIsNeverDeleted(t *testing.T) {
 		{"what this service no longer saves", []string{"/before"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			eng := usedRepo()
+			eng := leftRepo()
 			today := eng.next
 			old := eng.add("app", []string{"fs", "host_id=h_0123456789ab"}, nil)
 			eng.next = today.Add(48 * time.Hour)
