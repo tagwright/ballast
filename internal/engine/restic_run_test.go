@@ -225,7 +225,7 @@ func TestRunNoLockKeepsArgv(t *testing.T) {
 // A plan is only what restic said in full. Anything else is an error, and never
 // a plan that is short of some snapshots.
 func TestPlanForgetReadsOnlyAWholeAnswer(t *testing.T) {
-	const whole = `[{"tags":null,"host":"app","paths":["/d"],"keep":[{"time":"2026-01-03T00:00:03Z","paths":["/d"],"hostname":"app","tags":["ballast","fs"],"id":"8c4f","short_id":"8c"}],"remove":[{"time":"2026-01-02T00:00:02Z","id":"b178"}],"reasons":[]},` +
+	const whole = `[{"tags":null,"host":"app","paths":["/d"],"keep":[{"time":"2026-01-03T00:00:03Z","paths":["/d"],"hostname":"app","tags":["ballast","fs"],"id":"8c4f","short_id":"8c","summary":{"files_new":1,"total_bytes_processed":7}}],"remove":[{"time":"2026-01-02T00:00:02Z","id":"b178"}],"reasons":[]},` +
 		`{"host":"app","paths":["/db"],"keep":[{"time":"2026-01-01T00:00:01Z","id":"4ed8"}],"remove":null}]`
 	bin, _ := scriptRestic(t, "echo '"+whole+"'")
 	plan, err := NewRestic(bin).PlanForget(context.Background(), testRepo(), RetentionPolicy{Last: 1})
@@ -235,7 +235,7 @@ func TestPlanForgetReadsOnlyAWholeAnswer(t *testing.T) {
 	day := func(d int) time.Time { return time.Date(2026, 1, d, 0, 0, d, 0, time.UTC) }
 	want := ForgetPlan{
 		Keep: []Snapshot{
-			{ID: "8c4f", Time: day(3), Host: "app", Hostname: "app", Tags: []string{"ballast", "fs"}, Paths: []string{"/d"}},
+			{ID: "8c4f", Time: day(3), Host: "app", Hostname: "app", Tags: []string{"ballast", "fs"}, Paths: []string{"/d"}, Bytes: 7},
 			{ID: "4ed8", Time: day(1)}},
 		Remove: []Snapshot{{ID: "b178", Time: day(2)}},
 	}

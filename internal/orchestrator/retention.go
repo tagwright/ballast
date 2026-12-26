@@ -76,9 +76,15 @@ func defaultRetentionPolicy(spec string) (engine.RetentionPolicy, error) {
 // of another host that may still run. That is each snapshot with that host's tag,
 // and each one with no host tag. Those are from before there was one, so right
 // after an upgrade they are all of the other host's history. That host can have no
-// tag at all yet, when it has not run since its upgrade or was not upgraded. So
-// they stay as well while they look like the backups of a host that may still run,
-// unless this host's run records say that they are its own.
+// tag at all yet, when it has not run since its upgrade or was not upgraded. For
+// these the rule is one sentence:
+//
+// A snapshot without a host tag is this host's own when a run record of this host
+// accounts for it, and any other stays while a host that can have made it may still
+// run.
+//
+// So each one is judged by itself. That this host saved the newest of them says
+// nothing about the rest, since two hosts can save different things, at any time.
 func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine.Repo, d Deps, log *slog.Logger, out *runOutcome) error {
 	policy, err := retentionPolicy(spec.Retention, d.Config.Retention)
 	if err != nil {
@@ -97,10 +103,16 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 
 	var hosts map[string]history // nil without an identity, and then no host is told from another
 	var others []string          // those of them that may still run, this one left out
-	var untaggedRuns history     // of the snapshots without a host tag
+	var nameless history         // of the snapshots that have no host tag and are not own
+	own, unread := map[string]bool{}, 0
 	var now time.Time
 	if d.HostID != "" {
-		hosts, untaggedRuns, now = histories(listed, out.made())
+		// The records are read only when their answer matters.
+		if slices.ContainsFunc(plan.Remove, func(s engine.Snapshot) bool { return SnapshotHost(s) != d.HostID }) {
+			own, unread = accountedFor(d, listed)
+		}
+		notOwn := slices.DeleteFunc(slices.Clone(listed), func(s engine.Snapshot) bool { return own[s.ID] })
+		hosts, nameless, now = histories(notOwn, out.made())
 		for _, id := range slices.Sorted(maps.Keys(hosts)) {
 			if id != d.HostID && hosts[id].mayRun(now) {
 				others = append(others, id)
@@ -120,18 +132,6 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 		return nil
 	}
 
-	noTag := "" // why the snapshots without a host tag stay
-	var noTagAttrs []any
-	if len(others) > 0 {
-		noTag = "they can be from another host that may still run"
-		noTagAttrs = []any{"hosts", others}
-	} else if d.HostID != "" && untaggedRuns.mayRun(now) {
-		if own, unread := savedLastUntagged(d, spec.Service, listed); !own {
-			noTag = "this host has no run record of the newest one, so they can be from another host that may still run"
-			noTagAttrs = []any{"last_backup", rfc3339(untaggedRuns.last), "until", rfc3339(untaggedRuns.overdue()), "unreadable_run_records", unread}
-		}
-	}
-
 	var ids, untagged []string
 	spared := map[string][]string{}
 	for _, s := range plan.Remove {
@@ -143,7 +143,7 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 			out.overtaken = append(out.overtaken, why)
 		case slices.Contains(others, host):
 			spared[host] = append(spared[host], s.ID)
-		case host == "" && noTag != "":
+		case d.HostID != "" && host == "" && !own[s.ID] && (len(others) > 0 || nameless.mayRun(now)):
 			untagged = append(untagged, s.ID)
 		default:
 			ids = append(ids, s.ID)
@@ -153,7 +153,13 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 		log.Info("orchestrator: old snapshots of another host kept, because that host may still run", "service", spec.Service, "host", host, "last_backup", rfc3339(hosts[host].last), "snapshots", kept)
 	}
 	if len(untagged) > 0 {
-		log.Info("orchestrator: old snapshots without a host tag kept, because "+noTag, append(noTagAttrs, "service", spec.Service, "snapshots", untagged)...)
+		attrs := []any{"service", spec.Service, "snapshots", untagged, "unreadable_run_records", unread}
+		if len(others) > 0 {
+			attrs = append(attrs, "hosts", others)
+		} else {
+			attrs = append(attrs, "last_backup", rfc3339(nameless.last), "until", rfc3339(nameless.overdue()))
+		}
+		log.Info("orchestrator: old snapshots without a host tag kept, because no run record of this host accounts for them, and a host that can have saved them may still run", attrs...)
 	}
 	if len(ids) > 0 {
 		err = d.Engine.DeleteSnapshots(ctx, repo, ids...)
@@ -180,25 +186,56 @@ func SnapshotHost(s engine.Snapshot) string {
 	return ""
 }
 
-// savedLastUntagged reports whether this host's last run before snapshots named
-// their host is the last such run in the repository, by its own run records. Then
-// the snapshots without a host tag are taken for this host's. A run record names
-// one snapshot of its run, so only those of the same kind are compared with it.
-//
-// Only a record that can be read and that names this host speaks for that. unread
-// counts the others that could not be read.
-func savedLastUntagged(d Deps, service string, listed []engine.Snapshot) (own bool, unread int) {
-	saved, unread := record.SavedSnapshots(d.StateDir, service, d.HostID)
+// accountedFor returns the ids of the snapshots without a host tag that the run
+// records of this host account for, and how many records could not be read.
+func accountedFor(d Deps, listed []engine.Snapshot) (own map[string]bool, unread int) {
+	own = map[string]bool{}
 	untagged := slices.DeleteFunc(slices.Clone(listed), func(s engine.Snapshot) bool { return SnapshotHost(s) != "" })
-	var last engine.Snapshot // the newest one with a record
-	for _, s := range untagged {
-		if slices.Contains(saved, s.ID) && s.Time.After(last.Time) {
-			last = s
+	_, services := engine.SavedFor(untagged, "") // several of this host's can share the repository
+	for _, service := range services {
+		runs, n := record.RunsOf(d.StateDir, service, d.HostID)
+		unread += n
+		for _, run := range runs {
+			for _, id := range savedBy(run, untagged) {
+				own[id] = true
+			}
 		}
 	}
-	return last.ID != "" && !slices.ContainsFunc(untagged, func(s engine.Snapshot) bool {
-		return s.Kind() == last.Kind() && s.Time.After(last.Time)
-	}), unread
+	return own, unread
+}
+
+// savedBy lists those of the snapshots without a host tag that a run record
+// accounts for. It names one by its id: the files, or the last dump of a run that
+// saved no files. Of any other dump it has the stream, the size and the time of the
+// run. The one snapshot that fits all three is that dump. When two do, neither
+// counts.
+func savedBy(run record.Run, untagged []engine.Snapshot) []string {
+	var ids []string
+	if run.SnapshotID != nil && slices.ContainsFunc(untagged, func(s engine.Snapshot) bool { return s.ID == *run.SnapshotID }) {
+		ids = append(ids, *run.SnapshotID)
+	}
+	dumps := slices.DeleteFunc(slices.Clone(run.Streams), func(s record.Stream) bool { return s.Exit != 0 || s.Error != nil })
+	if len(run.Paths) == 0 && len(dumps) > 0 {
+		dumps = dumps[:len(dumps)-1] // the one with the id
+	}
+	start, startErr := time.Parse(time.RFC3339, run.StartedAt)
+	end, endErr := time.Parse(time.RFC3339, run.FinishedAt)
+	if startErr != nil || endErr != nil {
+		return ids
+	}
+	end = end.Add(time.Second) // a record leaves out the fraction
+	for _, dump := range dumps {
+		var fits []string
+		for _, s := range untagged {
+			if !s.Time.Before(start) && s.Time.Before(end) && s.Host == run.Service && s.Kind() == "stream="+dump.ID && s.Bytes == dump.Bytes {
+				fits = append(fits, s.ID)
+			}
+		}
+		if len(fits) == 1 {
+			ids = append(ids, fits[0])
+		}
+	}
+	return ids
 }
 
 // history is what the snapshots of one host in the repository say about when it
@@ -215,14 +252,14 @@ type history struct {
 // host that backs up on weekdays.
 const latestGaps = 5
 
-// histories reads the runs of each host from the snapshots in the repository.
-// Those of this run are left out, and now is when it saved the last of them.
+// histories reads the runs of each host from the snapshots in the repository, those
+// left out that this host saved before there was a host tag. Those of this run are
+// left out too, and now is when it saved the last of them.
 //
-// Snapshots without a host tag, from before there was one, are no host's runs, and
-// untagged is what they say together. But the first host with a tag most likely
-// made them, so its history.every looks at the times between them too. Without
-// that, a host that runs once a week would pass for a nightly one until it has two
-// runs with a tag.
+// Snapshots without a host tag are no host's runs, and untagged is what they say
+// together. But the first host with a tag most likely made them, so its
+// history.every looks at the times between them too. Without that, a host that runs
+// once a week would pass for a nightly one until it has two runs with a tag.
 func histories(listed []engine.Snapshot, made []string) (hosts map[string]history, untagged history, now time.Time) {
 	kinds := map[[2]string][]time.Time{}
 	for _, s := range listed {

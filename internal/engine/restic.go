@@ -426,6 +426,9 @@ type resticSnapshot struct {
 	Hostname string    `json:"hostname"`
 	Tags     []string  `json:"tags"`
 	Paths    []string  `json:"paths"`
+	Summary  struct {
+		TotalBytesProcessed uint64 `json:"total_bytes_processed"`
+	} `json:"summary"`
 }
 
 func (r *Restic) Snapshots(ctx context.Context, repo Repo) ([]Snapshot, error) {
@@ -454,6 +457,7 @@ func toSnapshots(raw []resticSnapshot) []Snapshot {
 			Hostname: s.Hostname,
 			Tags:     s.Tags,
 			Paths:    s.Paths,
+			Bytes:    s.Summary.TotalBytesProcessed,
 		})
 	}
 	return snapshots

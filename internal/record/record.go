@@ -190,33 +190,29 @@ func readRuns(stateDir, service string, read func(data []byte) error) (unread in
 	return unread, nil
 }
 
-// SavedSnapshots lists the snapshots that the host's run records of service under
-// stateDir name. Releases back to 00.05.00 wrote the snapshot into each record. It
-// is the filesystem snapshot of the run, or its last dump when it has none.
+// RunsOf returns the host's run records of service under stateDir. Releases back to
+// 00.05.00 wrote them.
 //
 // A record with another host's identity does not count: a state folder that was
 // copied to a second host, and given an identity of its own there, still has the
 // first one's. unread counts the records that say nothing, because they cannot be
 // read or are cut short. A folder that cannot be listed counts as one of them.
-func SavedSnapshots(stateDir, service, hostID string) (ids []string, unread int) {
-	if stateDir == "" {
+func RunsOf(stateDir, service, hostID string) (runs []Run, unread int) {
+	if stateDir == "" || safename.Name(service) != nil {
 		return nil, 0
 	}
 	unread, err := readRuns(stateDir, service, func(data []byte) error {
-		var rec struct {
-			HostID     string `json:"host_id"`
-			SnapshotID string `json:"snapshot_id"`
-		}
-		err := json.Unmarshal(data, &rec)
-		if err == nil && rec.HostID == hostID && rec.SnapshotID != "" {
-			ids = append(ids, rec.SnapshotID)
+		var run Run
+		err := json.Unmarshal(data, &run)
+		if err == nil && run.HostID == hostID {
+			runs = append(runs, run)
 		}
 		return err
 	})
 	if err != nil {
 		unread++
 	}
-	return ids, unread
+	return runs, unread
 }
 
 // Write persists r under stateDir/runs/<service>/<run_id>.json and returns the

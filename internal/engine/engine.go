@@ -215,6 +215,7 @@ type Snapshot struct {
 	Tags     []string
 	Paths    []string
 	Hostname string
+	Bytes    uint64 // that the backup read, 0 when the engine does not say
 }
 
 // Kind returns the tag that says what the snapshot holds: "fs" for the files of

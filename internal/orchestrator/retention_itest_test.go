@@ -144,12 +144,12 @@ func (r *realRepo) fromAnEarlierRelease() {
 }
 
 // recorded leaves on the host what the last release wrote about the runs that
-// saved the snapshots without a host tag.
+// saved the files without a host tag, and the dumps recorded has a record of.
 func (r *realRepo) recorded(host string) {
 	r.t.Helper()
 	for _, s := range r.snapshots() {
-		if !slices.ContainsFunc(s.Tags, func(tag string) bool { return strings.HasPrefix(tag, "host_id=") }) {
-			recorded(r.t, r.path("own/"+host), "h_"+strings.Repeat(host, 8), s.ID)
+		if slices.Contains(s.Tags, "fs") && !slices.ContainsFunc(s.Tags, func(tag string) bool { return strings.HasPrefix(tag, "host_id=") }) {
+			recorded(r.t, r.path("own/"+host), "h_"+strings.Repeat(host, 8), s.ID, s.Time)
 		}
 	}
 }
@@ -175,6 +175,13 @@ func (r *realRepo) saved(host string, times ...time.Time) {
 	for _, at := range times {
 		r.restic(append(args, "--time", at.Format(time.DateTime), r.path("srv/app"))...)
 	}
+}
+
+// dumped adds a dump of a stream without a host tag, as the last release made it.
+func (r *realRepo) dumped(stream, text string, at time.Time) {
+	r.t.Helper()
+	r.resticReading(text, "backup", "--host", "app", "--tag", "ballast", "--tag", "service=app", "--tag", "stream="+stream,
+		"--time", at.Format(time.DateTime), "--stdin", "--stdin-filename", stream)
 }
 
 // ofHosts lists the snapshots that name their host, as its letter and the time.
@@ -274,7 +281,13 @@ func (r *realRepo) passes(host string, applied bool, dumps map[string]string) ru
 // restic runs the restic binary itself on the repository.
 func (r *realRepo) restic(args ...string) string {
 	r.t.Helper()
+	return r.resticReading("", args...)
+}
+
+func (r *realRepo) resticReading(stdin string, args ...string) string {
+	r.t.Helper()
 	cmd := exec.Command("restic", args...)
+	cmd.Stdin = strings.NewReader(stdin)
 	cmd.Env = append(os.Environ(), "RESTIC_REPOSITORY="+r.path("repos/app"), "RESTIC_PASSWORD="+retentionItestPassword)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -289,6 +302,10 @@ type realSnapshot struct {
 	Time  time.Time
 	Paths []string
 	Tags  []string
+
+	Summary struct {
+		Size uint64 `json:"total_bytes_processed"`
+	}
 }
 
 // snapshots lists the repository as restic itself reports it, oldest first.
@@ -885,6 +902,53 @@ func TestRealResticClockWasAhead(t *testing.T) {
 			}
 			if !slices.Equal(left, tc.left) {
 				t.Errorf("%v snapshots were left after each run, want %v", left, tc.left)
+			}
+		})
+	}
+}
+
+// Host a backs up its files and two dumps every midnight. Host b stays on the last
+// release and saves one dump into the same repository, every morning or right after
+// that of a. When a is upgraded, its policy thins out a's own snapshots at once, the
+// dumps by the size that restic gives them. None of b's may go.
+func TestRealResticOldHostThatSavesOnlyADump(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		b    time.Duration // since midnight
+	}{{"in the morning", 9 * time.Hour}, {"during the other host's run", 3 * time.Second}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRealRepo(t)
+			r.global = "last=3"
+			const nights = 6
+			var midnights []time.Time
+			for n := 1; n <= nights; n++ {
+				midnights = append(midnights, night(n, 0))
+			}
+			r.filled("", midnights...)
+			r.recorded("a")
+			for _, at := range midnights {
+				r.dumped("db", "7 bytes", at.Add(time.Second))
+				r.dumped("log", "8 bytes.", at.Add(2*time.Second))
+				r.dumped("db", "a dump of b", at.Add(tc.b))
+			}
+			rec, err := r.backupAt("a", night(nights+1, 0))
+			if got := ended(rec, err); got != "f" {
+				t.Fatalf("a's first run after its upgrade ended %s (%v), want f", got, err)
+			}
+			got := map[string]int{}
+			for _, s := range r.snapshots() {
+				kind := strings.Join(s.Tags, " ")
+				if s.Summary.Size == uint64(len("a dump of b")) {
+					kind = "b"
+				}
+				got[kind]++
+			}
+			// Of the dumps called db, restic's newest three are two nights of a and b's,
+			// or the other way round. The rest of a's go.
+			want := map[string]int{"ballast service=app fs": 2, "ballast service=app fs host_id=h_aaaaaaaa": 1,
+				"ballast service=app stream=db": 1, "ballast service=app stream=log": 3, "b": nights}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("left are %v, want %v", got, want)
 			}
 		})
 	}

@@ -155,12 +155,13 @@ the name are an error that lists them.
   - A second host that runs twice before the first one runs again looks the same
     as a rebuilt host, so its second run passes and applies retention. It still
     deletes no snapshot that can be from a host that may be in use, and the log
-    names the ones it kept. Those are the ones with that host's tag, and every one
-    without a host tag. Ballast looks at the last five gaps between that host's
-    backups, and counts a day for each one that is missing. A host may be in use
-    until 1.5 times the longest gap has passed since its last backup.
+    names the ones it kept. Those are the ones with that host's tag, and those
+    without a host tag that are not known to be this host's. Ballast looks at the
+    last five gaps between that host's backups, and counts a day for each one that
+    is missing. A host may be in use until 1.5 times the longest gap has passed
+    since its last backup.
   - After that time its snapshots come under the policy of the host that still
-    runs, and so do those without a host tag. That is how a rebuilt host cleans
+    runs, and so do all those without a host tag. That is how a rebuilt host cleans
     up. It also happens to a host that is in use but has been off, or has saved
     nothing, for that long.
   - Two hosts that have the same `state_dir`, because it was copied or is shared,
@@ -168,17 +169,18 @@ the name are an error that lists them.
   - A Ballast container without a volume for `state_dir` has a new identity each
     time it is created. A one-off `ballast backup` in such a container always
     looks like a rebuilt host, so it never deletes old snapshots.
-  - Snapshots from before version 00.07.01 have no host tag. When no other host may
-    be in use, and the newest of them is in this host's run records in `state_dir`,
-    retention treats them all as this host's own. So a single host cleans up as
-    before from its first run after the upgrade.
-  - When no run record names it, they can be from another host that has not run since
-    its upgrade, or that still runs an earlier version. They are all kept until 1.5
-    times the longest of their last five gaps has passed since the newest one. The
-    log says so, and until when. The same wait applies to a rebuilt host, to a host
-    whose run records are gone, and to snapshots whose tag you removed with
-    `restic tag --remove`. As the policy thins them out, the gaps grow, and the last
-    few can stay for weeks.
+  - Snapshots from before version 00.07.01 have no host tag. Ballast takes one for
+    this host's own when a run record of this host in `state_dir` accounts for it,
+    by its ID or as the dump of that stream, size and time. Retention applies to
+    those at once. So a single host cleans up as before from its first run after the
+    upgrade.
+  - Any other one can be from another host that has not run since its upgrade, or
+    that still runs an earlier version. These are kept until 1.5 times the longest
+    of their last five gaps has passed since the newest one. The log says so, and
+    until when. The same wait applies to a rebuilt host, to a host whose run records
+    are gone, to the snapshot of a run that was killed or could not read every file,
+    and to snapshots whose tag you removed with `restic tag --remove`. As the policy
+    thins them out, the gaps grow, and the last few can stay for weeks.
   - A host that still runs an earlier version does not know the tag. No run fails or
     warns because of it, and its policy still deletes the other host's snapshots.
     So give a second host its own path before its first run.
