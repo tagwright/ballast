@@ -71,6 +71,14 @@ the name are an error that lists them. When the one that asks for a backup is st
 and one that runs has the name and other `ballast.*` labels but no `ballast.enable`,
 as after a typo in it, they use the stopped one and warn on stderr.
 
+A container that stops is not backed up until it runs again, and no alert says so.
+That also holds for one that crashed, so its last changes are not saved. A restart of
+Ballast changes this. When the daemon starts, it takes in stopped containers too, and
+backs them up on schedule. There are two ways to tell that a service was dropped:
+
+- The daemon logs `daemon: service unregistered` with the name of the service.
+- `ballast snapshots <service>` shows when it was last backed up.
+
 ## Table
 
 | Label | Type | Default | Description |
