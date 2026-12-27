@@ -1525,9 +1525,6 @@ func TestOneHostCleansUpAsBefore(t *testing.T) {
 				for upgrade := range 6 {
 					for _, odd := range []string{"", oddFails, oddPartial, oddKilled, oddNoState} {
 						runs := upgrade + 6
-						if odd != "" && odd != oddFails { // until the snapshots without a record have gone
-							runs = upgrade + int(max(6*every, 2*day)/every)
-						}
 						for _, at := range []int{upgrade - 3, upgrade - 1, upgrade} { // the run that goes wrong
 							if at < 0 || (odd == "" || odd == oddNoState) && at != upgrade {
 								continue
@@ -1537,8 +1534,8 @@ func TestOneHostCleansUpAsBefore(t *testing.T) {
 								if odd != "" {
 									host.odd = map[int]string{at: odd}
 								}
-								if odd != "" && odd != oddFails { // the last run comes a week later
-									host.awayBefore, host.away = runs-1, 7*day
+								if odd != "" && odd != oddFails { // the last run comes eight days later
+									host.awayBefore, host.away = runs-1, 8*day
 								}
 								c := simCase{last, []simHost{host}}
 								if second > 0 {
@@ -1594,8 +1591,8 @@ func TestRebuiltHostCleansUpInTheEnd(t *testing.T) {
 						for _, last := range []int{1, 3} {
 							old := simHost{id: "a", files: kind.files, dump: kind.dump, every: every, runs: 5, upgrade: upgrade, odd: odd}
 							fresh := old
-							fresh.id, fresh.first, fresh.runs, fresh.upgrade, fresh.odd = "b", 4*every+off, 4+int(max(8*every, 3*day)/every), 0, nil
-							fresh.awayBefore, fresh.away = fresh.runs-2, 7*day // until the old one has been silent for long enough
+							fresh.id, fresh.first, fresh.runs, fresh.upgrade, fresh.odd = "b", 4*every+off, 12, 0, nil
+							fresh.awayBefore, fresh.away = fresh.runs-2, 8*day // until the old one has been silent for long enough
 							cases = append(cases, simCase{last, []simHost{old, fresh}})
 						}
 					}
@@ -1625,54 +1622,60 @@ func TestNoHostDeletesAnothersSnapshots(t *testing.T) {
 		orders = append(orders, hosts)
 	}
 	n := len(orders)
-	for i := range 2 * n * n * n {
-		apart := []time.Duration{24 * time.Hour, 8 * 24 * time.Hour}[i%2] // two nights in a row
-		i /= 2
-		var runs []hostRun
-		var nights []int
-		for night, order := range []string{orders[i/n/n], orders[i/n%n], orders[i%n]} {
-			for k, host := range order {
-				runs = append(runs, hostRun{string(host), time.Duration(night)*apart + time.Duration(k)*time.Second})
-				nights = append(nights, night)
-			}
-		}
-		got, _ := hostRuns(t, runs, nil)
-		for i, run := range runs {
-			var own []int // this host's runs before this one
-			other := -1   // the last run of any other
-			ran := map[string]int{}
-			for j, r := range runs[:i] {
-				if r.host == run.host {
-					own = append(own, j)
-				} else {
-					other = j
-					ran[r.host] = nights[j]
+	const parts = 8
+	for part := range parts {
+		t.Run(strconv.Itoa(part), func(t *testing.T) {
+			t.Parallel()
+			for i := part; i < 2*n*n*n; i += parts {
+				apart := []time.Duration{24 * time.Hour, 8 * 24 * time.Hour}[i%2] // two nights in a row
+				i := i / 2
+				var runs []hostRun
+				var nights []int
+				for night, order := range []string{orders[i/n/n], orders[i/n%n], orders[i%n]} {
+					for k, host := range order {
+						runs = append(runs, hostRun{string(host), time.Duration(night)*apart + time.Duration(k)*time.Second})
+						nights = append(nights, night)
+					}
+				}
+				got, _ := hostRuns(t, runs, nil)
+				for i, run := range runs {
+					var own []int // this host's runs before this one
+					other := -1   // the last run of any other
+					ran := map[string]int{}
+					for j, r := range runs[:i] {
+						if r.host == run.host {
+							own = append(own, j)
+						} else {
+							other = j
+							ran[r.host] = nights[j]
+						}
+					}
+					gone := ""
+					for _, host := range slices.Sorted(maps.Keys(ran)) {
+						if time.Duration(nights[i]-ran[host])*apart > 9*24*time.Hour {
+							gone += host
+						}
+					}
+					want := "f"
+					switch {
+					case other < 0:
+					case len(own) == 0:
+						want = "h"
+					case other > own[max(0, len(own)-2)]:
+						want = "F"
+					case len(own) == 1 && nights[other] == nights[own[0]]:
+						want = "h"
+					case gone != "":
+						want = "f(" + gone + ")"
+					case run.host != runs[0].host:
+						want = "k" // the oldest snapshot has no tag, and is not its own
+					}
+					if got[i] != want {
+						t.Errorf("%v ended %v, want %s for run %d", runs, got, want, i+1)
+					}
 				}
 			}
-			gone := ""
-			for _, host := range slices.Sorted(maps.Keys(ran)) {
-				if time.Duration(nights[i]-ran[host])*apart > 9*24*time.Hour {
-					gone += host
-				}
-			}
-			want := "f"
-			switch {
-			case other < 0:
-			case len(own) == 0:
-				want = "h"
-			case other > own[max(0, len(own)-2)]:
-				want = "F"
-			case len(own) == 1 && nights[other] == nights[own[0]]:
-				want = "h"
-			case gone != "":
-				want = "f(" + gone + ")"
-			case run.host != runs[0].host:
-				want = "k" // the oldest snapshot has no tag, and is not its own
-			}
-			if got[i] != want {
-				t.Errorf("%v ended %v, want %s for run %d", runs, got, want, i+1)
-			}
-		}
+		})
 	}
 }
 
