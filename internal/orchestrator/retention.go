@@ -324,10 +324,16 @@ func histories(listed []engine.Snapshot, made []string) (hosts map[string]histor
 	return hosts, untagged, now
 }
 
-// overdue is when a host with this history has missed a run: one and a half times
-// h.every after its last. So the old identity of a rebuilt host is given up on soon
-// after its next run was due.
-func (h history) overdue() time.Time { return h.last.Add(h.every * 3 / 2) }
+// mayBeOff is how much longer than usual a host may be silent before ballast gives up
+// on it. Too long costs the space of some old snapshots. Too short deletes those of a
+// host that is only off for some days. A week also reaches the next run of a weekly
+// host that has a single snapshot, for which h.every is a day.
+const mayBeOff = 7 * 24 * time.Hour
+
+// overdue is when a host with this history is given up on: h.every after its last
+// run, and then mayBeOff or half of h.every more, whichever is longer. So the old
+// identity of a rebuilt host is given up on too.
+func (h history) overdue() time.Time { return h.last.Add(h.every + max(mayBeOff, h.every/2)) }
 
 // mayRun reports whether the host may still be backing up here at now.
 func (h history) mayRun(now time.Time) bool { return !now.After(h.overdue()) }

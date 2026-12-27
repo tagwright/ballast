@@ -35,9 +35,10 @@ the second night on the runs of both fail, until you give one of them its own pa
    the old ones for lost, and refuses to start a new repository.
 3. In the old repository, remove the tag of the host that left, with
    `restic tag --remove host_id=<id>`. The alerts name the ID. The other host then
-   cleans up again.
+   cleans up again, first its own snapshots and about a week later those.
 
-A host that was rebuilt gets one Warning, or two, and is back to normal after that.
+A host that was rebuilt gets one Warning, or two, and is back to normal after that. It
+cleans up the old host's snapshots about a week later.
 [LABELS.md](docs/LABELS.md#notes) has all the cases.
 
 ### New alerts on the first day
@@ -99,8 +100,8 @@ those about labels, mounts and schedules.
   otherwise waits up to 2 minutes.
 - Every new snapshot has one more tag, `host_id=<id>`.
 - Snapshots from before the upgrade whose run was killed, or could not read every file,
-  can stay longer than the policy says, usually for a day and a half after the last one.
-  The log says until when.
+  can stay longer than the policy says, usually for eight days after the last one. The
+  log says until when.
 
 ### What a script can trip over
 

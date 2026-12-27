@@ -160,12 +160,14 @@ as after a typo in it, they use the stopped one and warn on stderr.
     names the ones it kept. Those are the ones with that host's tag, and those
     without a host tag that are not known to be this host's. Ballast looks at the
     last five gaps between that host's backups, and counts a day for each one that
-    is missing. A host may be in use until 1.5 times the longest gap has passed
-    since its last backup.
+    is missing. A host may be in use until the longest gap and seven more days
+    have passed since its last backup, or 1.5 times that gap when it is longer than
+    two weeks. For a host that backs up every night that is eight days.
   - After that time its snapshots come under the policy of the host that still
     runs, and so do all those without a host tag. That is how a rebuilt host cleans
     up. It also happens to a host that is in use but has been off, or has saved
-    nothing, for that long.
+    nothing, for that long, and to one that backs up once a month and has only one
+    snapshot.
   - Two hosts that have the same `state_dir`, because it was copied or is shared,
     have one identity, and Ballast does not see them as two.
   - A Ballast container without a volume for `state_dir` has a new identity each
@@ -180,9 +182,9 @@ as after a typo in it, they use the stopped one and warn on stderr.
     can have saved a dump of the same stream and size during such a run. When this
     host's own dump is gone, Ballast takes the other one for its own.
   - Any other one can be from another host that has not run since its upgrade, or
-    that still runs an earlier version. These are kept until 1.5 times the longest
-    of their last five gaps has passed since the newest one. The log says so, and
-    until when. Ballast cannot see how many hosts they are from and counts them as
+    that still runs an earlier version. These are kept for as long after the newest
+    one as another host's, by the longest of their own last five gaps. The log says
+    so, and until when. Ballast cannot see how many hosts they are from and counts them as
     one. So it can delete those of a host that is in use but backs up less often
     than the gaps say. The same wait applies to a rebuilt host, to a host
     whose run records are gone, to the snapshot of a run that was killed or could

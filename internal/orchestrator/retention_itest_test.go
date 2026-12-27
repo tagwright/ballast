@@ -529,14 +529,14 @@ func TestRealResticTwoHostsKeepEverySnapshot(t *testing.T) {
 	r.restic("tag", "--remove", "host_id=h_aaaaaaaa")
 	r.passes("b", true, nil)
 	// Its five snapshots can now be of a host that never had a tag, so they stay
-	// until the next run of such a host is overdue. Of its own, restic keeps the
+	// until such a host has been silent for eight days. Of its own, restic keeps the
 	// newest of the day, and the oldest of all while the policy is not full.
 	r.wantSnapshots(6, "after host a's tag was removed")
-	if got := ended(r.backupAt("b", time.Now().UTC().Add(37*time.Hour))); got != "f" {
-		t.Errorf("the run after a day and a half ended %s, want f", got)
+	if got := ended(r.backupAt("b", time.Now().UTC().Add(193*time.Hour))); got != "f" {
+		t.Errorf("the run after eight days ended %s, want f", got)
 	}
 	if left := len(r.notOfHost("b")); left > 1 {
-		t.Errorf("%d of host a's snapshots are left after a day and a half", left)
+		t.Errorf("%d of host a's snapshots are left after eight days", left)
 	}
 }
 
@@ -642,8 +642,8 @@ func TestRealResticRebuiltHost(t *testing.T) {
 		first time.Time
 		want  string
 	}{
-		{"a day after", night(3, 0), "hff"},
-		{"two hours after", night(2, 2*time.Hour), "hhf"},
+		{"a day after", night(3, 0), "hffff"},
+		{"two hours after", night(2, 2*time.Hour), "hhfff"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRealRepo(t)
@@ -655,9 +655,15 @@ func TestRealResticRebuiltHost(t *testing.T) {
 			}
 			r.wantSnapshots(1, "before the host was rebuilt")
 			var got string
-			for _, at := range []time.Time{tc.first, night(4, 0), night(5, 0)} {
+			for _, at := range []time.Time{tc.first, night(4, 0), night(5, 0), night(9, 0), night(11, 0)} {
 				got += ended(r.backupAt("b", at))
-				if want := map[bool]int{true: 1, false: 1 + len(got)}[strings.HasSuffix(got, "f")]; len(r.snapshots()) != want {
+				want := 1 // its own newest, and the old host's until that one has been silent for eight days
+				if !strings.HasSuffix(got, "f") {
+					want = 1 + len(got)
+				} else if at.Before(night(10, 0)) {
+					want = 2
+				}
+				if len(r.snapshots()) != want {
 					t.Errorf("%d snapshots after the runs that ended %s, want %d", len(r.snapshots()), got, want)
 				}
 			}
@@ -804,8 +810,8 @@ func TestRealResticSecondHostBeforeTheFirstHasATag(t *testing.T) {
 				return // b fails from now on, until a's tag is removed
 			}
 			// The newest one of a is among the last three once more.
-			for n := 12; n <= 13; n++ {
-				want := 13 - n
+			for n := 19; n <= 20; n++ {
+				want := 20 - n
 				if got := ended(r.backupAt("b", night(n, noon+time.Minute))); got != "f" || len(r.notOfHost("b")) != want {
 					t.Errorf("b's run in night %d, when a was overdue, ended %s, and %d of a's snapshots are left, want f and %d", n, got, len(r.notOfHost("b")), want)
 				}
@@ -815,7 +821,7 @@ func TestRealResticSecondHostBeforeTheFirstHasATag(t *testing.T) {
 }
 
 // The policy applies to the snapshots of a host that was rebuilt, once the old
-// host has missed a run, and to those that name no host from then on too. The new
+// host has been silent for a week longer than usual, and to those that name no host from then on too. The new
 // one warns no more than it did without that wait.
 func TestRealResticRebuiltHostCleansUp(t *testing.T) {
 	hours := func(from, to int) (at []time.Duration) {
@@ -831,14 +837,14 @@ func TestRealResticRebuiltHostCleansUp(t *testing.T) {
 		want         string
 		left         []int // of the old host's snapshots, after each run of the new one
 	}{
-		{"every hour, rebuilt in 40 minutes", "hourly=6", hours(0, 7), []time.Duration{460 * time.Minute, 520 * time.Minute, 580 * time.Minute, 42 * time.Hour, 43 * time.Hour, 44 * time.Hour},
-			false, "hfffff", []int{6, 4, 4, 4, 1, 0}}, // few are left after the second run, so they stay for a day and a half
-		{"every night, rebuilt at noon", "daily=3", []time.Duration{0, 24 * time.Hour, 48 * time.Hour, 72 * time.Hour}, []time.Duration{84 * time.Hour, 96 * time.Hour, 120 * time.Hour, 144 * time.Hour, 168 * time.Hour},
-			false, "hffff", []int{3, 3, 0, 0, 0}},
-		{"every night, upgraded before its last, rebuilt at noon", "daily=3", []time.Duration{0, 24 * time.Hour, 48 * time.Hour, 72 * time.Hour}, []time.Duration{84 * time.Hour, 96 * time.Hour, 120 * time.Hour, 144 * time.Hour, 168 * time.Hour},
-			true, "hffff", []int{3, 3, 0, 0, 0}},
-		{"every night before, every hour since noon", "daily=3", []time.Duration{0, 24 * time.Hour, 48 * time.Hour, 72 * time.Hour}, []time.Duration{84 * time.Hour, 85 * time.Hour, 107 * time.Hour, 109 * time.Hour, 121 * time.Hour, 145 * time.Hour},
-			false, "hfffff", []int{3, 3, 3, 1, 0, 0}},
+		{"every hour, rebuilt in 40 minutes", "hourly=6", hours(0, 7), []time.Duration{460 * time.Minute, 520 * time.Minute, 580 * time.Minute, 175 * time.Hour, 177 * time.Hour, 197 * time.Hour, 199 * time.Hour},
+			false, "hffffff", []int{6, 6, 6, 6, 1, 1, 0}}, // one is left after 177 hours, and a day counts for it
+		{"every night, rebuilt at noon", "daily=3", []time.Duration{0, 24 * time.Hour, 48 * time.Hour, 72 * time.Hour}, []time.Duration{84 * time.Hour, 96 * time.Hour, 240 * time.Hour, 265 * time.Hour, 288 * time.Hour},
+			false, "hffff", []int{3, 3, 3, 0, 0}},
+		{"every night, upgraded before its last, rebuilt at noon", "daily=3", []time.Duration{0, 24 * time.Hour, 48 * time.Hour, 72 * time.Hour}, []time.Duration{84 * time.Hour, 96 * time.Hour, 240 * time.Hour, 265 * time.Hour, 288 * time.Hour},
+			true, "hffff", []int{3, 3, 3, 0, 0}},
+		{"every night before, every hour since noon", "daily=3", []time.Duration{0, 24 * time.Hour, 48 * time.Hour, 72 * time.Hour}, []time.Duration{84 * time.Hour, 85 * time.Hour, 107 * time.Hour, 265 * time.Hour, 289 * time.Hour, 313 * time.Hour},
+			false, "hfffff", []int{3, 3, 3, 0, 0, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRealRepo(t)
