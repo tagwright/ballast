@@ -747,6 +747,7 @@ func TestHostsOnOneRepository(t *testing.T) {
 
 		{"a second host while the first is off for two nights", "a1 a2 a3 b4+12h b4+13h a6", "fffhkF"},
 		{"a second host while the first is off for a week", "a1 a2 a3 b10+12h b10+13h a11", "fffhkF"},
+		{"a rebuilt host that ran once a month", "a1 a31 a61 b63 b64 b105 b107", "fffhkkf(a)"},
 		// This one loses snapshots of a host that is alive.
 		{"a second host while the first is off for nine nights", "a1 a2 a3 b12+12h b12+13h a13", "fffhf(a)F"},
 	} {
