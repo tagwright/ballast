@@ -1020,8 +1020,8 @@ type simHost struct {
 	every       time.Duration
 	runs        int
 	upgrade     int            // the number of its first run on this release
-	awayBefore  int            // the run it was away before, and all later ones come so much later
-	away        time.Duration
+	awayBefore  int            // the number of the run it was away before
+	away        time.Duration  // how much later that run and all after it come
 	odd         map[int]string // what goes wrong in a run, by its number
 }
 
