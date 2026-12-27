@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -34,8 +35,12 @@ func BuildNotifier(cfg *config.Config, resolver secret.Resolver) (*courier.Beaco
 		if err != nil {
 			return nil, fmt.Errorf("daemon: notification channel %d (%s): %w", i, c.Type, err)
 		}
+		kind := c.Type
+		if kind == "pushover" {
+			kind = shortPushover
+		}
 		channels = append(channels, courier.ChannelConfig{
-			Type:     c.Type,
+			Type:     kind,
 			MinLevel: level,
 			Settings: c.Settings,
 		})
@@ -83,6 +88,38 @@ const notifyDrain = 10 * time.Second
 // can be longer than that.
 const maxNotifyBody = 1500
 
+// maxPushover is Pushover's own limit, in characters. The line that says the text
+// was cut counts.
+const maxPushover = 1024
+
+const cutLine = "... (cut short, the log has the rest)"
+
+// shortPushover is the type of a pushover channel that keeps to maxPushover. Every
+// alert goes through it, those of a backup too, which do not come from notify, and
+// the other channels get the longer text.
+const shortPushover = "ballast-pushover"
+
+func init() {
+	courier.RegisterBackend(shortPushover, func(settings map[string]string, resolve courier.SecretResolver) (courier.Backend, error) {
+		to, err := courier.New(courier.Config{Channels: []courier.ChannelConfig{{Type: "pushover", Settings: settings}}}, resolve)
+		if err != nil {
+			return nil, errors.Unwrap(err) // without the number of the channel, which is not the one in the config
+		}
+		return pushover{to}, nil
+	})
+}
+
+type pushover struct{ to *courier.Beacon }
+
+func (p pushover) Name() string { return "pushover" }
+
+func (p pushover) Send(ctx context.Context, n courier.Notification) error {
+	if text := []rune(n.Body); len(text) > maxPushover {
+		n.Body = string(text[:maxPushover-len(cutLine)]) + cutLine
+	}
+	return p.to.Notify(ctx, n)
+}
+
 // sender is what notify needs: the notifier itself, which delivers before it
 // returns, or the outbox in front of it, which does not.
 type sender interface {
@@ -98,7 +135,7 @@ func notify(log *slog.Logger, to sender, level courier.Level, title, body string
 	}
 	body = engine.HideURLCredentials(body)
 	if len(body) > maxNotifyBody {
-		body = strings.ToValidUTF8(body[:maxNotifyBody], "") + "... (cut short, the log has the rest)"
+		body = strings.ToValidUTF8(body[:maxNotifyBody], "") + cutLine
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
 	defer cancel()

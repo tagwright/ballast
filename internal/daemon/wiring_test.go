@@ -4,8 +4,13 @@
 package daemon
 
 import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/tagwright/courier"
 
@@ -179,5 +184,76 @@ func TestBuildNotifier_RejectsBadChannelLevel(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "notification channel") {
 		t.Fatalf("BuildNotifier error does not identify the offending channel: %v", err)
+	}
+}
+
+// TestPushoverGetsNoMoreThanItTakes sends an alert of the daemon and one of a backup
+// to two channels. A message to Pushover has 1,024 characters at most, whatever their
+// size in bytes, and the line that says it was cut counts. The other channel gets what
+// it always got: 1,500 bytes and that line, or all of a backup's alert.
+func TestPushoverGetsNoMoreThanItTakes(t *testing.T) {
+	const cut = "... (cut short, the log has the rest)"
+	var pushover, ntfy string
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/pushover" {
+			pushover = r.FormValue("message")
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		ntfy = string(body)
+	}))
+	defer server.Close()
+	b, err := BuildNotifier(&config.Config{Notifications: []config.ChannelConfig{
+		{Type: "pushover", Settings: map[string]string{"endpoint": server.URL + "/pushover", "token_secret": "token", "user_secret": "user"}},
+		{Type: "ntfy", Settings: map[string]string{"server": server.URL, "topic": "ntfy"}},
+	}}, func(name string) (string, error) { return name, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	send := map[string]func(string){
+		"the daemon": func(body string) { notify(discardLog(), b, courier.LevelError, "title", body) },
+		"a backup": func(body string) {
+			if err := b.Notify(context.Background(), courier.Notification{Title: "title", Body: body, Level: courier.LevelError}); err != nil {
+				t.Error(err)
+			}
+		},
+	}
+	for from, send := range send {
+		for _, char := range []string{"a", "\u00e4", "\u6f22", "\U0001f40b"} {
+			for _, n := range []int{1, 375, 376, 987, 988, 1023, 1024, 1025, 1500, 1501, 5000} {
+				body := strings.Repeat(char, n)
+				pushover, ntfy = "", ""
+				send(body)
+
+				rest := body
+				if from == "the daemon" && len(body) > 1500 {
+					rest = strings.Repeat(char, 1500/len(char)) + cut
+				}
+				if ntfy != rest {
+					t.Errorf("%s, %d of %q: ntfy got %d bytes, want %d", from, n, char, len(ntfy), len(rest))
+				}
+				if utf8.RuneCountInString(rest) > 1024 {
+					rest = strings.Repeat(char, 1024-len(cut)) + cut
+				}
+				if pushover != rest {
+					t.Errorf("%s, %d of %q: pushover got %d characters, want %d", from, n, char, utf8.RuneCountInString(pushover), utf8.RuneCountInString(rest))
+				}
+			}
+		}
+	}
+}
+
+// TestBuildNotifier_PushoverWithoutASecret: a channel that lacks a setting stops the
+// start, and the error names the channel by its place in the config.
+func TestBuildNotifier_PushoverWithoutASecret(t *testing.T) {
+	_, err := BuildNotifier(&config.Config{Notifications: []config.ChannelConfig{
+		{Type: "log"}, {Type: "pushover", Settings: map[string]string{"token_secret": "token"}},
+	}}, secret.FileEnvResolver(t.TempDir()))
+	if err == nil || !strings.Contains(err.Error(), "channel 1") || strings.Contains(err.Error(), "channel 0") || !strings.Contains(err.Error(), "user_secret") {
+		t.Errorf("BuildNotifier = %v, want an error about user_secret of channel 1", err)
 	}
 }
