@@ -173,9 +173,13 @@ backs them up on schedule. There are two ways to tell that a service was dropped
     two weeks. For a host that backs up every night that is eight days.
   - After that time its snapshots come under the policy of the host that still
     runs, and so do all those without a host tag. That is how a rebuilt host cleans
-    up. It also happens to a host that is in use but has been off, or has saved
-    nothing, for that long, and to one that backs up once a month and has only one
-    snapshot.
+    up. It also happens to these hosts, though they are in use:
+    - One that has been off, or has saved nothing, for that long.
+    - One that backs up less often than every eight days, such as every 10 or 14
+      days or once a month, and whose snapshots do not show it. Either it has only
+      one, or its latest ones are all from a burst of runs by hand.
+    - Any host, when its clock or that of the host that still runs is wrong by
+      more than that time.
   - Two hosts that have the same `state_dir`, because it was copied or is shared,
     have one identity, and Ballast does not see them as two.
   - A Ballast container without a volume for `state_dir` has a new identity each

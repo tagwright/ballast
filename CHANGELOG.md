@@ -25,9 +25,10 @@ does now. Ballast uses the time to start a container it had stopped and to let r
 remove its lock. Docker's default of 10 seconds cuts that short.
 
 **If two hosts share a repository**, upgrade both on the same day. A host on an earlier
-release still deletes the other one's snapshots. Once both are upgraded, and as long as
-both keep to their schedules, neither deletes a snapshot the other has saved since. From
-the second night on the runs of both fail, until you give one of them its own path:
+release still deletes the other one's snapshots. Once both are upgraded, neither deletes
+a snapshot the other has saved since, as long as both back up at least once a week and
+their clocks are right. From the second night on the runs of both fail, until you give
+one of them its own path:
 
 1. Change the destination's `url` on that host, for example to `/repos/host-b`.
 2. On the same host, move `runs/<service>` out of `state_dir` for each service that
