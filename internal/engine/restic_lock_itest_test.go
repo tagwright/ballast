@@ -97,12 +97,14 @@ func (l *lockRepo) locks() []string {
 	return ids
 }
 
-// waitForLock returns once some process has put a lock in the repository.
+// waitForLock returns once some process has put a lock in the repository. restic
+// writes the lock under a temporary name first, and a process that is killed before
+// it has renamed the file leaves no lock. A lock's own name is its ID, 64 characters.
 func (l *lockRepo) waitForLock() {
 	l.t.Helper()
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
-		if entries, _ := os.ReadDir(filepath.Join(l.dir, "locks")); len(entries) > 0 {
+		if locks, _ := filepath.Glob(filepath.Join(l.dir, "locks", strings.Repeat("?", 64))); len(locks) > 0 {
 			return
 		}
 		time.Sleep(2 * time.Millisecond)

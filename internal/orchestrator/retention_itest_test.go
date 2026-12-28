@@ -567,13 +567,14 @@ func TestRealResticOverlappingBackupsKeepEverySnapshot(t *testing.T) {
 				held, listed, overlapped := r.path(fmt.Sprint("held", n)), r.path(fmt.Sprint("listed", n)), r.path(fmt.Sprint("overlapped", n))
 
 				// a's backup stands still, with its lock, until b has its list of
-				// snapshots. It is slow, so it cannot end before it is stopped.
+				// snapshots. It is slow, so it cannot end before it is stopped. The
+				// lock is there once a file has its name, an ID of 64 characters.
 				r.script("a", night(n, tc.at), `[ "$1" = backup ] || exec restic "$@"
 shift
 restic backup --time "$at" --limit-upload 400 "$@" &
 pid=$!
 wait_for() { i=0; until ls $1 >/dev/null 2>&1 || [ $i -ge 600 ]; do sleep 0.05; i=$((i+1)); done; }
-wait_for '`+r.path("repos/app/locks")+`/*'
+wait_for '`+r.path("repos/app/locks/"+strings.Repeat("?", 64))+`'
 kill -STOP $pid
 touch '`+held+`'
 wait_for '`+listed+`'

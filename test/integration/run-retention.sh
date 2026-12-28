@@ -300,7 +300,8 @@ wait_until() {
 locks() {
   docker run --rm --name ballast-itest-retention-locks -v "$REPOS":/repos:ro --entrypoint sh "$IMAGE" -c "ls /repos/$SVC/locks"
 }
-lock_held() { [ -n "$(locks)" ]; }
+# A lock has its ID for a name. Before that, restic writes it under a temporary one.
+lock_held() { grep -qxE '[0-9a-f]{64}' <<<"$(locks)"; }
 listing_waits() { # restic runs with the wait that ballast gives it for a lock
   local processes
   processes="$(docker exec "$LISTER" ps -o args)" && grep -q -- '--retry-lock' <<<"$processes"

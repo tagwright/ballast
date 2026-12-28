@@ -262,7 +262,9 @@ func lock(t *testing.T, repo *engine.Repo) {
 	}
 	t.Cleanup(func() { _ = stdin.Close(); _ = holder.Wait() })
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(20 * time.Millisecond) {
-		if locks, _ := os.ReadDir(filepath.Join(repo.URL, "locks")); len(locks) > 0 {
+		// The name of a lock is its ID, 64 characters. A longer one is a lock that
+		// restic is still writing.
+		if locks, _ := filepath.Glob(filepath.Join(repo.URL, "locks", strings.Repeat("?", 64))); len(locks) > 0 {
 			return
 		}
 		if time.Now().After(deadline) {
