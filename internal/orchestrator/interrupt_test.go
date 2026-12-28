@@ -647,7 +647,7 @@ func TestNotificationTellsOfAFailedPostHook(t *testing.T) {
 		{name: "no exec.pre", post: fails, noPre: true, level: courier.LevelWarning, title: "Backup OK, exec.post failed: app", ends: exit3},
 		{name: "with other warnings", post: fails, stop: true, held: true, level: courier.LevelWarning,
 			title: "Backup OK, container not running, exec.post failed, no old snapshots deleted: app", ends: exit3 + leftBehind + " No old snapshots were deleted. A label is wrong."},
-		{name: "the backup fails", post: fails, fails: true, level: courier.LevelError, title: "Backup FAILED: app", ends: "disk full." + exit3 + leftBehind},
+		{name: "the backup fails", post: fails, fails: true, level: courier.LevelError, title: "Backup FAILED: app", ends: "failed after 0s." + exit3 + leftBehind + " The backup's error: filesystem backup: disk full"},
 		{name: "the backup fails, and it works", fails: true, level: courier.LevelError, title: "Backup FAILED: app", ends: "disk full"},
 		{name: "notifications are off", post: fails, mute: true},
 	} {

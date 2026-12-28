@@ -412,10 +412,11 @@ func reportOutcome(ctx context.Context, d Deps, spec *discovery.BackupSpec, out 
 		if ok {
 			n.Title = title + ": " + spec.Service
 			n.Level = courier.LevelWarning
+			n.Body += " " + strings.Join(warnings, " ")
 		} else {
-			n.Body += "."
+			// The error goes last, since a channel cuts the end of a long text.
+			n.Body = fmt.Sprintf("Backup for %s failed after %s. %s The backup's error: %v", spec.Service, elapsed.Round(time.Second), strings.Join(warnings, " "), runErr)
 		}
-		n.Body += " " + strings.Join(warnings, " ")
 	}
 
 	if !spec.NotifySuppress {

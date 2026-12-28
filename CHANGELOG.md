@@ -96,7 +96,8 @@ at most. An alert that was cut says so, and the log has the rest.
   go on in the container.
 - When `exec.post` fails or never ends, the run still passes, and the notification is a
   Warning titled "Backup OK, exec.post failed". It was a plain "Backup OK". The service
-  may still be in the state `exec.pre` left it in, such as a maintenance mode.
+  may still be in the state `exec.pre` left it in, such as a maintenance mode. When the
+  backup failed too, its alert says all that before the error.
 - Containers made by `docker compose run` are never backed up.
 - When a running and a stopped container have the same service name, the running one is
   backed up.
