@@ -6,6 +6,7 @@
 package check
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -19,10 +20,12 @@ import (
 	"regexp"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/tagwright/ballast/internal/engine"
+	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
 
 // realRepo makes a repository with one snapshot of files random files of mb
@@ -65,10 +68,10 @@ func repoFiles(t *testing.T, repo engine.Repo, pattern string) []string {
 	return found
 }
 
-// flip changes one byte in the middle of the largest pack of repo.
-func flip(t *testing.T, repo engine.Repo) {
+// flip changes one byte in the middle of the largest pack of repo, and returns
+// that pack.
+func flip(t *testing.T, repo engine.Repo) (largest string) {
 	t.Helper()
-	var largest string
 	var data []byte
 	for _, pack := range repoFiles(t, repo, "data/*/*") {
 		if body, err := os.ReadFile(pack); err != nil {
@@ -81,6 +84,7 @@ func flip(t *testing.T, repo engine.Repo) {
 	if err := errors.Join(os.Chmod(largest, 0o644), os.WriteFile(largest, data, 0o644)); err != nil {
 		t.Fatal(err)
 	}
+	return largest
 }
 
 // serve puts repo behind restic's REST protocol, for a backend that can fail. Once
@@ -273,33 +277,82 @@ func lock(t *testing.T, repo *engine.Repo) {
 	}
 }
 
+// cancelOn is a restic that calls cancel as soon as it has printed a line that
+// matches word, and otherwise is the real one. told says whether it has, once the
+// check is over.
+func cancelOn(t *testing.T, word *regexp.Regexp, cancel func()) (eng readDataEngine, told func() bool) {
+	t.Helper()
+	dir := t.TempDir()
+	bin, said := filepath.Join(dir, "restic"), filepath.Join(dir, "said")
+	// The exec leaves restic the process that gets the signal. Both copies end with
+	// it, and the engine reads until they do.
+	testscript.Write(t, bin, `#!/bin/sh
+mkfifo "$0.$$.out" "$0.$$.err"
+tee -a '`+said+`' <"$0.$$.out" &
+tee -a '`+said+`' <"$0.$$.err" >&2 &
+exec restic "$@" >"$0.$$.out" 2>"$0.$$.err"
+`)
+	if err := syscall.Mkfifo(said, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lines, err := os.OpenFile(said, os.O_RDWR, 0) // also to write, so that it does not end between two commands
+	if err != nil {
+		t.Fatal(err)
+	}
+	heard, done := false, make(chan struct{})
+	go func() {
+		defer close(done)
+		for scan := bufio.NewScanner(lines); scan.Scan(); {
+			if !heard && word.MatchString(scan.Text()) {
+				heard = true
+				cancel()
+			}
+		}
+	}()
+	return readDataEngine{engine.NewRestic(bin), true}, func() bool {
+		_ = lines.Close()
+		<-done
+		return heard
+	}
+}
+
 // TestRealResticCheckCutOff cancels a check that reads all data at one moment
-// after the other. A repository with nothing wrong is never a fail, however the
-// cancel comes out of restic. One with a wrong byte is a fail from the moment
+// after the other: before it starts, and as soon as restic has said each of the
+// things it says on its way. A repository with nothing wrong is never a fail, however
+// the cancel comes out of restic. One with a wrong byte is a fail from the moment
 // restic has named it, also when the check did not get to its end.
+//
+// How much restic still does after a cancel is chance, so any of those checks can get
+// to its end. One more check of each repository cannot, because one pack never comes.
 func TestRealResticCheckCutOff(t *testing.T) {
 	named := regexp.MustCompile(`(?s)pack [0-9a-f]{64} contains .*signal terminated received`)
+	const allData, damage = "^read all data", "^pack [0-9a-f]{64} contains "
 	for _, damaged := range []bool{false, true} {
 		repo := realRepo(t, 6, 40)
+		wrong := ""
+		words := []string{"", "^create exclusive lock", "^load indexes", "^check all packs", "^check snapshots, trees and blobs", allData}
 		if damaged {
-			flip(t, repo)
+			wrong = flip(t, repo)
+			words = append(words, damage)
 		}
 		eng := readDataEngine{engine.NewRestic(""), true}
-		start := time.Now()
 		if err := eng.Check(context.Background(), repo, true); (err == nil) == damaged {
 			t.Fatalf("damaged: %v, and the check ends with %v", damaged, err)
 		}
-		whole := time.Since(start)
 
-		const moments = 40
 		results := map[string]int{}
 		cutOffFails := 0
-		for i := range moments {
+		cutOff := func(repo engine.Repo, word string) string {
 			ctx, cancel := context.WithCancel(context.Background())
-			timer := time.AfterFunc(whole*time.Duration(i)/moments, cancel)
+			defer cancel()
+			if word == "" {
+				cancel()
+			}
+			eng, told := cancelOn(t, regexp.MustCompile(word), cancel)
 			c := Run(ctx, eng, repo, Params{Spec: testSpec(), HostID: "h_3f9c1a2b7e8d4c5f"})
-			timer.Stop()
-			cancel()
+			if !told() && word != "" {
+				t.Errorf("damaged: %v, restic never said %q, so nothing cancelled the check", damaged, word)
+			}
 			valid(t, "real cut off", c)
 			var code, reason string
 			if c.Reason != nil {
@@ -308,15 +361,47 @@ func TestRealResticCheckCutOff(t *testing.T) {
 			results[c.Result+" "+code]++
 			found := named.MatchString(reason)
 			switch {
-			case c.Result == "fail" && !damaged, c.Result == "pass" && damaged, c.Result == "inconclusive" && (found || code != "cancelled"):
-				t.Errorf("damaged: %v, cancelled after %v: %s %s: %s", damaged, whole*time.Duration(i)/moments, c.Result, code, reason)
+			case c.Result == "fail" && !damaged, c.Result == "pass" && damaged, c.Result == "inconclusive" && (found || code != "cancelled"),
+				c.Result != "fail" && word == damage:
+				t.Errorf("damaged: %v, cancelled at %q: %s %s: %s", damaged, word, c.Result, code, reason)
 			case c.Result == "inconclusive" && !strings.HasPrefix(reason, "the check was cancelled before it finished: "):
 				t.Errorf("the reason does not open with the cause: %s", reason)
 			case c.Result == "fail" && found:
 				cutOffFails++
 			}
+			return c.Result
 		}
-		t.Logf("damaged: %v, a whole check takes %v, results %v, cut off after the damage was named %d times", damaged, whole, results, cutOffFails)
+		const moments = 40
+		for i := range moments {
+			cutOff(repo, words[i%len(words)])
+		}
+
+		// The pack that never comes is a large one, so it has files in it and is not
+		// read before restic reads all data.
+		var never string
+		for _, pack := range repoFiles(t, repo, "data/*/*") {
+			if info, err := os.Stat(pack); err != nil {
+				t.Fatal(err)
+			} else if pack != wrong && info.Size() > 1<<20 {
+				never = "data/" + filepath.Base(pack)
+			}
+		}
+		over := make(chan struct{})
+		behind := repo
+		serve(t, &behind, 200, func(_, path string) bool {
+			if path == never {
+				<-over
+			}
+			return false
+		})
+		before := cutOffFails
+		result := cutOff(behind, words[len(words)-1])
+		close(over)
+		if want := map[bool]string{false: "inconclusive", true: "fail"}[damaged]; result != want || damaged && cutOffFails == before {
+			t.Errorf("damaged: %v, a check that cannot get to its end is %s, want %s and restic's word that it was cut off", damaged, result, want)
+		}
+
+		t.Logf("damaged: %v, results %v, cut off after the damage was named %d times", damaged, results, cutOffFails)
 		if results["inconclusive cancelled"] == 0 || damaged && cutOffFails == 0 {
 			t.Errorf("damaged: %v, results %v, %d fails of a check that was cut off: the cancel never came at the moment this is about", damaged, results, cutOffFails)
 		}
