@@ -239,6 +239,15 @@ echo "PASS: daemon check completed with no error (integrity OK)"
 # Stop the daemon before touching the repo directly, so its own periodic
 # prune/check can't race the explicit check --read-data run below (restic
 # takes an exclusive lock for prune; a concurrent check would fail on it).
+# With a stop and not a kill: a prune can be running, and a killed restic
+# leaves its lock behind.
+docker stop -t 120 "$DAEMON" >/dev/null
+CODE="$(docker inspect -f '{{.State.ExitCode}}' "$DAEMON")"
+if [ "$CODE" != 0 ]; then
+  echo "FAIL: the daemon exited $CODE after docker stop, want 0" >&2
+  docker logs "$DAEMON" 2>&1 | tail -40 >&2
+  exit 1
+fi
 docker rm -f "$DAEMON" >/dev/null 2>&1 || true
 
 # --- repo still valid after prune: snapshot count unchanged -----------------
