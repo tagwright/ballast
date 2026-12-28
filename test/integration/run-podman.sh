@@ -79,6 +79,7 @@ SOCK_VOL=ballast-itest-podman-sock
 VOLUMES_VOL=ballast-itest-podman-volumes
 SVC=ballast-itest-svc
 DATA_VOL=ballast-itest-data
+STATE=ballast-itest-podman-state
 DAEMON=ballast-itest-daemon-podman
 IMAGE=ballast:itest
 CFG="$HARNESS_DIR/podman.itest.yml"
@@ -92,8 +93,12 @@ podman_host() {
   docker exec "$PODMAN_HOST" podman "$@"
 }
 
+# The commands and the daemons share one state volume, as in a real setup, where the
+# commands run in the daemon's container. With a state of its own, the daemon would be
+# another host to this repository, and its first backup would have another title.
 ballast_podman() {
   docker run --rm \
+    -v "$STATE":/var/lib/ballast \
     -v "$SOCK_VOL":/run/podman-host \
     -v "$VOLUMES_VOL":/var/lib/containers/storage/volumes:ro \
     -v "$REPOS":/repos \
@@ -115,7 +120,7 @@ cleanup() {
   docker exec "$PODMAN_HOST" podman rm -f "$SVC" >/dev/null 2>&1 || true
   docker exec "$PODMAN_HOST" podman volume rm "$DATA_VOL" >/dev/null 2>&1 || true
   docker rm -f "$PODMAN_HOST" >/dev/null 2>&1 || true
-  docker volume rm "$SOCK_VOL" "$VOLUMES_VOL" >/dev/null 2>&1 || true
+  docker volume rm "$SOCK_VOL" "$VOLUMES_VOL" "$STATE" >/dev/null 2>&1 || true
   rm -rf "${REPOS:?}"/* "${RESTORE:?}"/* 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -138,7 +143,7 @@ docker build -f "$REPO_ROOT/Dockerfile" -t "$IMAGE" "$REPO_ROOT"
 
 log "standing up nested Podman ($PODMAN_HOST) with its own compat API socket"
 docker rm -f "$PODMAN_HOST" >/dev/null 2>&1 || true
-docker volume rm "$SOCK_VOL" "$VOLUMES_VOL" >/dev/null 2>&1 || true
+docker volume rm "$SOCK_VOL" "$VOLUMES_VOL" "$STATE" >/dev/null 2>&1 || true
 docker volume create "$SOCK_VOL" >/dev/null
 docker volume create "$VOLUMES_VOL" >/dev/null
 
@@ -238,6 +243,7 @@ podman_host rm -f "$SVC" >/dev/null 2>&1 || true
 
 docker rm -f "$DAEMON" >/dev/null 2>&1 || true
 docker run -d --name "$DAEMON" \
+  -v "$STATE":/var/lib/ballast \
   -v "$SOCK_VOL":/run/podman-host \
   -v "$VOLUMES_VOL":/var/lib/containers/storage/volumes:ro \
   -v "$REPOS":/repos \
@@ -271,6 +277,13 @@ if [ "$FOUND" -ne 1 ]; then
   echo "FAIL: daemon never backed up a container discovered via a live Podman start event" >&2
   exit 1
 fi
+# A daemon that loses the event stream, or cannot use the event, lists the containers
+# instead. The backup alone does not show that the start event came through.
+MISSED="$(docker logs "$DAEMON" 2>&1 | grep -E 'daemon: (watch error|inspect container after start event)' || true)"
+if [ -n "$MISSED" ]; then
+  echo "FAIL: the daemon did not find the container by its start event alone: $MISSED" >&2
+  exit 1
+fi
 echo "PASS: daemon discovered and backed up a container via a real Podman socket event"
 
 # --- regression check: EventDestroy via Podman's "remove" (not "die") ------
@@ -294,6 +307,7 @@ sleep 1
 podman_host stop -t 2 "$SVC" >/dev/null 2>&1 || true
 
 docker run -d --name "$DAEMON" \
+  -v "$STATE":/var/lib/ballast \
   -v "$SOCK_VOL":/run/podman-host \
   -v "$VOLUMES_VOL":/var/lib/containers/storage/volumes:ro \
   -v "$REPOS":/repos \

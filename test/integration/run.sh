@@ -36,6 +36,7 @@ done
 
 SVC=ballast-itest-svc
 VOL=ballast-itest-data
+STATE=ballast-itest-state
 DAEMON=ballast-itest-daemon
 IMAGE=ballast:itest
 CFG="$HARNESS_DIR/ballast.itest.yml"
@@ -53,7 +54,7 @@ cleanup() {
   log "cleanup"
   docker rm -f "$DAEMON" >/dev/null 2>&1 || true
   docker rm -f "$SVC" >/dev/null 2>&1 || true
-  docker volume rm "$VOL" >/dev/null 2>&1 || true
+  docker volume rm "$VOL" "$STATE" >/dev/null 2>&1 || true
   rm -rf "${REPOS:?}"/* "${RESTORE:?}"/* 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -102,7 +103,7 @@ echo "PASS: every license text is in the image"
 
 log "creating $SVC with canary data in $VOL"
 docker rm -f "$SVC" >/dev/null 2>&1 || true
-docker volume rm "$VOL" >/dev/null 2>&1 || true
+docker volume rm "$VOL" "$STATE" >/dev/null 2>&1 || true
 docker run -d --name "$SVC" \
   -v "$VOL":/data \
   --label ballast.enable=true \
@@ -113,8 +114,12 @@ sleep 1
 ORIGINAL_CANARY="$(docker exec "$SVC" cat /data/canary.txt)"
 echo "canary: $ORIGINAL_CANARY"
 
+# The commands and the daemon share one state volume, as in a real setup, where the
+# commands run in the daemon's container. With a state of its own, the daemon would be
+# another host to this repository, and its first backup would have another title.
 ballast() {
   docker run --rm \
+    -v "$STATE":/var/lib/ballast \
     -v /var/run/docker.sock:/var/run/docker.sock:ro \
     -v "$VOLUMES_ROOT":"$VOLUMES_ROOT":ro \
     -v "$REPOS":/repos \
@@ -170,6 +175,7 @@ log "daemon smoke test: ballast daemon with BALLAST_SCHEDULE=@every 1m"
 docker rm -f "$DAEMON" >/dev/null 2>&1 || true
 docker run -d --name "$DAEMON" \
   -e BALLAST_SCHEDULE="@every 1m" \
+  -v "$STATE":/var/lib/ballast \
   -v /var/run/docker.sock:/var/run/docker.sock:ro \
   -v "$VOLUMES_ROOT":"$VOLUMES_ROOT":ro \
   -v "$REPOS":/repos \
@@ -178,15 +184,21 @@ docker run -d --name "$DAEMON" \
   "$IMAGE" daemon --config /etc/ballast/ballast.yml
 
 echo "waiting up to 90s for the daemon's first scheduled backup..."
+FOUND=0
 for i in $(seq 1 45); do
   if docker logs "$DAEMON" 2>&1 | grep -q "Backup OK: $SVC"; then
     echo "daemon fired a scheduled backup"
+    FOUND=1
     break
   fi
   sleep 2
 done
 
 docker logs "$DAEMON" 2>&1 | tail -20
+if [ "$FOUND" -ne 1 ]; then
+  echo "FAIL: the daemon never logged \"Backup OK: $SVC\"" >&2
+  exit 1
+fi
 
 SNAP_COUNT="$(ballast snapshots "$SVC" | tail -n +2 | wc -l)"
 echo "snapshot count after daemon run: $SNAP_COUNT"
