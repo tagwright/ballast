@@ -79,6 +79,9 @@ minute and an Error after five.
 `ballast.notify.suppress` also mutes the alerts of scheduled verifies. It does not mute
 those about labels, mounts and schedules.
 
+Ballast cuts the text of an alert after 1,500 bytes, and sends Pushover 1,024 characters
+at most. An alert that was cut says so, and the log has the rest.
+
 ### Runs that behave differently
 
 - A mount whose source is a symlink is saved as the data behind it, so its next backup
@@ -172,6 +175,8 @@ Backups that did not run, and services left down:
   backed up when that one went away, until it was restarted.
 - A stopped restic command left its lock in the repository. Retention, prune and check
   then failed until someone ran `restic unlock`.
+- When restic gave a long error, the alert of the failed backup could be too long for
+  Discord or Telegram, and never arrived.
 - When the clock was set back, backups waited until the old time came round again.
 - `host_roots` with an entry for `/` matched nothing, so the mounts under it were skipped.
 - Ballast took a repository it could not reach, or was not allowed to read, for one that

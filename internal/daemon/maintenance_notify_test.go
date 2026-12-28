@@ -130,8 +130,9 @@ func init() {
 	})
 }
 
-// captureNotifier builds a Beacon whose single channel is a capture backend
-// registered under this test's unique name, and returns it with the capture.
+// captureNotifier has BuildNotifier make a notifier whose single channel is a
+// capture backend registered under this test's unique name, and returns it with the
+// capture.
 func captureNotifier(t *testing.T) (*courier.Beacon, *maintCapture) {
 	t.Helper()
 	id := t.Name()
@@ -140,15 +141,11 @@ func captureNotifier(t *testing.T) (*courier.Beacon, *maintCapture) {
 	maintCaptures[id] = c
 	maintCaptureMu.Unlock()
 
-	b, err := courier.New(courier.Config{
-		Channels: []courier.ChannelConfig{{
-			Type:     "ballast-maint-capture",
-			MinLevel: courier.LevelInfo,
-			Settings: map[string]string{"id": id},
-		}},
-	}, nil)
+	b, err := BuildNotifier(&config.Config{Notifications: []config.ChannelConfig{
+		{Type: "ballast-maint-capture", Settings: map[string]string{"id": id}},
+	}}, nil)
 	if err != nil {
-		t.Fatalf("courier.New: %v", err)
+		t.Fatalf("BuildNotifier: %v", err)
 	}
 	return b, c
 }

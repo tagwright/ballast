@@ -5,6 +5,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -187,11 +188,11 @@ func TestBuildNotifier_RejectsBadChannelLevel(t *testing.T) {
 	}
 }
 
-// TestPushoverGetsNoMoreThanItTakes sends an alert of the daemon and one of a backup
-// to two channels. A message to Pushover has 1,024 characters at most, whatever their
-// size in bytes, and the line that says it was cut counts. The other channel gets what
-// it always got: 1,500 bytes and that line, or all of a backup's alert.
-func TestPushoverGetsNoMoreThanItTakes(t *testing.T) {
+// TestNoChannelGetsMoreThanItTakes sends an alert of the daemon and one of a backup
+// to two channels. A text over 1,500 bytes is cut there, never inside a character,
+// and says so. A message to Pushover has 1,024 characters at most, whatever their
+// size in bytes, and the line that says it was cut counts.
+func TestNoChannelGetsMoreThanItTakes(t *testing.T) {
 	const cut = "... (cut short, the log has the rest)"
 	var pushover, ntfy string
 	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
@@ -230,7 +231,7 @@ func TestPushoverGetsNoMoreThanItTakes(t *testing.T) {
 				send(body)
 
 				rest := body
-				if from == "the daemon" && len(body) > 1500 {
+				if len(body) > 1500 {
 					rest = strings.Repeat(char, 1500/len(char)) + cut
 				}
 				if ntfy != rest {
@@ -244,6 +245,58 @@ func TestPushoverGetsNoMoreThanItTakes(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestBuildNotifier_LongResticError sends the alert of a failed backup, with an error
+// of restic that is as long as ballast keeps one, to Discord, which refuses more than
+// 4,096 characters. The cut falls inside a file name, on each byte of a character. A
+// refusal names the channel once.
+func TestBuildNotifier_LongResticError(t *testing.T) {
+	const cut = "... (cut short, the log has the rest)"
+	var got string
+	status := http.StatusNoContent
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var message struct {
+			Embeds []struct{ Description string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&message); err != nil || len(message.Embeds) != 1 {
+			t.Errorf("discord got %+v, %v", message, err)
+			return
+		}
+		got = message.Embeds[0].Description
+		w.WriteHeader(status)
+	}))
+	defer server.Close()
+	b, err := BuildNotifier(&config.Config{Notifications: []config.ChannelConfig{
+		{Type: "discord", Settings: map[string]string{"webhook_secret": "webhook"}},
+	}}, func(string) (string, error) { return server.URL, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for pad := range 4 {
+		body := "Backup for app failed after 3s: " + strings.Repeat("x", pad) + strings.Repeat("error: open /srv/\U0001f40b\u6f22\u00e4/f: permission denied\n", 80)
+		if err := b.Notify(context.Background(), courier.Notification{Title: "Backup FAILED: app", Body: body, Level: courier.LevelError}); err != nil {
+			t.Error(err)
+		}
+		text, ok := strings.CutSuffix(got, cut)
+		if !ok || !strings.HasPrefix(body, text) || len(text) > 1500 || len(text) < 1497 || !utf8.ValidString(text) {
+			t.Errorf("pad %d: of %d bytes discord got %d, want the first 1,500 at most, whole characters only, and the line that says so: ...%q", pad, len(body), len(got), got[max(0, len(got)-60):])
+		}
+	}
+
+	status = http.StatusBadRequest
+	err = b.Notify(context.Background(), courier.Notification{Title: "title", Body: "body", Level: courier.LevelError})
+	if err == nil || strings.Count(err.Error(), "beacon: discord: ") != 1 || !strings.Contains(err.Error(), "400") {
+		t.Errorf("a refusal reads %v, want the channel once and the status", err)
+	}
+}
+
+// TestBuildNotifier_UnknownType: the error has the type and the place in the config.
+func TestBuildNotifier_UnknownType(t *testing.T) {
+	_, err := BuildNotifier(&config.Config{Notifications: []config.ChannelConfig{{Type: "log"}, {Type: "pigeon"}}}, secret.FileEnvResolver(t.TempDir()))
+	if err == nil || !strings.Contains(err.Error(), "channel 1") || strings.Contains(err.Error(), "channel 0") || !strings.Contains(err.Error(), `"pigeon"`) {
+		t.Errorf("BuildNotifier = %v, want an error about pigeon in channel 1", err)
 	}
 }
 

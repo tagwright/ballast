@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -35,12 +36,8 @@ func BuildNotifier(cfg *config.Config, resolver secret.Resolver) (*courier.Beaco
 		if err != nil {
 			return nil, fmt.Errorf("daemon: notification channel %d (%s): %w", i, c.Type, err)
 		}
-		kind := c.Type
-		if kind == "pushover" {
-			kind = shortPushover
-		}
 		channels = append(channels, courier.ChannelConfig{
-			Type:     kind,
+			Type:     c.Type,
 			MinLevel: level,
 			Settings: c.Settings,
 		})
@@ -57,7 +54,18 @@ func BuildNotifier(cfg *config.Config, resolver secret.Resolver) (*courier.Beaco
 		})
 	}
 
+	// The channels as configured come first, for an error that names the user's own
+	// type and the place in the config.
 	beaconCfg := courier.Config{Channels: channels, Telemetry: telemetry}
+	if _, err := courier.New(beaconCfg, courier.SecretResolver(resolver)); err != nil {
+		return nil, err
+	}
+	for i, c := range channels {
+		settings := map[string]string{}
+		maps.Copy(settings, c.Settings)
+		settings[realType] = c.Type
+		channels[i].Type, channels[i].Settings = cutChannel, settings
+	}
 	return courier.New(beaconCfg, courier.SecretResolver(resolver))
 }
 
@@ -83,9 +91,9 @@ const notifyTimeout = 30 * time.Second
 // notifications still queued.
 const notifyDrain = 10 * time.Second
 
-// maxNotifyBody bounds the text of a notification. A chat channel refuses a
-// message past its own limit, a few thousand characters, and restic's errors
-// can be longer than that.
+// maxNotifyBody bounds the text of a notification, in bytes, without cutLine. A chat
+// channel refuses a message past its own limit, a few thousand characters, and
+// restic's errors can be longer than that.
 const maxNotifyBody = 1500
 
 // maxPushover is Pushover's own limit, in characters. The line that says the text
@@ -94,30 +102,41 @@ const maxPushover = 1024
 
 const cutLine = "... (cut short, the log has the rest)"
 
-// shortPushover is the type of a pushover channel that keeps to maxPushover. Every
-// alert goes through it, those of a backup too, which do not come from notify, and
-// the other channels get the longer text.
-const shortPushover = "ballast-pushover"
+// cutChannel is the type of every channel BuildNotifier makes. It cuts the text and
+// hands it to a channel of the type that its setting realType names. An alert of a
+// backup does not come through notify, so this is the one place all of them pass.
+const (
+	cutChannel = "ballast-cut"
+	realType   = "ballast-type"
+)
 
 func init() {
-	courier.RegisterBackend(shortPushover, func(settings map[string]string, resolve courier.SecretResolver) (courier.Backend, error) {
-		to, err := courier.New(courier.Config{Channels: []courier.ChannelConfig{{Type: "pushover", Settings: settings}}}, resolve)
-		if err != nil {
-			return nil, errors.Unwrap(err) // without the number of the channel, which is not the one in the config
-		}
-		return pushover{to}, nil
+	courier.RegisterBackend(cutChannel, func(settings map[string]string, resolve courier.SecretResolver) (courier.Backend, error) {
+		kind := settings[realType]
+		to, err := courier.New(courier.Config{Channels: []courier.ChannelConfig{{Type: kind, Settings: settings}}}, resolve)
+		return cutter{kind, to}, err
 	})
 }
 
-type pushover struct{ to *courier.Beacon }
+type cutter struct {
+	kind string
+	to   *courier.Beacon
+}
 
-func (p pushover) Name() string { return "pushover" }
+func (c cutter) Name() string { return c.kind }
 
-func (p pushover) Send(ctx context.Context, n courier.Notification) error {
-	if text := []rune(n.Body); len(text) > maxPushover {
+func (c cutter) Send(ctx context.Context, n courier.Notification) error {
+	if len(n.Body) > maxNotifyBody {
+		n.Body = strings.ToValidUTF8(n.Body[:maxNotifyBody], "") + cutLine
+	}
+	if text := []rune(n.Body); c.kind == "pushover" && len(text) > maxPushover {
 		n.Body = string(text[:maxPushover-len(cutLine)]) + cutLine
 	}
-	return p.to.Notify(ctx, n)
+	err := c.to.Notify(ctx, n)
+	if all, ok := err.(interface{ Unwrap() []error }); ok {
+		return errors.Unwrap(all.Unwrap()[0]) // the one channel's own error, since the name is added again
+	}
+	return err
 }
 
 // sender is what notify needs: the notifier itself, which delivers before it
@@ -134,9 +153,6 @@ func notify(log *slog.Logger, to sender, level courier.Level, title, body string
 		return
 	}
 	body = engine.HideURLCredentials(body)
-	if len(body) > maxNotifyBody {
-		body = strings.ToValidUTF8(body[:maxNotifyBody], "") + cutLine
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), notifyTimeout)
 	defer cancel()
 	if err := to.Notify(ctx, courier.Notification{Title: title, Body: body, Level: level}); err != nil {
