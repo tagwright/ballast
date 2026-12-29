@@ -424,7 +424,11 @@ func resolveRepo(ctx context.Context, d *commonDeps, service string, flags repoF
 	}
 	labels := *spec
 	spec.Destination = cmp.Or(flags.destination, spec.Destination)
-	spec.RepoPath = cmp.Or(flags.repoPath, spec.RepoPath, service)
+	// The same repository in another spelling, as "/app" for "app", is no other one.
+	if path := strings.Trim(flags.repoPath, "/"); flags.repoPath != "" && (spec.RepoPath == "" || path != strings.Trim(spec.RepoPath, "/")) {
+		spec.RepoPath = cmp.Or(path, "/") // "/" is the destination itself
+	}
+	spec.RepoPath = cmp.Or(spec.RepoPath, service)
 	spec.PasswordSecret = cmp.Or(flags.passwordSecret, spec.PasswordSecret)
 
 	if err != nil {

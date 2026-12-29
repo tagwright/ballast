@@ -139,7 +139,8 @@ ballast restore <service> --destination <name> [--repo-path <path>] [--password-
 
 - `--destination` names a destination from `ballast.yml` (what `ballast.repo`
   would otherwise have selected).
-- `--repo-path` is the sub-path within it. The default is the service name.
+- `--repo-path` is the sub-path within it. The default is the service name. A slash
+  at its start or end makes no difference.
 - `--password-secret` names the secret that holds the repository password, for a
   service that had `ballast.password-secret`. It takes the name of the secret and
   never the password.

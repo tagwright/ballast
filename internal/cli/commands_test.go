@@ -74,6 +74,7 @@ func newHost(t *testing.T, containers ...map[string]any) *host {
 [ "$1" = version ] && exit
 echo "$RESTIC_REPOSITORY $(cat "$RESTIC_PASSWORD_FILE") $*" >>'`+h.dir+`/restic.log'
 list='`+h.dir+`/snapshots'"$RESTIC_REPOSITORY"
+[ -d "$list" ] && list="$list.root"
 case "$1" in
 backup) echo '{"message_type":"summary","snapshot_id":"abcdef0123456789"}' ;;
 forget) echo '[{"keep":[{"id":"abcdef0123456789"}]}]' ;;
@@ -376,6 +377,10 @@ func TestFlagsNameTheRepository(t *testing.T) {
 		{"repo path", labels, []string{"--repo-path", "old/app"}, "/repos/old/app", pw,
 			[]string{"using repository local:old/app", "not local:teams/app"}},
 		{"the same as the labels", labels, []string{"--destination", "local", "--repo-path", "teams/app"}, "/repos/teams/app", pw, nil},
+		{"the labels' repository in another spelling", labels, []string{"--repo-path", "/teams/app/"}, "/repos/teams/app", pw, nil},
+		{"another repository in another spelling", labels, []string{"--repo-path", "/old/app/"}, "/repos/old/app", pw,
+			[]string{"using repository local:old/app", "not local:teams/app"}},
+		{"no container, another spelling", nil, []string{"--destination", "offsite", "--repo-path", "/old/app/"}, "/offsite/old/app", pw, nil},
 		{"the label's password secret stays", withSecret, []string{"--destination", "offsite"}, "/offsite/app", real,
 			[]string{"using repository offsite:app"}},
 		{"password secret beside a container without one", labels, []string{"--password-secret", "app-pw"}, "/repos/teams/app", real,
@@ -383,6 +388,7 @@ func TestFlagsNameTheRepository(t *testing.T) {
 
 		{"labels that do not work", badLabel, []string{"--destination", "offsite"}, "/offsite/teams/app", real,
 			[]string{"retention.daily", "seven", "using repository offsite:teams/app"}},
+		{"no container, the destination itself", nil, []string{"--destination", "offsite", "--repo-path", "/"}, "/offsite/", pw, nil},
 		{"no container", nil, []string{"--destination", "offsite"}, "/offsite/app", pw, nil},
 		{"no container, password secret", nil, []string{"--destination", "offsite", "--repo-path", "old/app", "--password-secret", "app-pw"}, "/offsite/old/app", real, nil},
 	} {
@@ -392,7 +398,7 @@ func TestFlagsNameTheRepository(t *testing.T) {
 				cs = append(cs, ctr("app-1", "app", "running", tc.labels))
 			}
 			h := newHost(t, cs...)
-			for _, repo := range []string{"/repos/app", "/repos/teams/app", "/repos/old/app", "/offsite/app", "/offsite/teams/app", "/offsite/old/app"} {
+			for _, repo := range []string{"/repos/app", "/repos/teams/app", "/repos/old/app", "/offsite/app", "/offsite/teams/app", "/offsite/old/app", "/offsite/.root"} {
 				h.saved(repo, "app", "fs")
 			}
 			for _, cmd := range [][]string{{"snapshots", "app"}, {"restore", "app", "--target", h.dir + "/out"}, {"check", "app", "--json"}} {
@@ -401,6 +407,9 @@ func TestFlagsNameTheRepository(t *testing.T) {
 				if cmd[0] == "check" {
 					// One line of records before the app went and after.
 					id := strings.Replace(strings.Replace(tc.repo, "/repos/", "local:", 1), "/offsite/", "offsite:", 1)
+					if strings.HasSuffix(id, ":") {
+						id += "/"
+					}
 					ref := map[string]string{}
 					if tc.labels != nil {
 						ref = map[string]string{"container_id": "id-app-1", "container_name": "app-1"}
