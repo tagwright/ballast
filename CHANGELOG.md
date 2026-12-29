@@ -1,5 +1,35 @@
 # Changelog
 
+## v00.08.00
+
+Ballast can now check the backups of an app that is gone, and read all of the
+backed-up data on a schedule. It also fixes a fault of v00.07.01. No label or default
+changes.
+
+### Fixed
+
+- **A restore test of a service that saves only a dump works again.** v00.07.01 broke
+  it for mode `files`. For a service with `ballast.volumes=none` and one stream, every
+  verify was `inconclusive`, and a scheduled one sent an Error alert each time. The
+  backups were good and were not affected. The probe decides again, as in v00.07.00. The
+  `dataset` of the record now names the dump.
+- Without a `ballast.verify.probe`, or with several streams, such a verify is still
+  `inconclusive`. The reason now says what to set. v00.07.00 took the newest dump of
+  any stream.
+
+### New
+
+- **`ballast check` works when the container is gone.** It takes `--destination`,
+  `--repo-path` and `--password-secret`, as `ballast snapshots` and `ballast restore`
+  do. The record goes on where the earlier ones of the app end. Its `runtime_ref` is
+  empty, because there is no container.
+- **`check_read_data_schedule`**, or `BALLAST_CHECK_READ_DATA_SCHEDULE`, has Ballast
+  read all of the backed-up data at that time. The monthly check does not read it, so
+  it misses a file that has gone bad on the disk. The setting is off by default,
+  because the check can take hours and many storage providers bill for it.
+  [LABELS.md](docs/LABELS.md#checks-on-a-schedule) says what a backup does in the
+  meantime.
+
 ## v00.07.01
 
 This release fixes several ways to lose backups, and more ways to miss that a backup
