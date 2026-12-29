@@ -41,6 +41,7 @@ func (r *registry) scheduleVerify(sched *schedule.Scheduler, deps orchestrator.D
 	err := sched.Add(schedule.Job{
 		Name:     verifyJobName(spec.Service),
 		Schedule: spec.Verify.Schedule,
+		Before:   r.before(verifyJobName(spec.Service), repoKey(spec), log),
 		Run: func(ctx context.Context) {
 			runScheduledVerify(ctx, deps, spec, log, notifier)
 		},

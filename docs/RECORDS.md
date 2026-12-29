@@ -331,8 +331,8 @@ comment at the top of `internal/verify/verify.go`.
 `ballast check <service>` runs an integrity check on the service's repository
 and writes one `ballast.check.v1` document per invocation, the machine-readable
 evidence that the repository is internally consistent. The daemon writes the
-same record for each check on its maintenance schedule (a metadata check). It
-goes to:
+same record for each check on its schedules, `check_schedule` and
+`check_read_data_schedule`. It goes to:
 
 ```
 <state_dir>/checks/<service>/<check_id>.json
@@ -365,9 +365,9 @@ Field by field (see the schema for exact types and the null rules):
   - `metadata` is `restic check`: it walks the repository's structure and index
     and confirms every referenced pack and blob is present and internally
     consistent, but it does NOT read the pack data. It is the cheap, run-often
-    claim, and it is the weaker one. The daemon's scheduled check is always
-    `metadata`.
-  - `read-data` is `restic check --read-data` (the CLI's `--read-data` flag): it
+    claim, and it is the weaker one. The daemon runs it on `check_schedule`.
+  - `read-data` is `restic check --read-data` (the CLI's `--read-data` flag, and the
+    daemon's `check_read_data_schedule`): it
     additionally reads every pack and re-hashes its data, catching bit rot and
     silent backend corruption the metadata pass cannot. It reads the whole
     repository and is the stronger, slower claim.

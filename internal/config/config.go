@@ -165,6 +165,12 @@ type Config struct {
 	// per service. Overridable by BALLAST_CHECK_SCHEDULE.
 	CheckSchedule string `yaml:"check_schedule,omitempty"`
 
+	// CheckReadDataSchedule is the cron/alias schedule of the check that reads
+	// all of the backed-up data. Empty means that none runs: it reads every
+	// repository whole, and many backends bill for that. Overridable by
+	// BALLAST_CHECK_READ_DATA_SCHEDULE.
+	CheckReadDataSchedule string `yaml:"check_read_data_schedule,omitempty"`
+
 	// Concurrency caps how many service backups the orchestrator runs at
 	// once. Overridable by BALLAST_CONCURRENCY. Defaults to 1 (serial),
 	// matching the grammar's disk/uplink-protection intent.
@@ -445,6 +451,9 @@ func overlayEnv(cfg *Config) error {
 	}
 	if v, ok := os.LookupEnv("BALLAST_CHECK_SCHEDULE"); ok {
 		cfg.CheckSchedule = v
+	}
+	if v, ok := os.LookupEnv("BALLAST_CHECK_READ_DATA_SCHEDULE"); ok {
+		cfg.CheckReadDataSchedule = v
 	}
 	if v, ok := os.LookupEnv("BALLAST_RUNTIME"); ok {
 		cfg.Runtime = v

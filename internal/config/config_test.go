@@ -5,6 +5,7 @@ package config
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -229,4 +230,23 @@ func TestLoadWarnsAboutAMissingFile(t *testing.T) {
 	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], path+" does not exist") {
 		t.Errorf("Warnings = %q, want one that names the file", cfg.Warnings)
 	}
+}
+
+// The check that reads the data has no schedule by default, and the environment
+// counts for more than the file.
+func TestLoadCheckReadDataSchedule(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ballast.yml")
+	if err := os.WriteFile(path, []byte("check_read_data_schedule: \"@monthly\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	load := func(path, want string) {
+		t.Helper()
+		if cfg, err := Load(path); err != nil || cfg.CheckReadDataSchedule != want || len(cfg.Warnings) > 0 {
+			t.Errorf("Load(%q) = %+v, %v, want the schedule %q", path, cfg, err, want)
+		}
+	}
+	load("", "")
+	load(path, "@monthly")
+	t.Setenv("BALLAST_CHECK_READ_DATA_SCHEDULE", "0 8 1 * *")
+	load(path, "0 8 1 * *")
 }

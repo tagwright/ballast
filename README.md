@@ -315,6 +315,25 @@ designed to hold a second one, but nothing else implements it yet.
 Pin a version if you build on it. The label grammar can still change before
 a 1.0.
 
+## Check that old backups can still be read
+
+Ballast checks the structure of every repository once a month. That does not read the
+backed-up data, so it misses a file that has gone bad on the disk. To have all of the
+data read too, set a schedule in `ballast.yml`:
+
+```yaml
+check_read_data_schedule: "@monthly"
+```
+
+It is off by default, because it reads every repository whole and many storage
+providers bill for that. [LABELS.md](docs/LABELS.md#checks-on-a-schedule) says what a
+backup does in the meantime. To check one repository by hand, also when its app is
+gone:
+
+```
+ballast check silverbullet --destination local --read-data
+```
+
 ## Documentation
 
 - The full `ballast.*` label reference: [docs/LABELS.md](docs/LABELS.md).

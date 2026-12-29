@@ -217,6 +217,8 @@ func describeJob(name string) string {
 		return "The scheduled prune"
 	case checkJob:
 		return "The scheduled integrity check"
+	case checkReadDataJob:
+		return "The scheduled check that reads the backed-up data"
 	}
 	if service, ok := strings.CutSuffix(name, verifyJobSuffix); ok {
 		return "The scheduled verify of " + service

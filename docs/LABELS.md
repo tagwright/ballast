@@ -44,7 +44,8 @@ container starts, and once when the daemon itself starts:
 - **Error**, when a schedule does not work. The service is still backed up, on
   the global schedule. A global schedule that does not work falls back to
   `@daily`, and `prune_schedule` and `check_schedule` to `@weekly` and
-  `@monthly`.
+  `@monthly`. With a `check_read_data_schedule` that does not work, that check
+  does not run.
 - **Error**, when the labels put old snapshots at risk: two streams with one
   file name, or a negative retention value. The service is still backed up, and
   none of its old snapshots are deleted until the label is fixed.
@@ -78,6 +79,41 @@ backs them up on schedule. There are two ways to tell that a service was dropped
 
 - The daemon logs `daemon: service unregistered` with the name of the service.
 - `ballast snapshots <service>` shows when it was last backed up.
+
+## Checks on a schedule
+
+These are keys of `ballast.yml` and not labels. They hold for the repositories of all
+services.
+
+| Key | Variable | Default | What runs |
+|---|---|---|---|
+| `check_schedule` | `BALLAST_CHECK_SCHEDULE` | `@monthly` | `restic check`. It checks the structure of each repository and does not read the backed-up data. |
+| `check_read_data_schedule` | `BALLAST_CHECK_READ_DATA_SCHEDULE` | off | `restic check --read-data`. It reads all of the data and finds a file that has gone bad on the disk. |
+
+The second check reads every repository whole. That can take hours, and many storage
+providers bill for it, so it is off until you set it. When both checks come due at the
+same time, only the one that reads the data runs. The same alias for both, such as
+`@monthly`, is the same time. Each check goes through the repositories one after the
+other, writes a record for each, and sends an Error alert for one that is not a pass.
+
+restic lets nothing else use a repository during a check. While the data is read:
+
+- **The backup of that repository waits.** It starts when its check ends. If the
+  next backup comes due while one still waits, that one is left out. So a repository
+  that takes more than a day to read misses a backup.
+- **All other backups run on time.** This check does not count for `concurrency`, so
+  restic can run twice at once and needs the memory for it.
+- **Prune, a scheduled verify and the plain check wait too.**
+- **A command you run by hand does not wait as long.** `ballast backup` of that
+  service gives up after two minutes and says that the repository is locked.
+
+`check_schedule` works differently. That check is short and takes one of the
+`concurrency` places. With the default of 1, a backup that comes due starts when the
+check of all repositories has ended. With more, a backup of the repository that is
+being checked waits for up to two minutes and then fails.
+
+There is no time limit on either check. When Ballast stops, a check that runs is cut
+off, without an alert, and the next one is at the next scheduled time.
 
 ## Table
 

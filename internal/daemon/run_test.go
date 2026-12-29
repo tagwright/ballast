@@ -369,12 +369,14 @@ type backupEngine struct {
 	snapshots func() ([]engine.Snapshot, error)
 	restore   func(context.Context) error
 	maintain  func(ctx context.Context, repo string) error // is a prune or a check
+	reading   func(ctx context.Context, repo string) error // is a check that reads the data, in place of maintain
 
 	mu             sync.Mutex
 	began          map[string][]time.Time
 	paths          map[string][]string
 	ended          int
 	prunes, checks int
+	methods        map[string][]string // of the checks of each service, in order
 }
 
 func (e *backupEngine) Backup(_ context.Context, req engine.BackupRequest) (engine.BackupResult, error) {
@@ -413,10 +415,21 @@ func (e *backupEngine) Prune(ctx context.Context, repo engine.Repo) error {
 	return e.maintained(ctx, repo)
 }
 
-func (e *backupEngine) Check(ctx context.Context, repo engine.Repo, _ bool) error {
+func (e *backupEngine) Check(ctx context.Context, repo engine.Repo, readData bool) error {
+	service, method := filepath.Base(repo.URL), "metadata"
+	if readData {
+		method = "read-data"
+	}
 	e.mu.Lock()
 	e.checks++
+	if e.methods == nil {
+		e.methods = map[string][]string{}
+	}
+	e.methods[service] = append(e.methods[service], method)
 	e.mu.Unlock()
+	if readData && e.reading != nil {
+		return e.reading(ctx, service)
+	}
 	return e.maintained(ctx, repo)
 }
 

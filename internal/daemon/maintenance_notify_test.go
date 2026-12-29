@@ -13,6 +13,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -216,7 +217,7 @@ func TestScheduledCheckFailure_SurfacesToNotifier(t *testing.T) {
 	}
 	spec := &discovery.BackupSpec{Service: "svc", Destination: "gone", RepoPath: "svc"}
 
-	runCheckOne(context.Background(), spec, deps, discardLog(), notifier)
+	runCheckOne(context.Background(), spec, deps, discardLog(), notifier, false)
 
 	notes := cap.notifications()
 	if len(notes) != 1 {
@@ -285,6 +286,139 @@ func TestRun_ScheduledCheckAlerts(t *testing.T) {
 	}
 }
 
+// Which checks run, for a month with two services. Without a schedule for the check
+// that reads the data there is none, and when it comes due together with the other
+// one, each repository is read once and not checked twice.
+func TestRun_CheckThatReadsTheData(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		check, read string
+		splay       bool
+		want        []string
+	}{
+		{"no schedule of either", "", "", false, []string{"metadata"}},
+		{"only the check of the structure", "0 4 * * 0", "", false, []string{"metadata", "metadata", "metadata", "metadata", "metadata"}},
+		{"at the same minute", "0 4 9 * *", "0 4 9 * *", false, []string{"read-data"}},
+		{"each week, and once a month the data", "0 4 * * 0", "0 4 9 * *", false, []string{"metadata", "read-data", "metadata", "metadata", "metadata"}},
+		{"at another minute", "0 4 9 * *", "5 4 9 * *", false, []string{"metadata", "read-data"}},
+		{"the same alias", "", "@monthly", true, []string{"read-data", "read-data"}},
+		{"two aliases that meet", "@daily", "@monthly", true,
+			append(append([]string{"read-data"}, slices.Repeat([]string{"metadata"}, 30)...), "read-data")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				cfg := volumeConfig(stateDir, "@every 900h")
+				cfg.PruneSchedule, cfg.CheckSchedule, cfg.CheckReadDataSchedule, cfg.Splay = "@every 900h", tc.check, tc.read, &tc.splay
+				enabled := map[string]string{"ballast.enable": "true"}
+				eng := &backupEngine{}
+				stop := startDeps(Deps{Runtime: newScriptedRuntime(volumeContainer("app", enabled), volumeContainer("web", enabled)),
+					Engine: eng, Notifier: notifier, Logger: discardLog(), Config: cfg})
+				time.Sleep(31*24*time.Hour + 12*time.Hour) // from Saturday January 1, midnight
+				if err := stop(); err != nil {
+					t.Error(err)
+				}
+				for _, service := range []string{"app", "web"} {
+					if !slices.Equal(eng.methods[service], tc.want) {
+						t.Errorf("checks of %s: %v, want %v", service, eng.methods[service], tc.want)
+					}
+					var recorded []string
+					files, _ := filepath.Glob(filepath.Join(stateDir, "checks", service, "*.json"))
+					for _, file := range files { // by check_id, which begins with the time
+						var c record.Check
+						if data, err := os.ReadFile(file); err != nil || json.Unmarshal(data, &c) != nil || c.Result != "pass" || c.Trigger != "schedule" {
+							t.Errorf("record %s: %v\n%s", file, err, data)
+						}
+						recorded = append(recorded, c.Method)
+					}
+					if !slices.Equal(recorded, tc.want) {
+						t.Errorf("records of %s: %v, want %v", service, recorded, tc.want)
+					}
+				}
+				checkAlerts(t, sent)
+			})
+		})
+	}
+}
+
+// Reading a repository takes hours, 30 here. Nothing of the daemon's own runs into
+// the lock that restic holds for so long: the backup of that repository waits, and
+// those of the others run on time. So do prune, a verify and the other check, one
+// way or the other, and none of them is lost.
+func TestRun_BackupsDuringALongCheck(t *testing.T) {
+	stateDir := t.TempDir()
+	notifier, sent := captureNotifier(t)
+	synctest.Test(t, func(t *testing.T) {
+		const long = 30 * time.Hour
+		cfg := volumeConfig(stateDir, "0 2 * * *")
+		cfg.CheckReadDataSchedule, cfg.CheckSchedule, cfg.PruneSchedule = "0 1 2 * *", "0 3 2 * *", "0 4 2 * *"
+		var mu sync.Mutex
+		busy, clash := map[string]string{}, []string{}
+		from := map[string]time.Time{}
+		use := func(service, what string, took time.Duration) error {
+			mu.Lock()
+			if with := busy[service]; with != "" {
+				clash = append(clash, what+" during "+with+" of "+service)
+			}
+			busy[service] = what
+			mu.Unlock()
+			time.Sleep(took)
+			mu.Lock()
+			busy[service] = ""
+			mu.Unlock()
+			return nil
+		}
+		eng := &backupEngine{
+			during:   func(service string) { _ = use(service, "a backup", time.Minute) },
+			maintain: func(_ context.Context, service string) error { return use(service, "a prune or a check", time.Minute) },
+			restore:  func(context.Context) error { return use("app", "a verify", time.Minute) },
+			reading: func(ctx context.Context, service string) error {
+				from[service] = time.Now()
+				if err := use(service, "reading", long); ctx.Err() != nil {
+					return ctx.Err()
+				} else {
+					return err
+				}
+			},
+		}
+		enabled := map[string]string{"ballast.enable": "true"}
+		verified := map[string]string{"ballast.enable": "true", "ballast.verify.probe": "true", "ballast.verify.schedule": "0 5 * * *"}
+		start := time.Now()
+		stop := startDeps(Deps{Runtime: newScriptedRuntime(volumeContainer("app", verified), volumeContainer("web", enabled)),
+			Engine: eng, Notifier: notifier, Logger: discardLog(), Config: cfg})
+		time.Sleep(7 * 24 * time.Hour)
+		if err := stop(); err != nil {
+			t.Error(err)
+		}
+
+		if len(clash) > 0 {
+			t.Errorf("restic would have been locked out: %v", clash)
+		}
+		for service, other := range map[string]string{"app": "web", "web": "app"} {
+			if got := eng.methods[service]; !slices.Equal(slices.Sorted(slices.Values(got)), []string{"metadata", "read-data"}) {
+				t.Errorf("checks of %s: %v, want one of each", service, got)
+			}
+			if d := from[service].Sub(from[other]); d > 0 && d < long {
+				t.Errorf("%s is read %v after %s, want them one after the other", service, d, other)
+			}
+			for day := range 7 {
+				due := start.Add(time.Duration(day)*24*time.Hour + 2*time.Hour)
+				if read := from[service]; !due.Before(read) && due.Before(read.Add(long)) {
+					due = read.Add(long) // it waits, and a second one that comes due meanwhile is left out
+				}
+				if !slices.ContainsFunc(eng.began[service], func(at time.Time) bool { return at.Sub(due) >= 0 && at.Sub(due) < 10*time.Minute }) {
+					t.Errorf("%s has no backup at %v, only %v", service, due.Sub(start), eng.minutes(service, start))
+				}
+			}
+		}
+		if eng.prunes != 2 {
+			t.Errorf("%d prunes, want both repositories once", eng.prunes)
+		}
+		checkAlerts(t, sent)
+	})
+}
+
 // TestRun_StopDuringMaintenance stops the daemon while a prune or a check is on
 // the third of five repositories, with a channel that never answers. It starts on
 // no further one and is gone within the time its alerts get. What the stop cut
@@ -305,6 +439,12 @@ func TestRun_StopDuringMaintenance(t *testing.T) {
 		{"prune", false, nil, cutShort, 0},
 		{"check", true, nil, cutShort, 0},
 		{"prune, the first one failed", false, errors.New("no space left on device"), cutShort, 1},
+		{"check that reads the data", true, nil, func(ctx context.Context) error {
+			if _, limited := ctx.Deadline(); limited {
+				return errors.New("the check has a time limit")
+			}
+			return cutShort(ctx)
+		}, 0},
 		{"check, the first one failed", true, fmt.Errorf("a pack is gone: %w", engine.ErrCheckErrors), cutShort, 1},
 		{"check, with errors found before the stop", true, nil, func(ctx context.Context) error {
 			return fmt.Errorf("a pack is gone: %w: %w", engine.ErrCheckErrors, cutShort(ctx))
@@ -320,6 +460,9 @@ func TestRun_StopDuringMaintenance(t *testing.T) {
 				cfg.PruneSchedule, cfg.CheckSchedule = "@every 1h", "@every 900h"
 				if tc.check {
 					cfg.PruneSchedule, cfg.CheckSchedule = cfg.CheckSchedule, cfg.PruneSchedule
+				}
+				if tc.name == "check that reads the data" {
+					cfg.CheckReadDataSchedule, cfg.CheckSchedule = cfg.CheckSchedule, "@every 900h"
 				}
 				var containers []runtime.Container
 				for _, name := range []string{"one", "two", "three", "four", "five"} {
@@ -418,6 +561,13 @@ func TestRun_BadScheduleFallsBack(t *testing.T) {
 			set:    func(c *config.Config) { c.Schedule = "@every 900h"; c.CheckSchedule = "monthly" },
 			run:    32 * 24 * time.Hour, prunes: 5, checks: 1,
 			want: []alert{{courier.LevelError, []string{`"monthly" is not a valid schedule`, `"@monthly"`, "BALLAST_CHECK_SCHEDULE"}}},
+		},
+		{
+			name:   "check that reads the data",
+			labels: enabled,
+			set:    func(c *config.Config) { c.Schedule = "@every 900h"; c.CheckReadDataSchedule = "daily" },
+			run:    32 * 24 * time.Hour, prunes: 5, checks: 1,
+			want: []alert{{courier.LevelError, []string{`check_read_data_schedule "daily" is not a valid schedule. No check reads the backed-up data until it is fixed`, "BALLAST_CHECK_READ_DATA_SCHEDULE"}}},
 		},
 		{
 			name: "verify",

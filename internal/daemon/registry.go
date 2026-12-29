@@ -44,6 +44,8 @@ type registry struct {
 
 	// down holds the containers that were not running when last looked at.
 	down map[string]bool
+
+	turns turns
 }
 
 func newRegistry() *registry {
@@ -54,6 +56,7 @@ func newRegistry() *registry {
 		held:        make(map[string]int),
 		released:    make(chan struct{}, 1),
 		down:        make(map[string]bool),
+		turns:       turns{jobs: make(map[string]int), changed: make(chan struct{})},
 	}
 }
 
@@ -197,6 +200,7 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 	job := schedule.Job{
 		Name:     spec.Service,
 		Schedule: spec.Schedule,
+		Before:   r.before(spec.Service, repoKey(spec), log),
 		Run: func(ctx context.Context) {
 			if spec.Stop {
 				defer r.hold(spec.ContainerID)()

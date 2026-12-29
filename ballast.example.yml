@@ -45,6 +45,15 @@ retention: "daily=7,weekly=4,monthly=6"
 secrets_dir: /run/ballast/secrets
 concurrency: 1
 
+# When every repository is checked. check_schedule is the short check of the
+# structure. check_read_data_schedule also reads all of the backed-up data, which
+# finds a file that has gone bad on the disk. It is off unless you set it, because
+# it can take hours and many storage providers bill for it. A backup of the
+# repository that is being read waits until that is done. Overridable by
+# BALLAST_CHECK_SCHEDULE and BALLAST_CHECK_READ_DATA_SCHEDULE.
+check_schedule: "@monthly"
+# check_read_data_schedule: "@monthly"
+
 # Directory Ballast persists cross-restart state in: the stable host identity
 # (see "ballast identity"), the machine-readable run records it writes per
 # backup (state_dir/runs/<service>/<run_id>.json, the ballast.run.v1 contract

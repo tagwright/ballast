@@ -223,6 +223,9 @@ repository is still locked, the run fails with restic's own error. An integrity
 check is recorded as `inconclusive` then, and its reason says the repository is
 locked. A command that finds no lock runs once.
 
+The daemon's own jobs do not run into the lock of a scheduled check that reads the
+data. They [wait until it is done](LABELS.md#checks-on-a-schedule).
+
 A plain `restic unlock` removes only locks restic itself calls stale: a lock
 more than 30 minutes old, or a lock made on the same host name by a process that
 is gone. A live restic refreshes its lock every 5 minutes. So a second Ballast,

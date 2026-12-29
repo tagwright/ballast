@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 
 	"github.com/tagwright/courier"
 
@@ -28,16 +29,18 @@ const (
 	defaultCheckSchedule = "@monthly"
 )
 
-// The scheduler job names of the two maintenance jobs. Each one seeds its
-// schedule's splay, so it stays as it is.
+// The scheduler job names of the maintenance jobs. The first two seed the splay
+// of their schedules, so they stay as they are.
 const (
-	pruneJob = "ballast:prune"
-	checkJob = "ballast:check"
+	pruneJob         = "ballast:prune"
+	checkJob         = "ballast:check"
+	checkReadDataJob = "ballast:check-read-data"
 )
 
-// workingSchedules returns a copy of cfg in which the three global schedules are
-// ones sched accepts. One that is not is replaced by its default, with an
-// alert, because the backups that depend on it must go on.
+// workingSchedules returns a copy of cfg in which the global schedules are ones
+// sched accepts. One that is not is replaced by its default, with an alert,
+// because the backups that depend on it must go on. The check that reads the data
+// is off by default.
 func workingSchedules(cfg *config.Config, sched *schedule.Scheduler, log *slog.Logger, notifier sender) *config.Config {
 	working := *cfg
 	for _, s := range []struct {
@@ -50,6 +53,8 @@ func workingSchedules(cfg *config.Config, sched *schedule.Scheduler, log *slog.L
 			"Prune runs on"},
 		{&working.CheckSchedule, defaultCheckSchedule, "check_schedule", "BALLAST_CHECK_SCHEDULE",
 			"The integrity check runs on"},
+		{&working.CheckReadDataSchedule, "", "check_read_data_schedule", "BALLAST_CHECK_READ_DATA_SCHEDULE",
+			"No check reads the backed-up data"},
 	} {
 		if *s.value == "" {
 			*s.value = s.fallback
@@ -61,25 +66,113 @@ func workingSchedules(cfg *config.Config, sched *schedule.Scheduler, log *slog.L
 		}
 		log.Error("daemon: a global schedule does not work, using the default",
 			"setting", s.key, "schedule", *s.value, "using", s.fallback, "error", err)
+		instead := s.instead
+		if s.fallback != "" {
+			instead += fmt.Sprintf(" %q", s.fallback)
+		}
 		notify(log, notifier, courier.LevelError, "Ballast: bad schedule",
-			fmt.Sprintf("%s %q %s. %s %q until it is fixed. Set it with %s in ballast.yml, or with %s.",
-				s.key, *s.value, scheduleProblem(err), s.instead, s.fallback, s.key, s.env))
+			fmt.Sprintf("%s %q %s. %s until it is fixed. Set it with %s in ballast.yml, or with %s.",
+				s.key, *s.value, scheduleProblem(err), instead, s.key, s.env))
 		*s.value = s.fallback
 	}
 	return &working
 }
 
-// scheduleMaintenance registers the two global maintenance jobs: prune and
-// check. Both iterate the distinct repositories of every currently known
-// service (deduplicated by destination+repo path, since several services
-// can never share a repo path within one destination, but the same
-// distination/path pair should still only be pruned or checked once per
-// tick) and run the corresponding engine operation on each. Once ctx ends they
-// start on no further repository, and what ctx itself cut short is no alert.
+// turns keeps the check that reads a repository and the daemon's other jobs on
+// it apart. restic lets nothing else use a repository during a check, so a job
+// that ran into one would give up after two minutes, and reading can take hours.
+// The other jobs do not wait for each other here. No two repositories are read at
+// once.
+type turns struct {
+	mu      sync.Mutex
+	reading string         // the repository that is read now, "" for none
+	jobs    map[string]int // counts the other jobs, by their repository
+	changed chan struct{}  // closed when one of the two has ended
+}
+
+// everyRepo stands for all repositories, for a job that goes through them.
+const everyRepo = "*"
+
+// repoKey names the repository of spec among those of the daemon.
+func repoKey(spec *discovery.BackupSpec) string { return spec.Destination + "\x00" + spec.RepoPath }
+
+// use waits until repo is not being read, and keeps it from being read until done
+// is called. waiting is called once if it has to wait.
+func (t *turns) use(ctx context.Context, repo string, waiting func()) (done func()) {
+	done, _ = t.wait(ctx, func() bool {
+		return t.reading == "" || repo != everyRepo && repo != t.reading
+	}, func(n int) { t.jobs[repo] += n }, waiting)
+	return done
+}
+
+// read waits until no other job uses repo, and holds back those that come until
+// done is called. ok is false when ctx ended first.
+func (t *turns) read(ctx context.Context, repo string) (done func(), ok bool) {
+	return t.wait(ctx, func() bool {
+		return t.reading == "" && t.jobs[repo]+t.jobs[everyRepo] == 0
+	}, func(n int) {
+		if t.reading = ""; n > 0 {
+			t.reading = repo
+		}
+	}, func() {})
+}
+
+// wait waits until free, and then calls count with 1 at once and with -1 when done
+// is called. free and count are called with t locked.
+func (t *turns) wait(ctx context.Context, free func() bool, count func(int), waiting func()) (done func(), ok bool) {
+	for {
+		t.mu.Lock()
+		if free() {
+			count(1)
+			t.mu.Unlock()
+			return func() {
+				t.mu.Lock()
+				defer t.mu.Unlock()
+				count(-1)
+				close(t.changed)
+				t.changed = make(chan struct{})
+			}, true
+		}
+		changed := t.changed
+		t.mu.Unlock()
+
+		waiting()
+		waiting = func() {}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return func() {}, false
+		}
+	}
+}
+
+// before is the Before of a scheduler job that uses repo: it waits while the
+// check that reads the data is at it.
+func (r *registry) before(job, repo string, log *slog.Logger) func(ctx context.Context) func() {
+	return func(ctx context.Context) func() {
+		return r.turns.use(ctx, repo, func() {
+			log.Info("daemon: a job waits until the check that reads its repository has ended", "job", job)
+		})
+	}
+}
+
+// scheduleMaintenance registers the global maintenance jobs: prune, check, and
+// the check that reads the data when it has a schedule. Each goes through the
+// distinct repositories of every currently known service (deduplicated by
+// destination+repo path, since several services can never share a repo path
+// within one destination, but the same distination/path pair should still only be
+// pruned or checked once per tick) and runs the corresponding engine operation on
+// each. Once ctx ends they start on no further repository, and what ctx itself cut
+// short is no alert.
+//
+// The check that reads the data covers the other one. It takes no worker slot,
+// because it can take hours, and the backups of all other services go on
+// meanwhile.
 func scheduleMaintenance(sched *schedule.Scheduler, reg *registry, deps orchestrator.Deps, log *slog.Logger, notifier sender) {
 	if err := sched.Add(schedule.Job{
 		Name:     pruneJob,
 		Schedule: deps.Config.PruneSchedule,
+		Before:   reg.before(pruneJob, everyRepo, log),
 		Run: func(ctx context.Context) {
 			runMaintenance(ctx, "prune", reg, deps, log, notifier, deps.Engine.Prune)
 		},
@@ -90,43 +183,68 @@ func scheduleMaintenance(sched *schedule.Scheduler, reg *registry, deps orchestr
 	if err := sched.Add(schedule.Job{
 		Name:     checkJob,
 		Schedule: deps.Config.CheckSchedule,
+		Before:   reg.before(checkJob, everyRepo, log),
 		Run: func(ctx context.Context) {
-			runCheckMaintenance(ctx, reg, deps, log, notifier)
+			runCheckMaintenance(ctx, reg, deps, log, notifier, false)
 		},
 	}); err != nil {
 		log.Error("daemon: schedule check failed", "error", err)
 	}
+
+	if deps.Config.CheckReadDataSchedule == "" {
+		return
+	}
+	if err := sched.Add(schedule.Job{
+		Name:     checkReadDataJob,
+		Schedule: deps.Config.CheckReadDataSchedule,
+		Covers:   checkJob,
+		NoSlot:   true,
+		Run: func(ctx context.Context) {
+			runCheckMaintenance(ctx, reg, deps, log, notifier, true)
+		},
+	}); err != nil {
+		log.Error("daemon: schedule check that reads the data failed", "error", err)
+	}
 }
 
 // runCheckMaintenance runs an integrity check against every distinct
-// (destination, repo path) pair among reg's currently known services and writes
-// a ballast.check.v1 record for each, closing the gap where a scheduled check
-// left only a log line and no evidence. The scheduled check is metadata-only
-// (readData is false, unchanged), so every record it writes carries method
-// "metadata": the cheap structural check, NOT a --read-data pass, and NOT a
-// restore test. The check itself always runs; only the evidence write is gated
-// on a state dir and a stable host identity being available.
-func runCheckMaintenance(ctx context.Context, reg *registry, deps orchestrator.Deps, log *slog.Logger, notifier sender) {
+// (destination, repo path) pair among reg's currently known services, one after
+// the other, and writes a ballast.check.v1 record for each. readData selects the
+// method, which the record names: the cheap structural check, or the one that
+// reads all of the data. Neither is a restore test. The one that reads waits for
+// its turn at each repository, see turns. The check itself always runs; only the
+// evidence write is gated on a state dir and a stable host identity being
+// available.
+func runCheckMaintenance(ctx context.Context, reg *registry, deps orchestrator.Deps, log *slog.Logger, notifier sender, readData bool) {
 	seen := make(map[string]bool)
 
 	for _, spec := range reg.specs() {
 		if ctx.Err() != nil {
 			return
 		}
-		key := spec.Destination + "\x00" + spec.RepoPath
+		key := repoKey(spec)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		runCheckOne(ctx, spec, deps, log, notifier)
+		if !readData {
+			runCheckOne(ctx, spec, deps, log, notifier, false)
+			continue
+		}
+		done, ok := reg.turns.read(ctx, key)
+		if !ok {
+			return
+		}
+		runCheckOne(ctx, spec, deps, log, notifier, true)
+		done()
 	}
 }
 
-// runCheckOne builds spec's repo, runs one metadata integrity check, logs the
-// outcome, and writes the record. Anything but a pass is an Error notification
-// with the reason of the record. Only a check that the daemon's own stop cut off
-// sends none, since its outcome says nothing about the repository.
-func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestrator.Deps, log *slog.Logger, notifier sender) {
+// runCheckOne builds spec's repo, runs one integrity check, logs the outcome, and
+// writes the record. Anything but a pass is an Error notification with the reason
+// of the record. Only a check that the daemon's own stop cut off sends none, since
+// its outcome says nothing about the repository.
+func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestrator.Deps, log *slog.Logger, notifier sender, readData bool) {
 	repo, err := orchestrator.BuildRepo(spec, deps.Config, deps.Resolver)
 	if err != nil {
 		log.Error("daemon: maintenance failed", "action", "check", "service", spec.Service, "error", err)
@@ -146,14 +264,14 @@ func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestra
 		RuntimeName: runtimeName,
 		Version:     deps.Version,
 		Trigger:     "schedule",
-		ReadData:    false,
+		ReadData:    readData,
 	})
 
 	// A non-pass does not stop the sweep over the other repositories.
 	if c.Result == "pass" {
-		log.Info("daemon: maintenance completed", "action", "check", "service", spec.Service)
+		log.Info("daemon: maintenance completed", "action", "check", "service", spec.Service, "method", c.Method)
 	} else {
-		log.Error("daemon: maintenance failed", "action", "check", "service", spec.Service, "result", c.Result, "error", *c.Reason)
+		log.Error("daemon: maintenance failed", "action", "check", "service", spec.Service, "method", c.Method, "result", c.Result, "error", *c.Reason)
 		title := "Ballast: integrity check did not finish"
 		if c.Result == "fail" {
 			title = "Ballast: integrity check failed"
@@ -185,7 +303,7 @@ func runMaintenance(ctx context.Context, action string, reg *registry, deps orch
 		if ctx.Err() != nil {
 			return
 		}
-		key := spec.Destination + "\x00" + spec.RepoPath
+		key := repoKey(spec)
 		if seen[key] {
 			continue
 		}

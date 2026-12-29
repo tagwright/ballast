@@ -4,9 +4,11 @@
 package schedule
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -43,6 +45,19 @@ type Job struct {
 	// Run performs the job's work. It receives the Scheduler's Run context,
 	// cancelled when the scheduler is shutting down.
 	Run func(ctx context.Context)
+
+	// Covers names another job whose work this one does too. When the two come
+	// due together, only this one runs. On a period alias this job gets the
+	// other's slot, so that they do come due together.
+	Covers string
+
+	// Before, when set, is called before the job takes a worker slot, so a wait
+	// in it holds up no other job. The function it returns is called at the end.
+	Before func(ctx context.Context) (after func())
+
+	// NoSlot lets the job run beside the others, for one that would keep a slot
+	// from them for hours.
+	NoSlot bool
 }
 
 // Config configures a Scheduler.
@@ -172,7 +187,7 @@ func (s *Scheduler) Check(expr string) error {
 // time. A job whose name already exists is replaced: its prior entry is
 // discarded and a fresh next-fire is computed from the current time.
 func (s *Scheduler) Add(job Job) error {
-	next, err := Parse(job.Name, job.Schedule, s.window, s.splay)
+	next, err := Parse(cmp.Or(job.Covers, job.Name), job.Schedule, s.window, s.splay)
 	if err != nil {
 		return fmt.Errorf("schedule: add %q: %w", job.Name, err)
 	}
@@ -261,6 +276,8 @@ func (s *Scheduler) clock() time.Time {
 // the overlap rule that keeps a slow job from piling up a backlog,
 // including when the scheduler has fallen behind by more than one period.
 //
+// An entry that another ready one covers is not returned, see Job.Covers.
+//
 // When the clock has moved back since the last pass, every entry still waiting
 // for a time on the old clock is given its next firing on the new one.
 func (s *Scheduler) collectDue() (soonest time.Time, ready []*entry) {
@@ -308,6 +325,19 @@ func (s *Scheduler) collectDue() (soonest time.Time, ready []*entry) {
 		}
 	}
 
+	covered := make(map[string]bool)
+	for _, e := range ready {
+		covered[e.job.Covers] = true
+	}
+	ready = slices.DeleteFunc(ready, func(e *entry) bool {
+		if !covered[e.job.Name] {
+			return false
+		}
+		e.running = false
+		s.log.Info("schedule: left out, because a job that covers it runs now", "job", e.job.Name)
+		return true
+	})
+
 	sort.Slice(ready, func(i, j int) bool { return ready[i].job.Name < ready[j].job.Name })
 	return soonest, ready
 }
@@ -332,23 +362,29 @@ func (s *Scheduler) advance(e *entry, from time.Time) bool {
 }
 
 // dispatch runs e's job in a worker goroutine, bounded by the Concurrency
-// semaphore. e.running is already true (set by collectDue); dispatch clears
+// semaphore unless the job has NoSlot. e.running is already true (set by collectDue); dispatch clears
 // it when the job finishes, or immediately if ctx is cancelled before a
 // worker slot is acquired.
 func (s *Scheduler) dispatch(ctx context.Context, e *entry) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-
-		select {
-		case s.sem <- struct{}{}:
-		case <-ctx.Done():
-			s.markDone(e)
-			return
-		}
-		defer func() { <-s.sem }()
-
 		defer s.markDone(e)
+
+		if e.job.Before != nil {
+			defer e.job.Before(ctx)()
+			if ctx.Err() != nil {
+				return
+			}
+		}
+		if !e.job.NoSlot {
+			select {
+			case s.sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-s.sem }()
+		}
 		e.job.Run(ctx)
 	}()
 }

@@ -8,6 +8,7 @@ import (
 	"context"
 	"log"
 	"log/slog"
+	"maps"
 	"os"
 	"runtime"
 	"strings"
@@ -663,5 +664,79 @@ func TestOverlapWarningGoesToTheConfiguredLogger(t *testing.T) {
 			t.Errorf("%d warnings on the configured logger and %d on the default one, want 3 and 0", got, other)
 		}
 		stop()
+	})
+}
+
+// A job that covers another one runs in its place when both are due, and the other
+// runs again at its own next time.
+func TestCollectDueLeavesOutACoveredJob(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	s, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetClock(func() time.Time { return now })
+	for _, job := range []Job{{Name: "check", Schedule: "0 3 * * *"}, {Name: "read", Schedule: "0 3 2 * *", Covers: "check"}, {Name: "other", Schedule: "0 3 * * *"}} {
+		if err := s.Add(job); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []string{"", "check other", "other read", "check other"} {
+		_, ready := s.collectDue()
+		if got := strings.Join(namesOf(ready), " "); got != want {
+			t.Errorf("at %v: %q is ready, want %q", now, got, want)
+		}
+		for _, e := range ready {
+			s.markDone(e)
+		}
+		now = time.Date(2026, 1, now.Day(), 3, 0, 0, 0, time.UTC)
+		if want != "" {
+			now = now.AddDate(0, 0, 1)
+		}
+	}
+}
+
+// With one slot, a job that waits in Before does not have it, and one with NoSlot
+// takes none.
+func TestWaitingAndSlotlessJobsLeaveTheSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := New(Config{Concurrency: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		start, ran := time.Now(), map[string]time.Duration{}
+		var mu sync.Mutex
+		run := func(name string, takes time.Duration) func(context.Context) {
+			return func(context.Context) {
+				mu.Lock()
+				ran[name] = time.Since(start)
+				mu.Unlock()
+				time.Sleep(takes)
+			}
+		}
+		after := 0
+		for _, job := range []Job{
+			{Name: "a waits", Run: run("a waits", 0), Before: func(context.Context) func() {
+				time.Sleep(time.Hour)
+				return func() { after++ }
+			}},
+			{Name: "b has no slot", Run: run("b has no slot", 2*time.Hour), NoSlot: true},
+			{Name: "c is short", Run: run("c is short", time.Second)},
+		} {
+			job.Schedule = "@every 10h"
+			if err := s.Add(job); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); s.Run(ctx) }()
+		time.Sleep(15 * time.Hour)
+		cancel()
+		<-done
+		want := map[string]time.Duration{"a waits": 11 * time.Hour, "b has no slot": 10 * time.Hour, "c is short": 10 * time.Hour}
+		if !maps.Equal(ran, want) || after != 1 {
+			t.Errorf("ran at %v with %d calls after, want %v and 1", ran, after, want)
+		}
 	})
 }
