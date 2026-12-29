@@ -15,7 +15,11 @@ changes.
   `dataset` of the record now names the dump.
 - Without a `ballast.verify.probe`, or with several streams, such a verify is still
   `inconclusive`. The reason now says what to set. v00.07.00 took the newest dump of
-  any stream.
+  any stream. It is also `inconclusive` when a mistake leaves out the files, such as a
+  mistyped `ballast.volumes` or a missing `host_roots` entry. The reason names it.
+- **A container that is made anew while its backup waits is backed up.** Behind a long
+  job of another service, the backup went on with the old container. With
+  `ballast.stop`, a stream or a hook it then failed.
 
 ### New
 
@@ -28,7 +32,7 @@ changes.
   it misses a file that has gone bad on the disk. The setting is off by default,
   because the check can take hours and many storage providers bill for it.
   [LABELS.md](docs/LABELS.md#checks-on-a-schedule) says what a backup does in the
-  meantime.
+  meantime. An Error alert says so when a job has waited for a day.
 
 ## v00.07.01
 

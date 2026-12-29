@@ -100,12 +100,18 @@ restic lets nothing else use a repository during a check. While the data is read
 
 - **The backup of that repository waits.** It starts when its check ends. If the
   next backup comes due while one still waits, that one is left out. So a repository
-  that takes more than a day to read misses a backup.
+  that takes more than a day to read misses a backup. A container that is made anew
+  while its backup waits gets that backup too.
 - **All other backups run on time.** This check does not count for `concurrency`, so
   restic can run twice at once and needs the memory for it.
 - **Prune, a scheduled verify and the plain check wait too.**
 - **A command you run by hand does not wait as long.** `ballast backup` of that
   service gives up after two minutes and says that the repository is locked.
+
+The check in turn waits for a job that is already at the repository. When a job has
+waited for a day, on either side, one Error alert says which job it is, what it waits
+for and what to do. For the backup and the verify of a service, `notify.suppress`
+mutes it.
 
 `check_schedule` works differently. That check is short and takes one of the
 `concurrency` places. With the default of 1, a backup that comes due starts when the
@@ -153,7 +159,7 @@ off, without an alert, and the next one is at the next scheduled time.
 | `notify.suppress` | bool | `false` | Mutes this service's alert-channel notifications: its backups, both success and failure, and its scheduled verifies. [Alerts about its labels](#alerts-about-labels) still come through. The Gatus-style telemetry/health push still runs, since it isn't an alert. |
 | `notify.on-success` | bool | `false` | Notifies this service's successful backups at Warning level instead of Info, so successes surface on channels configured to only forward warnings and errors. Failures already notify at Error and are unaffected. |
 | `verify` | bool | `false` | Bare opt-in: a service carrying any `verify.*` label (or a bare `verify`) has a backup-time manifest built for it, and can be checked with `ballast verify`. |
-| `verify.mode` | `files`, `container`, `stream-restore` | `files` | The restore mechanism. `files` restores to a scratch directory and diffs the restored tree against the backup-time manifest. For a service that backs up no files and has one stream, it restores the newest dump of that stream and `verify.probe` tests it. With several streams, use `stream-restore`. `container` restores volume data into fresh scratch volumes, boots a throwaway copy of the service image with them attached on an isolated network, and runs the probe inside it. Every named volume of the container has to be in the snapshot, except those that `volumes.exclude` or `discover_exclude` leaves out. They are empty in the test, and the record names them. If any other volume is missing, or all are left out, the verify is `inconclusive`. A volume that `volumes` does not list counts as missing until `volumes.exclude` names it. `stream-restore` restores a streamed dump to scratch, boots a throwaway container of the declared image on an isolated network, pipes the dump into the restore client on its stdin, and runs the probe there. |
+| `verify.mode` | `files`, `container`, `stream-restore` | `files` | The restore mechanism. `files` restores to a scratch directory and diffs the restored tree against the backup-time manifest. For a service that backs up no files and has one stream, it restores the newest dump of that stream and `verify.probe` tests it. With several streams, use `stream-restore`. When a mistake leaves out all of the files, such as a mistyped `volumes` or a missing `host_roots` entry, the verify is `inconclusive` and names it. `container` restores volume data into fresh scratch volumes, boots a throwaway copy of the service image with them attached on an isolated network, and runs the probe inside it. Every named volume of the container has to be in the snapshot, except those that `volumes.exclude` or `discover_exclude` leaves out. They are empty in the test, and the record names them. If any other volume is missing, or all are left out, the verify is `inconclusive`. A volume that `volumes` does not list counts as missing until `volumes.exclude` names it. `stream-restore` restores a streamed dump to scratch, boots a throwaway container of the declared image on an isolated network, pipes the dump into the restore client on its stdin, and runs the probe there. |
 | `verify.probe` | string | unset | Shell command run in the throwaway container (`container` and `stream-restore`) or against the scratch directory (`files`); exit 0 is a pass. In `files` mode, whatever the probe left running is ended with it. Required for `container` and `stream-restore`. |
 | `verify.expect` | string | unset | Optional check on the probe's stdout. A bare value is a **literal substring** the stdout must contain; prefix with `re:` to match as a **regular expression** instead (e.g. `re:^[1-9][0-9]*$` for a row-count assertion). A bare value is never interpreted as a regex, so metacharacters in a literal expect (a version like `1.0`) match literally rather than silently broadening the match into a false pass. An explicit `re:` pattern that does not compile matches nothing (fail closed). The first 1 MiB of the output is searched. Longer output without a match there is `inconclusive`, not a fail. |
 | `verify.timeout` | Go duration | `10m` | Wall clock for the whole verify, including image pull and container start. `ballast verify --timeout <dur>` overrides it for a single invocation. |
