@@ -371,7 +371,7 @@ func resolveMounts(c runtime.Container, norm map[string]string, cfg *config.Conf
 		target, ok := translateHostPath(m.Source, cfg.HostRoots)
 		if !ok {
 			warnings = append(warnings, fmt.Sprintf(
-				"mount %s (host source %q) does not resolve under any BALLAST_HOST_ROOTS entry, skipped",
+				"no host_roots entry covers mount %s (host source %q), so it is skipped",
 				mountLabel(m), m.Source))
 			continue
 		}

@@ -642,11 +642,12 @@ func (r *run) sweepOrphan(ctx context.Context, prov runtime.Provisioner, id stri
 // each of its streams on their own, so the most recent is the most recent of the
 // kind the mode restores. Only when no snapshot of the service says its kind is it
 // the most recent of them all. A service that backs up no files, only a dump, has
-// that dump tested by the probe of files mode, see onlyDump. It records the resolved id and time on the record.
-// A listing failure is a backup-engine/repository error (the repository could not
-// be listed or opened), classified "other" -- deliberately NOT
-// "runtime_unavailable", which names only a missing container-runtime provisioning
-// capability. On no match it returns snapshot_missing. ok is true only when a snapshot was resolved.
+// that dump tested by the probe of files mode, see onlyDump. It records the
+// resolved id and time on the record. A listing failure is a
+// backup-engine/repository error (the repository could not be listed or opened),
+// classified "other" -- deliberately NOT "runtime_unavailable", which names only a
+// missing container-runtime provisioning capability. On no match it returns
+// snapshot_missing. ok is true only when a snapshot was resolved.
 func (r *run) resolveSnapshot(snapshotReq string) (engine.Snapshot, bool) {
 	snaps, err := r.d.Engine.Snapshots(r.vctx, r.d.Repo)
 	if err != nil {
@@ -704,11 +705,14 @@ func (r *run) resolveSnapshot(snapshotReq string) (engine.Snapshot, bool) {
 }
 
 // onlyDump returns the stream whose dump files mode tests for a service that backs
-// up no files, or what keeps it from testing one. Of several streams, the newest
+// up no files, or what keeps it from testing one. A service whose files are left
+// out by mistake must not pass by its dump. Of several streams, the newest
 // snapshot is from the dump that ended last, so the probe would get another file
 // from one night to the next.
 func (r *run) onlyDump() (id, problem string) {
 	switch {
+	case r.spec.NoPaths != "":
+		return "", "the service should back up files and backs up none: " + r.spec.NoPaths + ". Fix that, or set ballast.volumes=none to save only the dump"
 	case len(r.spec.Streams) > 1:
 		return "", fmt.Sprintf("the service backs up no files and has %d streams, and mode files cannot tell which of their dumps the probe is for. Set ballast.verify.mode=stream-restore, or name the snapshot with --snapshot", len(r.spec.Streams))
 	case r.spec.Verify.Probe == "":

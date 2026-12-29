@@ -1038,6 +1038,7 @@ func TestFilesModeTestsADump(t *testing.T) {
 	for name, tc := range map[string]struct {
 		labels   map[string]string
 		volumes  string
+		mount    string // on the host, /srv/data if empty, "none" for none
 		probe    string
 		snaps    string // stream=file=content, oldest first, split at a comma
 		request  string
@@ -1060,6 +1061,15 @@ func TestFilesModeTestsADump(t *testing.T) {
 			result: "inconclusive", code: "snapshot_missing", reason: []string{"2 streams", "ballast.verify.mode=stream-restore", "--snapshot"}},
 		"two streams, and a snapshot that is named": {labels: two, volumes: "none", probe: probe,
 			snaps: "db=app.sql=" + good + ",wiki=wiki.sql=" + good, request: "a0", result: "pass", snapshot: "a0"},
+		"a mistyped volume": {labels: one, volumes: "/dta", probe: probe, snaps: "db=app.sql=" + good, result: "inconclusive", code: "snapshot_missing",
+			reason: []string{`should back up files and backs up none: ballast.volumes token "/dta" on container "app" matches no eligible mount. Fix that, or set ballast.volumes=none`}},
+		"a mount that no host_roots entry covers": {labels: one, mount: "/opt/data", probe: probe, snaps: "db=app.sql=" + good, result: "inconclusive", code: "snapshot_missing",
+			reason: []string{`should back up files and backs up none: no host_roots entry covers mount /data (host source "/opt/data"), so it is skipped. Fix that, or set ballast.volumes=none`}},
+		"both mistakes": {labels: one, volumes: "/data,/dta", mount: "/opt/data", probe: probe, snaps: "db=app.sql=" + good,
+			result: "inconclusive", code: "snapshot_missing", reason: []string{`"/dta"`, ", and no host_roots entry"}},
+		"a mount that is left out by name": {labels: map[string]string{"ballast.stream.db.command": "dump", "ballast.stream.db.filename": "app.sql", "ballast.volumes.exclude": "/data"},
+			probe: probe, snaps: "db=app.sql=" + good, result: "pass", snapshot: "a0"},
+		"no mounts": {labels: one, mount: "none", probe: probe, snaps: "db=app.sql=" + good, result: "pass", snapshot: "a0"},
 		"a service that backs up files too": {labels: one, volumes: "/data", probe: probe, snaps: "db=app.sql=" + good,
 			result: "inconclusive", code: "snapshot_missing", reason: []string{"holds its files"}},
 	} {
@@ -1073,7 +1083,10 @@ func TestFilesModeTestsADump(t *testing.T) {
 			c := runtime.Container{
 				ID: "abc123def456", Name: "app", Image: "postgres:16",
 				Labels: map[string]string{"ballast.enable": "true", "ballast.volumes": tc.volumes, "ballast.verify.mode": "files"},
-				Mounts: []runtime.Mount{{Type: runtime.MountBind, Source: "/srv/data", Destination: "/data"}},
+				Mounts: []runtime.Mount{{Type: runtime.MountBind, Source: cmp.Or(tc.mount, "/srv/data"), Destination: "/data"}},
+			}
+			if tc.mount == "none" {
+				c.Mounts = nil
 			}
 			maps.Copy(c.Labels, tc.labels)
 			if tc.probe != "" {

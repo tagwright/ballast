@@ -121,6 +121,9 @@ func Discover(c runtime.Container, cfg *config.Config) (*BackupSpec, []string, e
 	backed, volWarnings := resolveMounts(c, norm, cfg)
 	spec.Paths, spec.Sources = hostPaths(backed)
 	spec.NotSaved = notSaved(c.Mounts, backed, norm, cfg)
+	if len(backed) == 0 {
+		spec.NoPaths = strings.Join(volWarnings, ", and ")
+	}
 	if spec.Verify.Include != "" || spec.Verify.IncludeNewest != "" {
 		if w := mapInclude(&spec.Verify, backed); w != "" {
 			volWarnings = append(volWarnings, w)

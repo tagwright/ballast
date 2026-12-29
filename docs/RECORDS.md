@@ -182,7 +182,8 @@ Field by field (see the schema for exact types and the null rules):
   only has snapshots of other services. For a service that backs up no files and has
   one stream, `files` takes the newest dump of that stream and has the probe test it.
   Without a probe, or with several streams, that is `snapshot_missing` too, and the
-  reason says what to set. An id is taken as given. `snapshot_id` and
+  reason says what to set. So it is for a service whose files are all left out by
+  mistake, and the reason names the mistake. An id is taken as given. `snapshot_id` and
   `snapshot_time` are the snapshot actually resolved and restored, `null` only
   when none could be resolved (`snapshot_missing`).
 - `mode` is the one closed enum on this seam: `files`, `container`, or

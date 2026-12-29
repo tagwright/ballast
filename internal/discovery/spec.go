@@ -27,6 +27,11 @@ type BackupSpec struct {
 	Paths   []string // resolved host-visible paths for filesystem backup
 	Sources []string // what the host calls each of Paths, in the same order, see ResolveLinks
 
+	// NoPaths says why Paths is empty when that is a mistake: ballast.volumes names
+	// no mount there is, or no mount could be read. It is empty for a service that
+	// asks for no backup of files.
+	NoPaths string
+
 	// NotSaved has every mount of the container that is not in Paths, by its path in
 	// the container.
 	NotSaved map[string]NotSaved
