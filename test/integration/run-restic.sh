@@ -36,7 +36,9 @@
 #   a lock.
 #
 #   internal/cli: which snapshot "ballast restore" takes from a repository that
-#   holds more than the files of one service, and what it says about the rest.
+#   holds more than the files of one service, and what it says about the rest. And
+#   "ballast check" of an app whose container is gone: a good repository, a damaged
+#   pack, and a path where there is none.
 #
 # Like run-verify-partial.sh this is deliberately NOT a Docker-container itest:
 # restic_lock_itest_test.go, exclude_itest_test.go, check_itest_test.go, restore_itest_test.go and retention_itest_test.go
@@ -82,7 +84,7 @@ REQUIRED_TESTS="TestRealResticLockCancelPathsBackup TestRealResticLockCancelStdi
 TestRealResticSharedFilenameKeepsEveryDump TestRealResticKeepTagsAloneKeepsTheNewest TestRealResticKeepTagsOverAPolicyOfNothing TestRealResticNegativeValueDeletesNothing TestRealResticSymlinkedMountIsRestored TestRealResticVolumeBelowALinkedFolder TestRealResticUnreadableLinkSavesTheRest TestRealResticTwoHostsKeepEverySnapshot TestRealResticOverlappingBackupsKeepEverySnapshot TestRealResticSwappedOrderKeepsEverySnapshot TestRealResticSecondHostInTheDaytime TestRealResticSecondHostBeforeTheFirstHasATag TestRealResticRebuiltHost TestRealResticRebuiltHostCleansUp TestRealResticClockWasAhead TestRealResticFirstRunAfterAnUpgrade TestRealResticOldHostThatSavesOnlyADump
 TestRealResticExcludes TestRealResticFilesVerify TestRealResticExcludesWithoutAListing TestRealResticVerifyAfterTheLinkMoved TestRealResticVerifyOfAnEarlierRelease TestRealResticContainerVerify
 TestRealResticCheckRecords TestRealResticCheckCutOff
-TestRealResticRestoreTakesTheRightSnapshot"
+TestRealResticRestoreTakesTheRightSnapshot TestRealResticCheckWithoutTheContainer"
 
 log() { printf '\n=== %s ===\n' "$1"; }
 

@@ -5,6 +5,7 @@ package cli
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tagwright/ballast/internal/record"
 	"github.com/tagwright/ballast/internal/secret"
 	"github.com/tagwright/ballast/internal/testdata/testscript"
 )
@@ -393,11 +395,20 @@ func TestFlagsNameTheRepository(t *testing.T) {
 			for _, repo := range []string{"/repos/app", "/repos/teams/app", "/repos/old/app", "/offsite/app", "/offsite/teams/app", "/offsite/old/app"} {
 				h.saved(repo, "app", "fs")
 			}
-			for _, cmd := range [][]string{{"snapshots", "app"}, {"restore", "app", "--target", h.dir + "/out"}} {
+			for _, cmd := range [][]string{{"snapshots", "app"}, {"restore", "app", "--target", h.dir + "/out"}, {"check", "app", "--json"}} {
 				r := h.run(append(cmd, tc.flags...)...)
-				want := "snapshots --json"
-				if cmd[0] == "restore" {
-					want = "restore 11111111aaaa --target " + h.dir + "/out"
+				want := map[string]string{"snapshots": "snapshots --json", "restore": "restore 11111111aaaa --target " + h.dir + "/out", "check": "check"}[cmd[0]]
+				if cmd[0] == "check" {
+					// One line of records before the app went and after.
+					id := strings.Replace(strings.Replace(tc.repo, "/repos/", "local:", 1), "/offsite/", "offsite:", 1)
+					ref := map[string]string{}
+					if tc.labels != nil {
+						ref = map[string]string{"container_id": "id-app-1", "container_name": "app-1"}
+					}
+					var c record.Check
+					if err := json.Unmarshal([]byte(r.stdout), &c); err != nil || c.Service != "app" || c.RepoID != id || c.Result != "pass" || c.RuntimeRef == nil || !maps.Equal(c.RuntimeRef, ref) {
+						t.Errorf("record of the check: %v, service=%q repo_id=%q result=%q runtime_ref=%v, want app, %s, pass, %v", err, c.Service, c.RepoID, c.Result, c.RuntimeRef, id, ref)
+					}
 				}
 				if r.exit != 0 || !r.ran(tc.repo, tc.pw, want) {
 					t.Errorf("%s: exit %d, want restic to run %q on %s with password %q\n%v", cmd[0], r.exit, want, tc.repo, tc.pw, r)
@@ -469,6 +480,10 @@ func TestFlagsThatCannotTakeEffect(t *testing.T) {
 		{[]string{"snapshots", "app", "--destination", ""}, "--destination is empty"},
 		{[]string{"snapshots", "--destination", "offsite"}, "need the name of a service"},
 		{append(restore, "--destination", "nowhere"), `unknown destination "nowhere"`},
+		{[]string{"check", "app", "--destination", ""}, "--destination is empty"},
+		{[]string{"check", "app", "--destination", "nowhere"}, `unknown destination "nowhere"`},
+		{[]string{"check", "gone"}, "pass --destination"},
+		{[]string{"check", "../gone", "--destination", "local"}, "invalid service name"},
 	} {
 		r := h.run(tc.args...)
 		if r.exit != 1 || len(r.restic) > 0 {

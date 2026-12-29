@@ -10,7 +10,6 @@ import (
 
 	"github.com/tagwright/ballast/internal/check"
 	"github.com/tagwright/ballast/internal/hostid"
-	"github.com/tagwright/ballast/internal/orchestrator"
 	"github.com/tagwright/ballast/internal/record"
 )
 
@@ -21,6 +20,7 @@ func newCheckCmd(version string) *cobra.Command {
 		readData    bool
 		jsonOut     bool
 		requestedBy string
+		flags       repoFlags
 	)
 
 	cmd := &cobra.Command{
@@ -45,8 +45,12 @@ An integrity check is NOT a restore test: use "ballast verify" for the separate
 evidence that a snapshot actually restores. The method is recorded on the
 record so a metadata check is never mistaken for a data read downstream.
 
-<service>'s container must be running now and discoverable via its ballast.*
-(or tagwright.backup.*) labels. The check result is reflected in the exit
+The repository is the one the ballast.* labels of the service's container name,
+as for a scheduled backup. --destination, --repo-path and --password-secret each
+replace what the labels say, and stderr says so. With --destination this also
+works once the container, and its labels, are gone.
+
+The check result is reflected in the exit
 status (0 for pass, non-zero for fail or inconclusive). With --json the
 ballast.check.v1 record is written to stdout (and, as always, to the state
 directory).
@@ -57,6 +61,9 @@ record is the local manual-path record it is today.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service := args[0]
+			if err := notEmpty(cmd, "destination", "repo-path", "password-secret"); err != nil {
+				return err
+			}
 
 			d, err := buildCommonDeps(cfgFile)
 			if err != nil {
@@ -73,18 +80,13 @@ record is the local manual-path record it is today.`,
 			}
 
 			ctx := cmd.Context()
-			found, err := requireService(ctx, d, service)
+			spec, repo, err := resolveRepo(ctx, d, service, flags, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
 
-			repo, err := orchestrator.BuildRepo(found.spec, d.Config, d.Resolver)
-			if err != nil {
-				return fmt.Errorf("build repo for %q: %w", service, err)
-			}
-
 			params := check.Params{
-				Spec:        found.spec,
+				Spec:        spec,
 				HostID:      hostID,
 				RuntimeName: firstNonEmptyCLI(d.Config.Runtime, "docker"),
 				Version:     version,
@@ -137,6 +139,7 @@ record is the local manual-path record it is today.`,
 		},
 	}
 
+	flags.add(cmd)
 	cmd.Flags().BoolVar(&readData, "read-data", false, "read and re-hash every pack's data (restic check --read-data); default checks structure and metadata only")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit the ballast.check.v1 record for the check on stdout")
 	cmd.Flags().StringVar(&requestedBy, "requested-by", "", `record this check as remotely requested by the given identity (sets trigger "remote"); unset keeps the manual trigger`)

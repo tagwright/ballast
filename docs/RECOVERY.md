@@ -144,12 +144,28 @@ ballast restore <service> --destination <name> [--repo-path <path>] [--password-
   service that had `ballast.password-secret`. It takes the name of the secret and
   never the password.
 
+### Check the backups of an app that is gone
+
+Nothing checks the repository of an app once its container is gone. `ballast check`
+does it by hand and takes the same flags:
+
+```
+ballast check <service> --destination <name> [--repo-path <path>] [--password-secret <secret name>] [--read-data]
+```
+
+The record goes on where those from before the container went end. With
+`--read-data` restic also reads all of the backed-up data. Do that once after you
+retire an app: its repository does not change any more. A path with no repository is
+`inconclusive`, and Ballast makes nothing there.
+
+### When the flags and the labels differ
+
 A flag also counts while the container exists, so you can restore from another
 copy than the one the labels name. Each flag replaces only its own label. The
 rest still comes from the labels, `ballast.password-secret` included. stderr says
 which repository is used when it is not the one of the labels.
 
-With `--destination`, a restore also goes on when Ballast cannot read the labels:
+With `--destination`, a command also goes on when Ballast cannot read the labels:
 no engine answers, a label is wrong, or two running containers have the name. A
 warning on stderr says so.
 

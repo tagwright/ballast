@@ -352,9 +352,10 @@ func discoverServices(ctx context.Context, d *commonDeps, stderr io.Writer) (spe
 // repoID names a service's repository as <destination>:<repo path>.
 func repoID(spec *discovery.BackupSpec) string { return spec.Destination + ":" + spec.RepoPath }
 
-// repoFlags are the flags with which "ballast restore" and "ballast snapshots"
-// name a repository. One that is given counts for more than the labels of the
-// service's container, and is all there is once that container is gone.
+// repoFlags are the flags with which "ballast restore", "ballast snapshots" and
+// "ballast check" name a repository. One that is given counts for more than the
+// labels of the service's container, and is all there is once that container is
+// gone.
 type repoFlags struct {
 	destination, repoPath, passwordSecret string
 }
@@ -382,12 +383,15 @@ func notEmpty(cmd *cobra.Command, names ...string) error {
 const lookupTimeout = 10 * time.Second
 
 // resolveRepo resolves the repository of service, the same way for "ballast
-// snapshots" and "ballast restore". The labels of the service's container name
-// it, exactly as for a scheduled backup, and each flag that is given replaces
-// what they say. With --destination the command does not need the container, so
-// it goes on when there is none, or when its labels cannot be read. stderr gets
-// every way in which the repository is not the one of the labels.
-func resolveRepo(ctx context.Context, d *commonDeps, service string, flags repoFlags, stderr io.Writer) (engine.Repo, error) {
+// snapshots", "ballast restore" and "ballast check". The labels of the service's
+// container name it, exactly as for a scheduled backup, and each flag that is
+// given replaces what they say. With --destination the command does not need the
+// container, so it goes on when there is none, or when its labels cannot be read.
+// stderr gets every way in which the repository is not the one of the labels.
+//
+// spec says which repository that is, and which container, if there is one. It
+// has nothing else of the labels.
+func resolveRepo(ctx context.Context, d *commonDeps, service string, flags repoFlags, stderr io.Writer) (spec *discovery.BackupSpec, repo engine.Repo, err error) {
 	lookup, cancel := ctx, context.CancelFunc(func() {})
 	if flags.destination != "" {
 		lookup, cancel = context.WithTimeout(ctx, lookupTimeout)
@@ -396,11 +400,11 @@ func resolveRepo(ctx context.Context, d *commonDeps, service string, flags repoF
 	c, err := findService(lookup, d, service)
 	switch {
 	case ctx.Err() != nil:
-		return engine.Repo{}, ctx.Err()
+		return nil, engine.Repo{}, ctx.Err()
 	case flags.destination == "" && err != nil:
-		return engine.Repo{}, fmt.Errorf("%w. To name the repository yourself, pass --destination (and --repo-path, if it is not the service name)", err)
+		return nil, engine.Repo{}, fmt.Errorf("%w. To name the repository yourself, pass --destination (and --repo-path, if it is not the service name)", err)
 	case flags.destination == "" && c == nil:
-		return engine.Repo{}, fmt.Errorf(
+		return nil, engine.Repo{}, fmt.Errorf(
 			"service %q not found via Docker discovery; pass --destination (and --repo-path, if it differs from the service name) for disaster recovery",
 			service)
 	}
@@ -409,12 +413,13 @@ func resolveRepo(ctx context.Context, d *commonDeps, service string, flags repoF
 		// The error does not repeat the value, which can be a password given by
 		// mistake.
 		if _, err := d.Resolver(flags.passwordSecret); err != nil {
-			return engine.Repo{}, fmt.Errorf("--password-secret: ballast cannot read a secret of that name in %s or from the environment. The flag takes the name of a secret, not the password", d.Config.SecretsDir)
+			return nil, engine.Repo{}, fmt.Errorf("--password-secret: ballast cannot read a secret of that name in %s or from the environment. The flag takes the name of a secret, not the password", d.Config.SecretsDir)
 		}
 	}
 
-	spec := &discovery.BackupSpec{Service: service}
+	spec = &discovery.BackupSpec{Service: service}
 	if c != nil {
+		spec.Project, spec.ContainerID, spec.ContainerName = c.spec.Project, c.spec.ContainerID, c.spec.ContainerName
 		spec.Destination, spec.RepoPath, spec.PasswordSecret = c.spec.Destination, c.spec.RepoPath, c.spec.PasswordSecret
 	}
 	labels := *spec
@@ -434,5 +439,6 @@ func resolveRepo(ctx context.Context, d *commonDeps, service string, flags repoF
 		fmt.Fprintf(stderr, "using the password in secret %q, as --password-secret says, and not the one the labels of container %s point to\n", spec.PasswordSecret, c.container.Name)
 	}
 
-	return orchestrator.BuildRepo(spec, d.Config, d.Resolver)
+	repo, err = orchestrator.BuildRepo(spec, d.Config, d.Resolver)
+	return spec, repo, err
 }

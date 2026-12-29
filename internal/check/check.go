@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"strings"
 	"time"
 
@@ -152,16 +153,16 @@ func newULID() string {
 	return id
 }
 
-// runtimeRef builds the open runtime locator map: container name and id always,
-// compose project only when the service belongs to one.
+// runtimeRef builds the open runtime locator map: container name and id, and the
+// compose project when the service belongs to one. It is empty for a service
+// whose container is gone.
 func runtimeRef(spec *discovery.BackupSpec) map[string]string {
 	ref := map[string]string{
-		"container_name": spec.ContainerName,
-		"container_id":   spec.ContainerID,
+		"container_name":  spec.ContainerName,
+		"container_id":    spec.ContainerID,
+		"compose_project": spec.Project,
 	}
-	if spec.Project != "" {
-		ref["compose_project"] = spec.Project
-	}
+	maps.DeleteFunc(ref, func(_, value string) bool { return value == "" })
 	return ref
 }
 

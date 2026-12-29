@@ -61,7 +61,7 @@ work, is named on stderr, and the exit status is then 1.`,
 
 			if len(args) == 1 {
 				service := args[0]
-				repo, err := resolveRepo(ctx, d, service, flags, stderr)
+				_, repo, err := resolveRepo(ctx, d, service, flags, stderr)
 				if err != nil {
 					return err
 				}

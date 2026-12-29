@@ -358,7 +358,9 @@ Field by field (see the schema for exact types and the null rules):
   do on a run or verify record. `ballast check --requested-by <who>` sets
   `trigger` to `remote` and `requested_by` to `<who>`; without it the local CLI
   path records `manual`, and the daemon's scheduled check records `schedule`,
-  each with a null `requested_by`.
+  each with a null `requested_by`. For an app whose container is gone,
+  `ballast check <service> --destination <name>` records an empty `runtime_ref`.
+  `service` and `repo_id` are the same as before, so its records go on in one line.
 - `method` is the critical distinction, and it must not be lost or blurred:
   - `metadata` is `restic check`: it walks the repository's structure and index
     and confirms every referenced pack and blob is present and internally

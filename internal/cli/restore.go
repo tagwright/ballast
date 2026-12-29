@@ -63,7 +63,7 @@ taken as it is.`,
 			defer func() { _ = d.Runtime.Close() }()
 
 			ctx := cmd.Context()
-			repo, err := resolveRepo(ctx, d, service, flags, cmd.ErrOrStderr())
+			_, repo, err := resolveRepo(ctx, d, service, flags, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
