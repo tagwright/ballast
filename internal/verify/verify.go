@@ -641,7 +641,8 @@ func (r *run) sweepOrphan(ctx context.Context, prov runtime.Provisioner, id stri
 // whose id has snapshotReq as a prefix. A backup saves the files of a service and
 // each of its streams on their own, so the most recent is the most recent of the
 // kind the mode restores. Only when no snapshot of the service says its kind is it
-// the most recent of them all. It records the resolved id and time on the record.
+// the most recent of them all. A service that backs up no files, only a dump, has
+// that dump tested by the probe of files mode, see onlyDump. It records the resolved id and time on the record.
 // A listing failure is a backup-engine/repository error (the repository could not
 // be listed or opened), classified "other" -- deliberately NOT
 // "runtime_unavailable", which names only a missing container-runtime provisioning
@@ -661,16 +662,23 @@ func (r *run) resolveSnapshot(snapshotReq string) (engine.Snapshot, bool) {
 	var chosen engine.Snapshot
 	found := false
 	if snapshotReq == "" || snapshotReq == "latest" {
-		want, holds := "fs", "its files"
+		is, holds := func(kind string) bool { return kind == "fs" }, "its files"
 		if r.spec.Verify.Mode == discovery.VerifyModeStreamRestore {
-			want, holds = "stream=", "a stream"
+			is, holds = func(kind string) bool { return strings.HasPrefix(kind, "stream=") }, "a stream"
+		} else if r.spec.Verify.Mode == discovery.VerifyModeFiles && len(r.spec.Paths) == 0 && len(r.spec.Streams) > 0 {
+			id, problem := r.onlyDump()
+			if problem != "" {
+				r.inconclusive("snapshot_missing", problem)
+				return engine.Snapshot{}, false
+			}
+			is, holds = func(kind string) bool { return kind == "stream="+id }, fmt.Sprintf("a dump of its stream %q", id)
 		}
 		own, others := engine.SavedFor(snaps, r.spec.Service)
 		if len(own) == 0 {
 			r.inconclusive("snapshot_missing", fmt.Sprintf("no snapshot in the repository was saved for service %q, only for %s", r.spec.Service, discovery.QuoteList(others)))
 			return engine.Snapshot{}, false
 		}
-		chosen, found = engine.Latest(own, func(kind string) bool { return strings.HasPrefix(kind, want) })
+		chosen, found = engine.Latest(own, is)
 		if !found {
 			r.inconclusive("snapshot_missing", fmt.Sprintf("no snapshot of the service in the repository holds %s, which mode %s restores", holds, r.spec.Verify.Mode))
 			return engine.Snapshot{}, false
@@ -693,6 +701,20 @@ func (r *run) resolveSnapshot(snapshotReq string) (engine.Snapshot, bool) {
 	r.v.SnapshotID = &id
 	r.v.SnapshotTime = &st
 	return chosen, true
+}
+
+// onlyDump returns the stream whose dump files mode tests for a service that backs
+// up no files, or what keeps it from testing one. Of several streams, the newest
+// snapshot is from the dump that ended last, so the probe would get another file
+// from one night to the next.
+func (r *run) onlyDump() (id, problem string) {
+	switch {
+	case len(r.spec.Streams) > 1:
+		return "", fmt.Sprintf("the service backs up no files and has %d streams, and mode files cannot tell which of their dumps the probe is for. Set ballast.verify.mode=stream-restore, or name the snapshot with --snapshot", len(r.spec.Streams))
+	case r.spec.Verify.Probe == "":
+		return "", "the service backs up no files, only a dump, and mode files has nothing to compare a dump with. Set ballast.verify.probe to a command that tests it, or ballast.verify.mode=stream-restore"
+	}
+	return r.spec.Streams[0].ID, ""
 }
 
 // --- small pure helpers ----------------------------------------------------

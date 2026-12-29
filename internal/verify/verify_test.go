@@ -1027,6 +1027,95 @@ func TestLatestIsOfTheKindTheModeRestores(t *testing.T) {
 	}
 }
 
+// A service that backs up no files, only a dump, has the dump tested by the probe
+// of files mode. Which dump that is never depends on when one ended.
+func TestFilesModeTestsADump(t *testing.T) {
+	const good, bad = "CREATE TABLE users;", "pg_dump: error"
+	one := map[string]string{"ballast.stream.db.command": "dump", "ballast.stream.db.filename": "app.sql"}
+	two := map[string]string{"ballast.stream.db.command": "dump", "ballast.stream.db.filename": "app.sql",
+		"ballast.stream.wiki.command": "dump", "ballast.stream.wiki.filename": "wiki.sql"}
+	const probe = "grep -q 'CREATE TABLE' app.sql"
+	for name, tc := range map[string]struct {
+		labels   map[string]string
+		volumes  string
+		probe    string
+		snaps    string // stream=file=content, oldest first, split at a comma
+		request  string
+		result   string
+		code     string
+		reason   []string
+		snapshot string
+	}{
+		"a good dump": {labels: one, volumes: "none", probe: probe, snaps: "db=app.sql=" + good, result: "pass", snapshot: "a0"},
+		"a bad dump":  {labels: one, volumes: "none", probe: probe, snaps: "db=app.sql=" + good + ",db=app.sql=" + bad, result: "fail", code: "probe_failed", snapshot: "a1"},
+		"a newer dump of a stream that is gone": {labels: one, volumes: "none", probe: probe,
+			snaps: "db=app.sql=" + good + ",db2=app.sql=" + bad, result: "pass", snapshot: "a0"},
+		"only a dump of a stream that is gone": {labels: one, volumes: "none", probe: probe,
+			snaps: "db2=app.sql=" + good, result: "inconclusive", code: "snapshot_missing", reason: []string{`holds a dump of its stream "db"`}},
+		"no probe": {labels: one, volumes: "none", snaps: "db=app.sql=" + good,
+			result: "inconclusive", code: "snapshot_missing", reason: []string{"Set ballast.verify.probe"}},
+		"no probe, and a snapshot that is named": {labels: one, volumes: "none", snaps: "db=app.sql=" + good, request: "a0",
+			result: "inconclusive", code: "other", reason: []string{"no backup-time manifest", "ballast.verify.probe"}, snapshot: "a0"},
+		"two streams": {labels: two, volumes: "none", probe: probe, snaps: "wiki=wiki.sql=" + good + ",db=app.sql=" + good,
+			result: "inconclusive", code: "snapshot_missing", reason: []string{"2 streams", "ballast.verify.mode=stream-restore", "--snapshot"}},
+		"two streams, and a snapshot that is named": {labels: two, volumes: "none", probe: probe,
+			snaps: "db=app.sql=" + good + ",wiki=wiki.sql=" + good, request: "a0", result: "pass", snapshot: "a0"},
+		"a service that backs up files too": {labels: one, volumes: "/data", probe: probe, snaps: "db=app.sql=" + good,
+			result: "inconclusive", code: "snapshot_missing", reason: []string{"holds its files"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := config.Load("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.EnableExec = true
+			cfg.HostRoots = map[string]string{"/srv": "/host/srv"}
+			c := runtime.Container{
+				ID: "abc123def456", Name: "app", Image: "postgres:16",
+				Labels: map[string]string{"ballast.enable": "true", "ballast.volumes": tc.volumes, "ballast.verify.mode": "files"},
+				Mounts: []runtime.Mount{{Type: runtime.MountBind, Source: "/srv/data", Destination: "/data"}},
+			}
+			maps.Copy(c.Labels, tc.labels)
+			if tc.probe != "" {
+				c.Labels["ballast.verify.probe"] = tc.probe
+			}
+			spec, _, err := discovery.Discover(c, cfg)
+			if err != nil {
+				t.Fatalf("Discover: %v", err)
+			}
+			eng := &fakeEngine{snapFiles: map[string]map[string][]byte{}}
+			file := map[string]string{}
+			for i, snap := range strings.Split(tc.snaps, ",") {
+				part := strings.SplitN(snap, "=", 3)
+				id, at := fmt.Sprintf("a%d", i), "/"+part[1]
+				eng.snaps = append(eng.snaps, engine.Snapshot{ID: id, Host: "app", Time: baseTime.Add(time.Duration(i) * time.Hour),
+					Tags: []string{"ballast", "stream=" + part[0]}, Paths: []string{at}})
+				eng.snapFiles[id] = map[string][]byte{at: []byte(part[2])}
+				file[id] = part[1]
+			}
+			v, err := Run(context.Background(), spec, c, cmp.Or(tc.request, "latest"), baseDeps(eng, &fakeRuntime{container: c}, t.TempDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if v.Result != tc.result || deref(v.ReasonCode) != cmp.Or(tc.code, "<nil>") || deref(v.SnapshotID) != cmp.Or(tc.snapshot, "<nil>") {
+				t.Errorf("result=%s code=%s snapshot=%s reason=%q, want %s %s of %s", v.Result, deref(v.ReasonCode), deref(v.SnapshotID), deref(v.Reason), tc.result, tc.code, tc.snapshot)
+			}
+			for _, part := range tc.reason {
+				if !strings.Contains(deref(v.Reason), part) {
+					t.Errorf("reason %q does not say %q", deref(v.Reason), part)
+				}
+			}
+			if tc.snapshot == "" {
+				if len(eng.restores) != 0 {
+					t.Errorf("restored %d snapshots without one to test", len(eng.restores))
+				}
+			} else if want := "app (stream: " + file[tc.snapshot] + ")"; v.Dataset != want {
+				t.Errorf("dataset=%q, want %q", v.Dataset, want)
+			}
+		})
+	}
+}
+
 // A volume that was filled in part is no volume, whatever tar's exit says, and
 // nothing that filled it goes on.
 func TestContainerModeVolumeNotFilled(t *testing.T) {

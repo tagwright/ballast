@@ -179,7 +179,10 @@ Field by field (see the schema for exact types and the null rules):
   id). `latest` is the newest snapshot of what the mode restores: the files of
   the service for `files` and `container`, and a stream for `stream-restore`. A
   repository that has none of that kind gives `snapshot_missing`. So does one that
-  only has snapshots of other services. An id is taken as given. `snapshot_id` and
+  only has snapshots of other services. For a service that backs up no files and has
+  one stream, `files` takes the newest dump of that stream and has the probe test it.
+  Without a probe, or with several streams, that is `snapshot_missing` too, and the
+  reason says what to set. An id is taken as given. `snapshot_id` and
   `snapshot_time` are the snapshot actually resolved and restored, `null` only
   when none could be resolved (`snapshot_missing`).
 - `mode` is the one closed enum on this seam: `files`, `container`, or
@@ -283,7 +286,8 @@ narrowed to the selection on a `/` boundary (`/backups/2026-12-2` takes in
 nothing under `/backups/2026-12-24`). So `checked.files` and `checked.bytes`
 are that set's count and size, and `extra` counts files restored beyond it. A service with
 neither label has a `dataset` of `<service> (files: N paths)` and `items` naming
-every path in the snapshot.
+every path in the snapshot. When the snapshot holds a dump, `dataset` is
+`<service> (stream: <file name>)`, as it is for `stream-restore`.
 
 **A mount that is a symlink.** The paths are those of the snapshot, and not where
 the link leads when the verify runs. The manifest says where the data was. Without

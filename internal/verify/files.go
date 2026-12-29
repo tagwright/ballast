@@ -74,6 +74,9 @@ func (r *run) runFiles() {
 		}
 		r.v.Restored = record.Restored{Kind: "paths", Items: nonEmptyStrings(paths)}
 		r.v.Dataset = fmt.Sprintf("%s (files: %d paths)", r.spec.Service, len(r.v.Restored.Items))
+		if dump := dumpIn(snap); dump != "" {
+			r.v.Dataset = streamDataset(r.spec.Service, vspec.DataEngine, dump)
+		}
 	}
 
 	restoreStart := r.d.Now()
@@ -113,7 +116,11 @@ func (r *run) runFiles() {
 
 	// Manifest-only assertion.
 	if mc == nil {
-		r.inconclusive("other", fmt.Sprintf("no backup-time manifest recorded for snapshot %s; nothing to assert against", snap.ID))
+		hint := ""
+		if dumpIn(snap) != "" {
+			hint = ". It holds a dump, which only a probe can test in mode files, see ballast.verify.probe"
+		}
+		r.inconclusive("other", fmt.Sprintf("no backup-time manifest recorded for snapshot %s; nothing to assert against%s", snap.ID, hint))
 		return
 	}
 	if mc.EntriesExpected == 0 {
@@ -130,6 +137,15 @@ func (r *run) runFiles() {
 		return
 	}
 	r.pass()
+}
+
+// dumpIn returns the name of the file in a snapshot of a stream, and "" for a
+// snapshot that holds anything else.
+func dumpIn(snap engine.Snapshot) string {
+	if !strings.HasPrefix(snap.Kind(), "stream=") || len(snap.Paths) != 1 {
+		return ""
+	}
+	return path.Base(snap.Paths[0])
 }
 
 // probeWaitDelay is how long a probe's output is still read after the probe has
