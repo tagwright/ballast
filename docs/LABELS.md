@@ -85,10 +85,10 @@ backs them up on schedule. There are two ways to tell that a service was dropped
 These are keys of `ballast.yml` and not labels. They hold for the repositories of all
 services.
 
-| Key | Variable | Default | What runs |
+| What runs | Key | Variable | Default |
 |---|---|---|---|
-| `check_schedule` | `BALLAST_CHECK_SCHEDULE` | `@monthly` | `restic check`. It checks the structure of each repository and does not read the backed-up data. |
-| `check_read_data_schedule` | `BALLAST_CHECK_READ_DATA_SCHEDULE` | off | `restic check --read-data`. It reads all of the data and finds a file that has gone bad on the disk. |
+| `restic check`. It checks the structure of each repository and does not read the backed-up data. | `check_schedule` | `BALLAST_CHECK_SCHEDULE` | `@monthly` |
+| `restic check --read-data`. It reads all of the data and finds a file that has gone bad on the disk. | `check_read_data_schedule` | `BALLAST_CHECK_READ_DATA_SCHEDULE` | off |
 
 The second check reads every repository whole. That can take hours, and many storage
 providers bill for it, so it is off until you set it. When both checks come due at the
