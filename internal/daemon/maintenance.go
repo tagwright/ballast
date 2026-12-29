@@ -8,7 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/tagwright/courier"
 
@@ -85,9 +88,9 @@ func workingSchedules(cfg *config.Config, sched *schedule.Scheduler, log *slog.L
 // once.
 type turns struct {
 	mu      sync.Mutex
-	reading string         // the repository that is read now, "" for none
-	jobs    map[string]int // counts the other jobs, by their repository
-	changed chan struct{}  // closed when one of the two has ended
+	reading string              // the repository that is read now, "" for none
+	jobs    map[string][]string // the other jobs, by their repository
+	changed chan struct{}       // closed when one of the two has ended
 }
 
 // everyRepo stands for all repositories, for a job that goes through them.
@@ -97,38 +100,73 @@ const everyRepo = "*"
 func repoKey(spec *discovery.BackupSpec) string { return spec.Destination + "\x00" + spec.RepoPath }
 
 // use waits until repo is not being read, and keeps it from being read until done
-// is called. waiting is called once if it has to wait.
-func (t *turns) use(ctx context.Context, repo string, waiting func()) (done func()) {
+// is called. job is the one that uses it.
+func (t *turns) use(ctx context.Context, job, repo string, log *slog.Logger, notifier sender) (done func()) {
 	done, _ = t.wait(ctx, func() bool {
 		return t.reading == "" || repo != everyRepo && repo != t.reading
-	}, func(n int) { t.jobs[repo] += n }, waiting)
+	}, func() func() {
+		t.jobs[repo] = append(t.jobs[repo], job)
+		return func() {
+			i := slices.Index(t.jobs[repo], job)
+			t.jobs[repo] = slices.Delete(t.jobs[repo], i, i+1)
+		}
+	}, func() func() bool { return waiting(job, t.reader, log, notifier) })
 	return done
 }
 
 // read waits until no other job uses repo, and holds back those that come until
 // done is called. ok is false when ctx ended first.
-func (t *turns) read(ctx context.Context, repo string) (done func(), ok bool) {
+func (t *turns) read(ctx context.Context, repo string, log *slog.Logger, notifier sender) (done func(), ok bool) {
 	return t.wait(ctx, func() bool {
-		return t.reading == "" && t.jobs[repo]+t.jobs[everyRepo] == 0
-	}, func(n int) {
-		if t.reading = ""; n > 0 {
-			t.reading = repo
-		}
-	}, func() {})
+		return t.reading == "" && len(t.jobs[repo])+len(t.jobs[everyRepo]) == 0
+	}, func() func() {
+		t.reading = repo
+		return func() { t.reading = "" }
+	}, func() func() bool {
+		return waiting(checkReadDataJob, func() string { return t.users(repo) }, log, notifier)
+	})
 }
 
-// wait waits until free, and then calls count with 1 at once and with -1 when done
-// is called. free and count are called with t locked.
-func (t *turns) wait(ctx context.Context, free func() bool, count func(int), waiting func()) (done func(), ok bool) {
-	for {
+// reader says for an alert what a job that uses a repository waits for.
+func (t *turns) reader() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	job := inSentence(checkReadDataJob)
+	if t.reading == "" {
+		return job
+	}
+	return job + ", which is at the repository " + strings.Replace(t.reading, "\x00", ":", 1)
+}
+
+// users says for an alert what a read of repo waits for.
+func (t *turns) users(repo string) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var jobs []string
+	for _, job := range slices.Concat(t.jobs[repo], t.jobs[everyRepo]) {
+		if name := inSentence(job); !slices.Contains(jobs, name) {
+			jobs = append(jobs, name)
+		}
+	}
+	return strings.Join(jobs, " and ")
+}
+
+// inSentence is describeJob for the middle of a sentence.
+func inSentence(job string) string { return "t" + strings.TrimPrefix(describeJob(job), "T") }
+
+// wait waits until free, and then calls take at once and what take returned when
+// done is called. All of them are called with t locked. waiting is called once if
+// it has to wait, and what it returned when the wait is over.
+func (t *turns) wait(ctx context.Context, free func() bool, take func() func(), waiting func() (over func() bool)) (done func(), ok bool) {
+	for waits := false; ; waits = true {
 		t.mu.Lock()
 		if free() {
-			count(1)
+			giveBack := take()
 			t.mu.Unlock()
 			return func() {
 				t.mu.Lock()
 				defer t.mu.Unlock()
-				count(-1)
+				giveBack()
 				close(t.changed)
 				t.changed = make(chan struct{})
 			}, true
@@ -136,8 +174,9 @@ func (t *turns) wait(ctx context.Context, free func() bool, count func(int), wai
 		changed := t.changed
 		t.mu.Unlock()
 
-		waiting()
-		waiting = func() {}
+		if !waits {
+			defer waiting()()
+		}
 		select {
 		case <-changed:
 		case <-ctx.Done():
@@ -146,13 +185,29 @@ func (t *turns) wait(ctx context.Context, free func() bool, count func(int), wai
 	}
 }
 
+// waitAlert is how long a job waits for its turn at a repository before an alert
+// says so. What it waits for may never end, and then nothing else tells of the
+// backups that are left out.
+const waitAlert = 24 * time.Hour
+
+// waiting logs that job waits for its turn, and raises one alert when it still does
+// after waitAlert. blocker says what it waits for. The wait ends with over.
+func waiting(job string, blocker func() string, log *slog.Logger, notifier sender) (over func() bool) {
+	log.Info("daemon: a job waits for its turn at a repository", "job", job, "for", blocker())
+	return time.AfterFunc(waitAlert, func() {
+		what := blocker()
+		log.Error("daemon: a job has waited for a day", "job", job, "for", what)
+		notify(log, notifier, courier.LevelError, "Ballast: a job has waited for a day",
+			fmt.Sprintf("%s has waited for a day for %s. It starts when that has ended, and no other run of it starts before. If that hangs, as when a storage does not answer, restart ballast. The jobs then run at their next scheduled time.",
+				describeJob(job), what))
+	}).Stop
+}
+
 // before is the Before of a scheduler job that uses repo: it waits while the
 // check that reads the data is at it.
-func (r *registry) before(job, repo string, log *slog.Logger) func(ctx context.Context) func() {
+func (r *registry) before(job, repo string, log *slog.Logger, notifier sender) func(ctx context.Context) func() {
 	return func(ctx context.Context) func() {
-		return r.turns.use(ctx, repo, func() {
-			log.Info("daemon: a job waits until the check that reads its repository has ended", "job", job)
-		})
+		return r.turns.use(ctx, job, repo, log, notifier)
 	}
 }
 
@@ -172,7 +227,7 @@ func scheduleMaintenance(sched *schedule.Scheduler, reg *registry, deps orchestr
 	if err := sched.Add(schedule.Job{
 		Name:     pruneJob,
 		Schedule: deps.Config.PruneSchedule,
-		Before:   reg.before(pruneJob, everyRepo, log),
+		Before:   reg.before(pruneJob, everyRepo, log, notifier),
 		Run: func(ctx context.Context) {
 			runMaintenance(ctx, "prune", reg, deps, log, notifier, deps.Engine.Prune)
 		},
@@ -183,7 +238,7 @@ func scheduleMaintenance(sched *schedule.Scheduler, reg *registry, deps orchestr
 	if err := sched.Add(schedule.Job{
 		Name:     checkJob,
 		Schedule: deps.Config.CheckSchedule,
-		Before:   reg.before(checkJob, everyRepo, log),
+		Before:   reg.before(checkJob, everyRepo, log, notifier),
 		Run: func(ctx context.Context) {
 			runCheckMaintenance(ctx, reg, deps, log, notifier, false)
 		},
@@ -231,7 +286,7 @@ func runCheckMaintenance(ctx context.Context, reg *registry, deps orchestrator.D
 			runCheckOne(ctx, spec, deps, log, notifier, false)
 			continue
 		}
-		done, ok := reg.turns.read(ctx, key)
+		done, ok := reg.turns.read(ctx, key, log, notifier)
 		if !ok {
 			return
 		}

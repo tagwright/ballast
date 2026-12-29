@@ -38,6 +38,9 @@ type registry struct {
 	// stopped it (ballast.stop).
 	held map[string]int
 
+	// saving holds the services whose backup runs now.
+	saving map[string]bool
+
 	// released gets a value when the last such backup of a container ends. A die
 	// that came before was not acted on, so the containers have to be listed.
 	released chan struct{}
@@ -54,9 +57,10 @@ func newRegistry() *registry {
 		byContainer: make(map[string]string),
 		said:        make(map[string]map[string]bool),
 		held:        make(map[string]int),
+		saving:      make(map[string]bool),
 		released:    make(chan struct{}, 1),
 		down:        make(map[string]bool),
-		turns:       turns{jobs: make(map[string]int), changed: make(chan struct{})},
+		turns:       turns{jobs: make(map[string][]string), changed: make(chan struct{})},
 	}
 }
 
@@ -158,6 +162,43 @@ func (r *registry) specs() []*discovery.BackupSpec {
 	return out
 }
 
+// current returns the spec of spec's service as it is now. The container can have
+// been made anew while a job waited for its turn at the repository or for a worker
+// slot. A service that is gone, or is in another repository now, keeps spec.
+func (r *registry) current(spec *discovery.BackupSpec) *discovery.BackupSpec {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if now, ok := r.byService[spec.Service]; ok && repoKey(now) == repoKey(spec) {
+		return now
+	}
+	return spec
+}
+
+// begin marks service as being backed up until end is called. ok is false when it
+// is already: the job of a container that was made anew can run beside the one that
+// waited, and the first of them to end would start the container under the other.
+func (r *registry) begin(service string) (end func(), ok bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.saving[service] {
+		return nil, false
+	}
+	r.saving[service] = true
+	return func() {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		delete(r.saving, service)
+	}, true
+}
+
+// unlessMuted is to, or nothing when the service has ballast.notify.suppress.
+func unlessMuted(spec *discovery.BackupSpec, to sender) sender {
+	if spec.NotifySuppress {
+		return nil
+	}
+	return to
+}
+
 // register adds or replaces spec's scheduled job. If a different container
 // already owns spec.Service, the new spec is rejected as a duplicate: the
 // existing registration is left in place, an alert says so, and offerName looks
@@ -200,8 +241,15 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 	job := schedule.Job{
 		Name:     spec.Service,
 		Schedule: spec.Schedule,
-		Before:   r.before(spec.Service, repoKey(spec), log),
+		Before:   r.before(spec.Service, repoKey(spec), log, unlessMuted(spec, notifier)),
 		Run: func(ctx context.Context) {
+			spec := r.current(spec)
+			end, ok := r.begin(spec.Service)
+			if !ok {
+				log.Warn("daemon: a backup is left out, because another one of the service runs now", "service", spec.Service)
+				return
+			}
+			defer end()
 			if spec.Stop {
 				defer r.hold(spec.ContainerID)()
 			}

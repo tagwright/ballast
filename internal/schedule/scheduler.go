@@ -362,9 +362,9 @@ func (s *Scheduler) advance(e *entry, from time.Time) bool {
 }
 
 // dispatch runs e's job in a worker goroutine, bounded by the Concurrency
-// semaphore unless the job has NoSlot. e.running is already true (set by collectDue); dispatch clears
-// it when the job finishes, or immediately if ctx is cancelled before a
-// worker slot is acquired.
+// semaphore unless the job has NoSlot. e.running is already true (set by
+// collectDue); dispatch clears it when the job finishes, or immediately if ctx is
+// cancelled before a worker slot is acquired.
 func (s *Scheduler) dispatch(ctx context.Context, e *entry) {
 	s.wg.Add(1)
 	go func() {

@@ -415,8 +415,175 @@ func TestRun_BackupsDuringALongCheck(t *testing.T) {
 		if eng.prunes != 2 {
 			t.Errorf("%d prunes, want both repositories once", eng.prunes)
 		}
-		checkAlerts(t, sent)
+		// Each of these waited for more than a day, and says so once.
+		first := "app"
+		if from["web"].Before(from["app"]) {
+			first = "web"
+		}
+		late := []string{"The scheduled backup of " + first, "The scheduled integrity check", "The scheduled prune"}
+		if first == "app" {
+			late = append(late, "The scheduled verify of app")
+		}
+		var said []string
+		for _, n := range sent.alerts() {
+			job, _, _ := strings.Cut(n.Body, " has waited for a day for the scheduled check that reads the backed-up data")
+			said = append(said, job)
+		}
+		if slices.Sort(said); !slices.Equal(said, late) {
+			t.Errorf("alerts of %q, want %q: %+v", said, late, sent.alerts())
+		}
 	})
+}
+
+// A check that reads the data and never ends holds up a backup for good, and a
+// backup that never ends holds up the check. One alert says so, a day after the
+// wait began, however many runs are left out by then. A wait that ends in time is
+// none.
+func TestRun_AWaitThatDoesNotEnd(t *testing.T) {
+	const check, backup = "he scheduled check that reads the backed-up data", "he scheduled backup of app"
+	for _, tc := range []struct {
+		name, backup, read string
+		muted              bool
+		reading, saving    time.Duration // how long the two take, 0 for a moment
+		want               []string      // the text of the alert
+		at                 time.Duration
+	}{
+		{"the check hangs", "0 2 * * *", "0 1 1 * *", false, 1000 * time.Hour, 0,
+			[]string{"T" + backup + " has waited for a day for t" + check + ", which is at the repository local:app.", "restart ballast"}, 26 * time.Hour},
+		{"the check hangs, and the service is muted", "0 2 * * *", "0 1 1 * *", true, 1000 * time.Hour, 0, nil, 0},
+		{"the backup hangs", "0 2 * * *", "0 3 * * *", false, 0, 1000 * time.Hour,
+			[]string{"T" + check + " has waited for a day for t" + backup + ".", "restart ballast"}, 27 * time.Hour},
+		{"the backup hangs, and the service is muted", "0 2 * * *", "0 3 * * *", true, 0, 1000 * time.Hour,
+			[]string{"T" + check}, 27 * time.Hour},
+		{"the check takes 23 hours", "0 2 * * *", "0 1 1 * *", false, 23 * time.Hour, 0, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				cfg := volumeConfig(stateDir, tc.backup)
+				cfg.CheckReadDataSchedule, cfg.CheckSchedule, cfg.PruneSchedule = tc.read, "@every 900h", "@every 900h"
+				end := make(chan struct{})
+				take := func(d time.Duration) {
+					select {
+					case <-time.After(d):
+					case <-end:
+					}
+				}
+				eng := &backupEngine{during: func(string) { take(tc.saving) },
+					reading: func(context.Context, string) error { take(tc.reading); return nil }}
+				labels := map[string]string{"ballast.enable": "true", "ballast.notify.suppress": fmt.Sprint(tc.muted)}
+				stop := startDeps(Deps{Runtime: newScriptedRuntime(volumeContainer("app", labels)),
+					Engine: eng, Notifier: notifier, Logger: discardLog(), Config: cfg})
+				if tc.want != nil {
+					time.Sleep(tc.at - time.Minute)
+					checkAlerts(t, sent)
+					time.Sleep(2 * time.Minute)
+					checkAlerts(t, sent, alert{courier.LevelError, tc.want})
+				}
+				time.Sleep(10 * 24 * time.Hour)
+				close(end)
+				if err := stop(); err != nil {
+					t.Error(err)
+				}
+				if tc.want == nil {
+					checkAlerts(t, sent)
+				} else {
+					checkAlerts(t, sent, alert{courier.LevelError, tc.want})
+				}
+			})
+		})
+	}
+}
+
+// A container is made anew while the backup of its service waits for a long read,
+// and its verify too. Both run on the container there is now. When the read takes so
+// long that the job of the new container waits as well, the two backups do not run at
+// once, since each stops the container and starts it again.
+func TestRun_RecreatedWhileItsBackupWaits(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reading  time.Duration
+		verifies int
+	}{
+		{"for hours", 6 * time.Hour, 1},
+		{"for more than a day", 30 * time.Hour, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				cfg := volumeConfig(stateDir, "0 2 * * *")
+				cfg.CheckReadDataSchedule, cfg.CheckSchedule, cfg.PruneSchedule = "0 1 1 * *", "@every 900h", "@every 900h"
+				cfg.Concurrency = 4
+				eng := &backupEngine{during: func(string) { time.Sleep(10 * time.Minute) },
+					reading: func(ctx context.Context, _ string) error {
+						select {
+						case <-time.After(tc.reading):
+						case <-ctx.Done():
+						}
+						return ctx.Err()
+					}}
+				app := volumeContainer("app", map[string]string{"ballast.enable": "true", "ballast.stop": "true",
+					"ballast.verify.probe": "true", "ballast.verify.schedule": "0 3 * * *"})
+				rt := newScriptedRuntime(app)
+				start := time.Now()
+				stop := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: discardLog(), Config: cfg})
+				time.Sleep(4 * time.Hour)
+				rt.remove(app.ID)
+				app.ID = "c-app-new"
+				rt.start(app)
+				time.Sleep(tc.reading + 2*time.Hour)
+				if err := stop(); err != nil {
+					t.Error(err)
+				}
+				if tests, _ := filepath.Glob(filepath.Join(stateDir, "verifies", "app", "*.json")); len(tests) != tc.verifies {
+					t.Errorf("%d records of a verify, want %d", len(tests), tc.verifies)
+				}
+				if n := eng.count("app"); n != 1 {
+					t.Errorf("%d backups of app, want 1 when the read has ended, got %v", n, eng.minutes("app", start))
+				}
+				for _, n := range sent.notifications() {
+					if n.Level == courier.LevelError && !strings.Contains(n.Title, "has waited for a day") {
+						t.Errorf("%s: %s", n.Title, n.Body)
+					}
+				}
+			})
+		})
+	}
+}
+
+// The read comes due while a backup, and later a prune, is at the repository. It
+// waits for both. A stop of the daemon ends every wait at once, on either side.
+func TestRun_TheReadWaitsToo(t *testing.T) {
+	for name, prune := range map[string]bool{"backup": false, "prune": true} {
+		t.Run(name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				cfg := volumeConfig(stateDir, "0 2 1 * *")
+				cfg.CheckReadDataSchedule, cfg.CheckSchedule, cfg.PruneSchedule = "0 3 * * *", "@every 900h", "@every 900h"
+				if prune {
+					cfg.Schedule, cfg.PruneSchedule = "@every 900h", "0 2 1 * *"
+				}
+				var read time.Duration
+				start := time.Now()
+				long := func() { time.Sleep(3 * time.Hour) }
+				eng := &backupEngine{during: func(string) { long() }, maintain: func(context.Context, string) error { long(); return nil },
+					reading: func(ctx context.Context, _ string) error { read = time.Since(start); <-ctx.Done(); return ctx.Err() }}
+				stop := startDeps(Deps{Runtime: newScriptedRuntime(volumeContainer("app", map[string]string{"ballast.enable": "true"})),
+					Engine: eng, Notifier: notifier, Logger: discardLog(), Config: cfg})
+				time.Sleep(12 * time.Hour)
+				if err := stop(); err != nil {
+					t.Error(err)
+				}
+				if read != 5*time.Hour {
+					t.Errorf("the read began after %v, want 5h, when the %s had ended", read, name)
+				}
+				checkAlerts(t, sent)
+			})
+		})
+	}
 }
 
 // TestRun_StopDuringMaintenance stops the daemon while a prune or a check is on
