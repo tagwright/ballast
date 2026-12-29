@@ -156,4 +156,32 @@ if [ "$ORIGINAL_CANARY" != "$RESTORED_CANARY" ]; then
 fi
 echo "PASS: restored canary byte-matches the original, read back through the same overridden repo.path"
 
+# --- check, once the container is gone ----------------------------------------
+
+log "ballast check $SVC after its container is removed"
+docker rm -f "$SVC" >/dev/null
+
+# checked <exit> <result> <args...>: run a check that has to end like this.
+checked() {
+  local want="$1" result="$2" code=0 out
+  shift 2
+  out="$(ballast check "$SVC" --json "$@")" || code=$?
+  if [ "$code" -ne "$want" ] || [[ "$out" != *"\"result\": \"$result\""* ]]; then
+    echo "FAIL: ballast check $SVC $* exited $code, want $want and result $result: $out" >&2
+    exit 1
+  fi
+  RECORD="$out"
+}
+checked 0 pass --destination local --repo-path "$OVERRIDE_PATH"
+if [[ "$RECORD" != *"\"repo_id\": \"local:$OVERRIDE_PATH\""* || "$RECORD" != *'"runtime_ref": {}'* ]]; then
+  echo "FAIL: want repo_id local:$OVERRIDE_PATH and an empty runtime_ref: $RECORD" >&2
+  exit 1
+fi
+checked 1 inconclusive --destination local --repo-path "$OVERRIDE_PATH-elsewhere"
+if [ -e "$REPOS/$OVERRIDE_PATH-elsewhere" ]; then
+  echo "FAIL: a check made something at a path without a repository" >&2
+  exit 1
+fi
+echo "PASS: the repository of the removed container is checked, and a wrong path is no pass"
+
 log "done"

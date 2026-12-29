@@ -262,8 +262,8 @@ echo "PASS: 3 snapshots still present after prune"
 
 # --- explicit check --read-data, direct against the repo -------------------
 #
-# The daemon's own CheckSchedule always calls Check with readData=false
-# (internal/daemon/maintenance.go). To also prove --read-data, this shells
+# This does not take the daemon's word for it, whose own check that reads the
+# data comes at the end of this script. It shells
 # out directly to the restic binary bundled in the same ballast:itest image,
 # against the same repository, using the password "ballast key" derives
 # (the same derivation path Ballast itself uses to build the repo password).
@@ -359,5 +359,59 @@ if [ "$CODE" != 0 ] || [ "$LISTED" != "$EXPECTED_IDS" ]; then
   exit 1
 fi
 echo "PASS: once the lock was gone, ballast listed the 3 snapshots"
+
+# --- daemon: the check that reads the data, on a repository with a wrong byte ---
+#
+# The plain check passes on it, as long as the byte is in the data of a file and not
+# in a folder, which it does read. So a large file is saved first, and the largest
+# pack is its data. This is the last step, because the repository is broken after it.
+
+log "daemon: BALLAST_CHECK_READ_DATA_SCHEDULE on a repository with wrong bytes in a pack"
+docker exec "$SVC" sh -c 'head -c 3000000 /dev/urandom > /data/large'
+ballast backup "$SVC"
+docker run --rm -v "$REPOS":/repos busybox sh -euc '
+  pack="$(find "/repos/$1/data" -type f -size +2048k | head -n 1)"
+  size="$(stat -c %s "$pack")"
+  chmod u+w "$pack"
+  printf "\377\377\377\377" | dd of="$pack" bs=1 seek="$((size / 2))" conv=notrunc 2>/dev/null
+' sh "$SVC"
+
+# check_with <variable> <method> <result>: run the daemon with only this check on a
+# schedule, and wait for its first record.
+check_with() {
+  docker rm -f "$DAEMON" >/dev/null 2>&1 || true
+  docker run -d --name "$DAEMON" \
+    -e BALLAST_SCHEDULE="@yearly" -e BALLAST_PRUNE_SCHEDULE="@yearly" -e BALLAST_CHECK_SCHEDULE="@yearly" \
+    -e "$1=@every 5s" \
+    -v /var/run/docker.sock:/var/run/docker.sock:ro \
+    -v "$VOLUMES_ROOT":"$VOLUMES_ROOT":ro \
+    -v "$REPOS":/repos \
+    -v "$SECRETS":/run/ballast/secrets:ro \
+    -v "$CFG":/etc/ballast/ballast.yml:ro \
+    "$IMAGE" daemon --config /etc/ballast/ballast.yml >/dev/null
+  local record="" i
+  for i in $(seq 1 30); do
+    record="$(docker cp "$DAEMON:/var/lib/ballast/checks/$SVC" - 2>/dev/null | tar -xO 2>/dev/null || true)"
+    if [[ "$record" == *'"engine"'* ]]; then break; fi
+    sleep 2
+  done
+  if [[ "$record" != *"\"method\": \"$2\""* || "$record" != *"\"result\": \"$3\""* ]]; then
+    echo "FAIL: want a record with method $2 and result $3, got: $record" >&2
+    docker logs "$DAEMON" 2>&1 | tail -40 >&2
+    exit 1
+  fi
+  docker stop -t 120 "$DAEMON" >/dev/null
+  echo "PASS: the scheduled check with method $2 is a $3"
+}
+check_with BALLAST_CHECK_SCHEDULE metadata pass
+check_with BALLAST_CHECK_READ_DATA_SCHEDULE read-data fail
+LOGS="$(docker logs "$DAEMON" 2>&1)"
+if [[ "$LOGS" != *'msg="daemon: maintenance failed" action=check'* ]]; then
+  echo "FAIL: the log of the daemon does not name the failed check" >&2
+  echo "$LOGS" | tail -40 >&2
+  exit 1
+fi
+echo "PASS: the log of the daemon names the failed check"
+docker rm -f "$DAEMON" >/dev/null 2>&1 || true
 
 log "done"

@@ -37,7 +37,8 @@ different path. `run-all.sh` lists and runs all of them:
   `ballast.retention.last=3` labeled service backed up five times, asserting
   the exact surviving snapshot set (not just a count); a real daemon with
   short prune/check schedules, confirmed clean from its own logs; and a
-  direct `restic check --read-data` against the repository.
+  direct `restic check --read-data` against the repository. Last, wrong bytes
+  in a pack: the scheduled check passes, and the one that reads the data fails.
 - **`run-hooks.sh`** — `ballast.exec.pre`/`ballast.exec.post`, gated by
   `BALLAST_ENABLE_EXEC`: both hooks write a distinct marker file into the
   volume being backed up; a `docker exec` confirms both actually ran, and
@@ -99,7 +100,8 @@ different path. `run-all.sh` lists and runs all of them:
 - **`run-repo-path.sh`** — `ballast.repo.path=<subpath>`: a real backup
   lands at the overridden sub-path on the host-visible repos directory, and
   explicitly does **not** exist at the default, un-overridden service-name
-  path; restore round-trips through the same override.
+  path; restore round-trips through the same override. Then the container is
+  removed, and `ballast check` with `--destination` still checks the repository.
 - **`run-sftp.sh`** — the restic SFTP backend against a throwaway
   `atmoz/sftp` server: key-based auth via a fresh itest-only keypair, a
   real backup confirmed to have landed on the SFTP server's own filesystem,
