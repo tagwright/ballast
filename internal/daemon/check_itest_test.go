@@ -7,6 +7,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -39,7 +40,10 @@ func TestRealResticScheduledChecks(t *testing.T) {
 			t.Setenv("RESTIC_CACHE_DIR", filepath.Join(dir, "cache"))
 			eng := engine.NewRestic("")
 			data := filepath.Join(dir, "data")
-			if err := os.WriteFile(data, []byte(strings.Repeat("some data to save. ", 1<<16)), 0o600); err != nil {
+			// Random, so that it stays the largest pack once restic has compressed it.
+			random := make([]byte, 1<<20)
+			_, _ = rand.Read(random)
+			if err := os.WriteFile(data, random, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			for _, service := range []string{"good", "damaged"} {
@@ -52,18 +56,24 @@ func TestRealResticScheduledChecks(t *testing.T) {
 				}
 			}
 			packs, _ := filepath.Glob(filepath.Join(dir, "repos/damaged/data/*/*"))
-			if len(packs) == 0 {
-				t.Fatal("the repository has no packs")
+			// The plain check does read the packs with folders in them, and those are small.
+			var pack string
+			var body []byte
+			for _, file := range packs {
+				if b, err := os.ReadFile(file); err != nil {
+					t.Fatal(err)
+				} else if len(b) > len(body) {
+					pack, body = file, b
+				}
 			}
-			body, err := os.ReadFile(packs[0])
-			if err != nil {
-				t.Fatal(err)
+			if len(body) < len(random) {
+				t.Fatalf("no pack of %d holds the data", len(packs))
 			}
 			body[len(body)/2] ^= 0xff
-			if err := os.Chmod(packs[0], 0o600); err != nil {
+			if err := os.Chmod(pack, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(packs[0], body, 0o600); err != nil {
+			if err := os.WriteFile(pack, body, 0o600); err != nil {
 				t.Fatal(err)
 			}
 
