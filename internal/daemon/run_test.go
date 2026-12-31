@@ -852,7 +852,7 @@ func (o *outage) logged(t *testing.T, want int, text string) {
 }
 
 const (
-	missedLine = `"level":"WARN","msg":"daemon: a backup was missed, it runs now"`
+	missedLine = `"level":"WARN","msg":"daemon: a backup was missed, it is made up for"`
 	stopLine   = `"level":"WARN","msg":"daemon: a backup was missed, and ballast.stop keeps it from being made up for"`
 )
 

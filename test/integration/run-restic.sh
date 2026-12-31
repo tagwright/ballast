@@ -90,7 +90,7 @@ TestRealResticSharedFilenameKeepsEveryDump TestRealResticKeepTagsAloneKeepsTheNe
 TestRealResticExcludes TestRealResticFilesVerify TestRealResticExcludesWithoutAListing TestRealResticVerifyAfterTheLinkMoved TestRealResticVerifyOfAnEarlierRelease TestRealResticContainerVerify
 TestRealResticCheckRecords TestRealResticCheckCutOff
 TestRealResticRestoreTakesTheRightSnapshot TestRealResticCheckWithoutTheContainer
-TestRealResticScheduledChecks"
+TestRealResticScheduledChecks TestRealResticCatchUpOfABusyContainer"
 
 log() { printf '\n=== %s ===\n' "$1"; }
 

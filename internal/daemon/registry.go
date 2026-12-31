@@ -343,7 +343,7 @@ func (r *registry) catchUp(sched *schedule.Scheduler, deps orchestrator.Deps, sp
 	if regular {
 		at = next
 	}
-	log.Warn("daemon: a backup was missed, it runs now", "service", spec.Service, "missed", missed, "runs_at", at)
+	log.Warn("daemon: a backup was missed, it is made up for", "service", spec.Service, "missed", missed, "runs_at", at)
 	if regular {
 		return at, time.Time{}
 	}
