@@ -366,6 +366,14 @@ func (r *scriptedRuntime) emitLocked(typ runtime.EventType, id string) {
 	}
 }
 
+// create makes a container that does not run. No event the watch hears says so.
+func (r *scriptedRuntime) create(c runtime.Container) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	c.State = "created"
+	r.containers = append(r.containers, c)
+}
+
 // start brings up a container, a new one or one there is already.
 func (r *scriptedRuntime) start(c runtime.Container) {
 	r.mu.Lock()
@@ -1569,6 +1577,118 @@ func TestRun_ContainerIsMadeAnew(t *testing.T) {
 					t.Errorf("alerts %+v, want %+v", about, tc.want)
 				}
 			})
+		})
+	}
+}
+
+// TestRun_MadeAnewAndNotStarted makes a container that does not come up, with nothing
+// but a listing to tell the daemon of it. It gets a service name that nothing has, as
+// it would when the daemon starts, and one that is taken is left alone without a word.
+func TestRun_MadeAnewAndNotStarted(t *testing.T) {
+	named := func(id, name, service string, labels map[string]string) runtime.Container {
+		c := volumeContainer(name, labels)
+		c.ID, c.Service = id, service
+		c.Mounts[0].Source = "/var/lib/docker/volumes/" + id + "/_data"
+		return c
+	}
+	with := func(more ...string) map[string]string {
+		all := map[string]string{"ballast.enable": "true"}
+		for i := 0; i < len(more); i += 2 {
+			all[more[i]] = more[i+1]
+		}
+		return all
+	}
+	old, anew := named("old", "web-1", "web", optedIn), named("new", "web-1", "web", optedIn)
+	for _, tc := range []struct {
+		name  string
+		drive func(rt *scriptedRuntime)
+		read  string // the container that the last backup of web read, "" for none after the drive
+		count int    // the backups of web in the two hours after the drive
+		want  []alert
+	}{
+		{"by compose", func(rt *scriptedRuntime) {
+			rt.create(named("new", "old_web-1", "web", optedIn))
+			rt.remove("old")
+			rt.rename("new", "web-1")
+		}, "new", 11, nil},
+		{"after the old one was gone for a while", func(rt *scriptedRuntime) {
+			rt.remove("old")
+			after(5 * time.Minute)
+			rt.create(anew) // the containers are listed an hour after the last time
+		}, "new", 6, nil},
+		{"it ran and ended while the stream was broken", func(rt *scriptedRuntime) {
+			rt.breakStream(errAway)
+			rt.remove("old")
+			rt.start(anew)
+			rt.die("new")
+		}, "new", 12, nil},
+		{"it starts after a minute", func(rt *scriptedRuntime) {
+			rt.remove("old")
+			rt.create(named("new", "web-1", "web", with("ballast.nonsense", "1")))
+			after(time.Minute)
+			rt.start(named("new", "web-1", "web", with("ballast.nonsense", "1")))
+			after(time.Minute)
+			rt.breakStream(errAway)
+		}, "new", 12, []alert{{courier.LevelWarning, []string{"unrecognized label suffix", "nonsense"}}}},
+		{"without ballast.enable", func(rt *scriptedRuntime) {
+			rt.remove("old")
+			rt.create(named("new", "web-1", "web", map[string]string{}))
+		}, "", 0, nil},
+		{"a one-off", func(rt *scriptedRuntime) {
+			rt.remove("old")
+			rt.create(named("new", "web-run-1", "web", with("com.docker.compose.oneoff", "True")))
+		}, "", 0, nil},
+		{"a wrong label", func(rt *scriptedRuntime) {
+			rt.remove("old")
+			rt.create(named("new", "web-1", "web", with("ballast.stop", "perhaps")))
+		}, "", 0, []alert{{courier.LevelError, []string{"container web-1 is not backed up", "perhaps"}}}},
+		{"beside one that has the name", func(rt *scriptedRuntime) {
+			rt.create(named("new", "copy", "web", with("ballast.nonsense", "1")))
+			rt.breakStream(errAway)
+		}, "old", 12, nil},
+		{"beside one that has the name and is down", func(rt *scriptedRuntime) {
+			rt.die("old")
+			rt.create(named("new", "copy", "web", optedIn))
+			rt.breakStream(errAway)
+		}, "old", 12, nil},
+		{"beside one that has the name and is removed later", func(rt *scriptedRuntime) {
+			rt.create(named("new", "copy", "web", optedIn))
+			rt.breakStream(errAway)
+			after(90 * time.Second)
+			rt.remove("old")
+		}, "new", 11, nil},
+		{"beside another one that runs, and the name is free", func(rt *scriptedRuntime) {
+			rt.vanish("old")
+			rt.create(anew)
+			rt.mu.Lock()
+			live := named("live", "copy", "web", optedIn)
+			rt.containers = append(rt.containers, live)
+			rt.mu.Unlock()
+			rt.breakStream(errAway)
+		}, "live", 12, nil},
+		{"under a name that is not the last", func(rt *scriptedRuntime) {
+			rt.create(named("new", "tmp", "", optedIn))
+			rt.remove("old")
+			after(5 * time.Second)
+			rt.rename("new", "web")
+		}, "new", 11, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := watched(t, func() *scriptedRuntime { return newScriptedRuntime(old) }, "@every 10m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+				after(time.Second)
+				tc.drive(rt)
+				after(2*time.Hour + time.Second)
+				if tc.count > 0 && !slices.Equal(eng.read("web"), []string{"/var/lib/docker/volumes/" + tc.read + "/_data"}) {
+					t.Errorf("the last backup of web read %v, want the data of %s", eng.read("web"), tc.read)
+				}
+				if n := eng.count("web"); n != tc.count {
+					t.Errorf("web was backed up %d times, want %d", n, tc.count)
+				}
+				checkAlerts(t, sent, tc.want...)
+			})
+			if strings.Contains(logs, `"service":"tmp"`) {
+				t.Errorf("a container was registered under the name it had for a moment:\n%s", logs)
+			}
 		})
 	}
 }

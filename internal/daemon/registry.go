@@ -407,14 +407,15 @@ func unlessMuted(spec *discovery.BackupSpec, to sender) sender {
 	return to
 }
 
-// register adds or replaces spec's scheduled job. If a different container
-// already owns spec.Service, the new spec is rejected as a duplicate: the
-// existing registration is left in place, an alert says so, and offerName looks
-// at the new one again when the name is free. The exception is a running
-// container whose name a stopped one holds, as when a leftover is listed first, a
-// host is still starting its containers when the daemon lists them, or a
-// container did not come up again after its backup. The running one takes the
-// name.
+// register adds or replaces spec's scheduled job. One rule says which container has
+// a service name: the one that has it keeps it, except that a running container takes
+// it from a stopped one. So a name that is free goes to a running container first, and
+// to a stopped one only when no running one wants it.
+//
+// A container that is refused its name is a duplicate. An alert says so, and offerName
+// looks at it again when the name is free. A running one meets a stopped one as when a
+// leftover is listed first, a host is still starting its containers when the daemon
+// lists them, or a container did not come up again after its backup.
 //
 // A schedule label that does not work never costs the service its backup: it
 // runs on the global schedule instead, and an alert says so. A slot that has passed
@@ -513,11 +514,20 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 	r.scheduleVerify(sched, deps, spec, log, notifier)
 }
 
+// anewAfter is how long after a registered container is gone the containers are
+// listed, for the one that was made in its place and did not start: no event tells of
+// it. One that does start has done so by then, and is registered under the name it has
+// in the end, which a tool can give it as the last step.
+const anewAfter = 10 * time.Second
+
 // unregisterContainer drops the service of a container that is gone, if it has
 // one, and forgets all that is kept about the container. It returns the name of
 // the service, for the caller to log, or "" if there was none.
 func (r *registry) unregisterContainer(sched *schedule.Scheduler, containerID string) string {
 	service := r.giveUp(sched, containerID)
+	if service != "" {
+		time.AfterFunc(anewAfter, r.look)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.said, containerID)

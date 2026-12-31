@@ -34,6 +34,11 @@ const (
 	watchLostLimit = 5 * time.Minute
 )
 
+// relistEvery is how often the containers are listed when all is well. No event tells
+// of a container that is made and does not start, and an hour is well inside the day
+// that most backups are apart. One listing costs the engine next to nothing.
+const relistEvery = time.Hour
+
 // listTimeout bounds one listing of the containers. An engine that has stopped
 // answering must not hold up the watch.
 const listTimeout = time.Minute
@@ -65,10 +70,10 @@ func listContainers(ctx context.Context, rt runtime.Runtime) ([]runtime.Containe
 	return containers, nil
 }
 
-// reconcile brings reg in line with the containers there are now, for the
-// events the watch has missed: it registers what runs and is not registered,
-// and drops what is gone. A container that is registered already is left as it
-// is, so its schedule keeps its count.
+// reconcile brings reg in line with the containers there are now, for what no
+// event has told the watch: it drops what is gone, and registers what is there and
+// not registered, by the rule for names at register. A container that is registered
+// already is left as it is, so its schedule keeps its count.
 //
 // Only a container the engine itself says does not exist is dropped, and what was
 // said about it is forgotten. One that
@@ -92,13 +97,9 @@ func reconcile(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg 
 	}
 
 	var unsure error
-	var left []string // the names whose container was not in the list
 	for _, id := range reg.containers() {
 		if listed[id] {
 			continue
-		}
-		if spec := reg.specOf(id); spec != nil {
-			left = append(left, spec.Service)
 		}
 		if _, err := refresh(ctx, id, rt, cfg, reg, sched, deps, log, notifier); err != nil {
 			unsure = err
@@ -110,9 +111,15 @@ func reconcile(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg 
 			discoverOne(c, cfg, reg, sched, deps, log, notifier)
 		}
 	}
-	for _, service := range left {
-		if reg.holder(service) == "" && !offerName(ctx, service, rt, cfg, reg, sched, deps, log, notifier) {
-			unsure = fmt.Errorf("daemon: look up the containers that want the name %q", service)
+	// Only now the stopped ones, for the names that no running one has taken. One whose
+	// name is taken is passed over without a word: it can be the next container of a
+	// service in the middle of being made anew.
+	for _, c := range containers {
+		if orchestrator.Running(c.State) {
+			continue
+		}
+		if spec, _, _ := discovery.Discover(c, cfg); spec != nil && reg.holder(spec.Service) == "" {
+			discoverOne(c, cfg, reg, sched, deps, log, notifier)
 		}
 	}
 	return unsure
@@ -247,9 +254,10 @@ func discoverOne(c runtime.Container, cfg *config.Config, reg *registry, sched *
 // only stopped keeps its job.
 //
 // After every subscribe it reconciles reg with a list of the containers, which
-// covers what happened while no stream was there to tell. It does so too when a
-// backup that may have stopped its container ends, because the watch lets a die
-// of that container pass while the backup runs. A stream that ends is
+// covers what happened while no stream was there to tell, and again every
+// relistEvery. It does so too when a backup that may have stopped its container
+// ends, because the watch lets a die of that container pass while the backup runs,
+// and a moment after a registered container is gone, see anewAfter. A stream that ends is
 // subscribed to again, and a list that fails is asked for again, with a growing
 // pause, for as long as it takes. Either one is a loss: a Warning once it has
 // lasted watchWarnLimit, an Error at watchLostLimit, and a log line before that.
@@ -377,6 +385,7 @@ func watchLoop(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg 
 				continue
 			}
 			relist = watchRetryMin
+			refresh.Reset(relistEvery)
 			if !up {
 				up = true
 				settled.Reset(watchRetryMax)
