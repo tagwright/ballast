@@ -29,10 +29,13 @@ type registry struct {
 	byService   map[string]*discovery.BackupSpec
 	byContainer map[string]string
 
-	// said holds, for each container, the alerts that are out since it last
-	// started, so that listing it again does not repeat them. A container that
-	// was refused is in it with the name another one had.
+	// said holds, for each container, the alerts that are out about it, so that
+	// they come once for each start of the daemon, however often it starts.
 	said map[string]map[string]bool
+
+	// wants holds, for each container that does not have its service name because
+	// another one has it, that name.
+	wants map[string]string
 
 	// held counts, for each container, the running backups that may have
 	// stopped it (ballast.stop). No other container takes its name meanwhile.
@@ -58,6 +61,7 @@ func newRegistry() *registry {
 		byService:   make(map[string]*discovery.BackupSpec),
 		byContainer: make(map[string]string),
 		said:        make(map[string]map[string]bool),
+		wants:       make(map[string]string),
 		held:        make(map[string]int),
 		saving:      make(map[string]bool),
 		released:    make(chan struct{}, 1),
@@ -99,15 +103,20 @@ func (r *registry) replace(spec *discovery.BackupSpec) {
 	r.byService[spec.Service] = spec
 }
 
-// containers returns the ID of every registered container.
+// containers returns the ID of every container something is kept about, the
+// registered ones and the ones that were only told of.
 func (r *registry) containers() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return slices.Collect(maps.Keys(r.byContainer))
+	known := maps.Clone(r.said)
+	for id := range r.byContainer {
+		known[id] = nil
+	}
+	return slices.Collect(maps.Keys(known))
 }
 
 // firstTime reports whether this is the first time what is said about
-// containerID since it last started.
+// containerID since the daemon started.
 func (r *registry) firstTime(containerID, what string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -121,18 +130,18 @@ func (r *registry) firstTime(containerID, what string) bool {
 	return true
 }
 
-// duplicateOf is what firstTime is asked about a container that is refused
-// because another one has the name service.
-func duplicateOf(service string) string { return "duplicate of " + service }
+// refusedFor and tookFrom are what firstTime is asked about a container that is
+// refused because holder has its name, and about one that takes it from holder.
+func refusedFor(holder string) string { return "refused for " + holder }
+func tookFrom(holder string) string   { return "took from " + holder }
 
-// refused returns the containers that have not stopped since they were refused
-// because another one had the name service.
+// refused returns the containers that want the name service and do not have it.
 func (r *registry) refused(service string) []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	var ids []string
-	for id, said := range r.said {
-		if _, owns := r.byContainer[id]; !owns && said[duplicateOf(service)] {
+	for id, name := range r.wants {
+		if name == service {
 			ids = append(ids, id)
 		}
 	}
@@ -254,17 +263,21 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 	r.mu.Lock()
 	if existing, ok := r.byService[spec.Service]; ok && existing.ContainerID != spec.ContainerID && r.down[existing.ContainerID] && !r.down[spec.ContainerID] {
 		r.mu.Unlock()
-		r.unregisterContainer(sched, existing.ContainerID)
+		r.giveUp(sched, existing.ContainerID)
 		log.Error("daemon: duplicate service name, the running container takes it from the stopped one",
 			"service", spec.Service, "container", spec.ContainerID, "stopped_container", existing.ContainerID)
-		notify(log, notifier, courier.LevelError, "Ballast: duplicate service name",
-			fmt.Sprintf("Two containers have the service name %q. The running one, %s, is backed up now. The stopped one, %s, is no longer backed up. Set ballast.name on one of them.",
-				spec.Service, spec.ContainerName, existing.ContainerName))
+		if r.firstTime(spec.ContainerID, tookFrom(existing.ContainerID)) {
+			notify(log, notifier, courier.LevelError, "Ballast: duplicate service name",
+				fmt.Sprintf("Two containers have the service name %q. The running one, %s, is backed up now. The stopped one, %s, is no longer backed up. Set ballast.name on one of them.",
+					spec.Service, spec.ContainerName, existing.ContainerName))
+		}
 		r.mu.Lock()
+		r.wants[existing.ContainerID] = spec.Service
 	}
 	if existing, ok := r.byService[spec.Service]; ok && existing.ContainerID != spec.ContainerID {
+		r.wants[spec.ContainerID] = spec.Service
 		r.mu.Unlock()
-		if !r.firstTime(spec.ContainerID, duplicateOf(spec.Service)) {
+		if !r.firstTime(spec.ContainerID, refusedFor(existing.ContainerID)) {
 			return
 		}
 		log.Error("daemon: duplicate service name, skipping",
@@ -276,6 +289,7 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 	}
 	r.byService[spec.Service] = spec
 	r.byContainer[spec.ContainerID] = spec.Service
+	delete(r.wants, spec.ContainerID)
 	r.mu.Unlock()
 
 	job := schedule.Job{
@@ -308,9 +322,11 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 	if err != nil && spec.Schedule != "" {
 		log.Error("daemon: the service's schedule does not work, using the global one",
 			"service", spec.Service, "schedule", spec.Schedule, "using", deps.Config.Schedule, "error", err)
-		notify(log, notifier, courier.LevelError, "Ballast: bad schedule",
-			fmt.Sprintf("service %s: ballast.schedule %q %s. The service is backed up on the global schedule %q until the label is fixed.",
-				spec.Service, spec.Schedule, scheduleProblem(err), deps.Config.Schedule))
+		if r.firstTime(spec.ContainerID, "schedule") {
+			notify(log, notifier, courier.LevelError, "Ballast: bad schedule",
+				fmt.Sprintf("service %s: ballast.schedule %q %s. The service is backed up on the global schedule %q until the label is fixed.",
+					spec.Service, spec.Schedule, scheduleProblem(err), deps.Config.Schedule))
+		}
 		job.Schedule = deps.Config.Schedule
 		err = sched.Add(job)
 	}
@@ -324,33 +340,35 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 	r.scheduleVerify(sched, deps, spec, log, notifier)
 }
 
-// unregisterContainer removes whatever service containerID owns, if any,
-// and cancels its scheduled job. Used when the container is gone, or another one
-// takes its name. One that has only stopped stays registered.
-//
-// It returns the service name that was actually unregistered, or "" if
-// containerID owned nothing (already removed, or never registered in the
-// first place, e.g. a destroy event for a container that was never opted in).
-// The caller logs on a non-empty result: a service dropping out of the
-// schedule is exactly the kind of state change an operator watching the
-// daemon's logs needs to see, matching register's own logging on the way
-// in. Either way, what was said about the container is forgotten, so its next
-// start says it again.
+// unregisterContainer drops the service of a container that is gone, if it has
+// one, and forgets all that is kept about the container. It returns the name of
+// the service, for the caller to log, or "" if there was none.
 func (r *registry) unregisterContainer(sched *schedule.Scheduler, containerID string) string {
+	service := r.giveUp(sched, containerID)
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	delete(r.said, containerID)
+	delete(r.wants, containerID)
 	delete(r.down, containerID)
+	refused, took := refusedFor(containerID), tookFrom(containerID)
+	for _, about := range r.said { // the others that were told of it
+		delete(about, refused)
+		delete(about, took)
+	}
+	return service
+}
+
+// giveUp takes the service name from a container that is still there, with the
+// jobs that go with it. What was said about the container stays said. It returns
+// the name, or "" if the container had none.
+func (r *registry) giveUp(sched *schedule.Scheduler, containerID string) string {
+	r.mu.Lock()
 	service, ok := r.byContainer[containerID]
+	delete(r.byContainer, containerID)
 	if ok {
-		delete(r.byContainer, containerID)
-		if existing, ok := r.byService[service]; ok && existing.ContainerID == containerID {
-			delete(r.byService, service)
-		} else {
-			ok = false
-		}
+		delete(r.byService, service)
 	}
 	r.mu.Unlock()
-
 	if !ok {
 		return ""
 	}

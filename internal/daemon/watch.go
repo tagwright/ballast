@@ -70,7 +70,8 @@ func listContainers(ctx context.Context, rt runtime.Runtime) ([]runtime.Containe
 // and drops what is gone. A container that is registered already is left as it
 // is, so its schedule keeps its count.
 //
-// Only a container the engine itself says does not exist is dropped. One that
+// Only a container the engine itself says does not exist is dropped, and what was
+// said about it is forgotten. One that
 // is listed but not running stays, and one that is missing from the list is
 // looked up first. The error says the picture is not complete, so the caller has
 // to try again.
@@ -168,7 +169,7 @@ func refresh(ctx context.Context, id string, rt runtime.Runtime, cfg *config.Con
 	case renamed.Service == spec.Service:
 		reg.replace(renamed)
 	default:
-		reg.unregisterContainer(sched, id)
+		reg.giveUp(sched, id)
 		log.Info("daemon: service unregistered", "service", spec.Service, "container", id, "event", "renamed")
 		discoverOne(c, cfg, reg, sched, deps, log, notifier)
 	}
@@ -177,10 +178,10 @@ func refresh(ctx context.Context, id string, rt runtime.Runtime, cfg *config.Con
 
 // discoverOne runs discovery against a single container and, if it opts in,
 // registers its scheduled job. What is wrong with its labels is logged and
-// alerted on, once for each start of the container: at Error when the service
-// is not backed up, or none of its old snapshots can be deleted, and at Warning
-// when it is backed up, but not with all the operator asked for. A container that
-// is registered already is left alone.
+// alerted on once for each container and start of the daemon: at Error when the
+// service is not backed up, or none of its old snapshots can be deleted, and at
+// Warning when it is backed up, but not with all the operator asked for. A
+// container that is registered already is left alone.
 func discoverOne(c runtime.Container, cfg *config.Config, reg *registry, sched *schedule.Scheduler, deps orchestrator.Deps, log *slog.Logger, notifier sender) {
 	if reg.owns(c.ID) {
 		return
@@ -458,11 +459,7 @@ func handleEvent(ctx context.Context, ev runtime.Event, rt runtime.Runtime, cfg 
 
 	case runtime.EventDie:
 		spec := reg.specOf(ev.ID)
-		if spec == nil {
-			reg.unregisterContainer(sched, ev.ID) // its next start says again what is wrong with it
-			return true
-		}
-		if reg.isHeld(ev.ID) {
+		if spec == nil || reg.isHeld(ev.ID) {
 			// A backup that has stopped the container will start it again, and
 			// no other one takes its name until then.
 			return true

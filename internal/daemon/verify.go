@@ -48,9 +48,11 @@ func (r *registry) scheduleVerify(sched *schedule.Scheduler, deps orchestrator.D
 	})
 	if err != nil {
 		log.Error("daemon: schedule verify job failed", "service", spec.Service, "error", err)
-		notify(log, notifier, courier.LevelError, "Ballast: bad schedule",
-			fmt.Sprintf("service %s: ballast.verify.schedule %q %s. No scheduled verify runs for the service until the label is fixed. Its backups go on.",
-				spec.Service, spec.Verify.Schedule, scheduleProblem(err)))
+		if r.firstTime(spec.ContainerID, "verify schedule") {
+			notify(log, notifier, courier.LevelError, "Ballast: bad schedule",
+				fmt.Sprintf("service %s: ballast.verify.schedule %q %s. No scheduled verify runs for the service until the label is fixed. Its backups go on.",
+					spec.Service, spec.Verify.Schedule, scheduleProblem(err)))
+		}
 	}
 }
 

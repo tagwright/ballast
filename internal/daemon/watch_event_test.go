@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"reflect"
 	"slices"
@@ -986,8 +987,8 @@ func TestRun_OwnStopKeepsTheService(t *testing.T) {
 }
 
 // TestRun_ReconcileKeepsTheSchedule loses the stream every four minutes. The
-// count of an "@every" schedule goes on, and no alert is repeated until the
-// container itself is started again.
+// count of an "@every" schedule goes on, and no alert is repeated, not even when
+// the container is started again. One that is made anew is told of.
 func TestRun_ReconcileKeepsTheSchedule(t *testing.T) {
 	labels := map[string]string{"ballast.enable": "true", "ballast.schedule": "@dialy", "ballast.volumes": "app-data,app-dta"}
 	fake := func() *scriptedRuntime {
@@ -1022,8 +1023,16 @@ func TestRun_ReconcileKeepsTheSchedule(t *testing.T) {
 		rt.die("c-typo")
 		rt.start(volumeContainer("typo", map[string]string{"ballast.enabled": "true"}))
 		synctest.Wait()
+		if n := len(sent.alerts()) - before; n != 0 {
+			t.Errorf("%d alerts when the container was started again, want none", n)
+		}
+		rt.remove("c-typo")
+		anew := volumeContainer("typo", map[string]string{"ballast.enabled": "true"})
+		anew.ID = "c-anew"
+		rt.start(anew)
+		synctest.Wait()
 		if n := len(sent.alerts()) - before; n != 1 {
-			t.Errorf("%d alerts when the container was started again, want 1", n)
+			t.Errorf("%d alerts when the container was made anew, want 1", n)
 		}
 	})
 }
@@ -1202,7 +1211,7 @@ func TestRun_RunningContainerHasTheName(t *testing.T) {
 				after(time.Second)
 				rt.die("c-stale")
 			},
-			reads: []string{live}, want: []alert{refused("live"), refused("live"), takeover, refused("stale"), takenBack, refused("live"), takeover},
+			reads: []string{live}, want: []alert{refused("live"), takeover, refused("stale"), takenBack},
 		},
 		{
 			name:       "the one with the name ends in a restart",
@@ -1617,5 +1626,145 @@ func TestRun_ContainerLeavesDuringItsBackup(t *testing.T) {
 					})
 			})
 		}
+	}
+}
+
+// TestRun_CrashesAreToldOfOnce has containers crash and start five times. What is
+// wrong with each comes in one alert, and two that take one name from each other
+// by turns send one for each direction.
+func TestRun_CrashesAreToldOfOnce(t *testing.T) {
+	bad := func(name, service string) runtime.Container {
+		c := containerNamed(name, service)
+		c.Labels["ballast.schedule"] = "@dialy"
+		c.Labels["ballast.verify.schedule"] = "@dialy"
+		return c
+	}
+	for _, tc := range []struct {
+		name  string
+		first []runtime.Container
+		turn  func(rt *scriptedRuntime)
+		want  []string // the start of each alert's title, and a text of its body
+	}{
+		{"a label nobody knows", []runtime.Container{volumeContainer("typo", map[string]string{"ballast.enabled": "true"})}, func(rt *scriptedRuntime) {
+			rt.die("c-typo")
+			after(time.Minute)
+			rt.start(volumeContainer("typo", map[string]string{"ballast.enabled": "true"}))
+		}, []string{"container typo is not backed up"}},
+		{"two that never run at once", []runtime.Container{bad("one", "db")}, func(rt *scriptedRuntime) {
+			rt.die("c-one")
+			after(time.Minute)
+			rt.start(bad("two", "db"))
+			after(time.Minute)
+			rt.die("c-two")
+			after(time.Minute)
+			rt.start(bad("one", "db"))
+		}, []string{`ballast.schedule "@dialy"`, `ballast.verify.schedule "@dialy"`,
+			"one, is no longer backed up", `ballast.schedule "@dialy"`, `ballast.verify.schedule "@dialy"`, "two, is no longer backed up"}},
+		{"two that both run", []runtime.Container{containerNamed("one", "db"), containerNamed("two", "db")}, func(rt *scriptedRuntime) {
+			for _, name := range []string{"one", "two"} {
+				rt.die("c-" + name)
+				after(time.Minute)
+				rt.start(containerNamed(name, "db"))
+				after(time.Minute)
+			}
+		}, []string{"Container two is not backed up", "one, is no longer backed up", "Container one is not backed up", "two, is no longer backed up"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			watched(t, func() *scriptedRuntime { return newScriptedRuntime(tc.first...) }, "@every 1h", func(t *testing.T, rt *scriptedRuntime, _ *backupEngine, sent *maintCapture) {
+				after(time.Second)
+				for range 5 {
+					tc.turn(rt)
+					after(time.Minute)
+				}
+				var bodies []string
+				for _, n := range sent.alerts() {
+					bodies = append(bodies, n.Body)
+				}
+				ok := len(bodies) == len(tc.want)
+				for i := 0; ok && i < len(bodies); i++ {
+					ok = strings.Contains(bodies[i], tc.want[i])
+				}
+				if !ok {
+					t.Errorf("%d alerts, want %d with the texts %q:\n%s", len(bodies), len(tc.want), tc.want, strings.Join(bodies, "\n"))
+				}
+			})
+		})
+	}
+}
+
+// TestWatchLoop_ForgetsWhatIsGone runs over a thousand throwaway containers, of
+// five kinds, beside a service that stays. Nothing of them is left in the registry,
+// whether the event that ends one is heard or lost.
+func TestWatchLoop_ForgetsWhatIsGone(t *testing.T) {
+	sizes := func(reg *registry) map[string]int {
+		reg.mu.Lock()
+		defer reg.mu.Unlock()
+		out := map[string]int{}
+		v := reflect.ValueOf(reg).Elem()
+		for i := range v.NumField() {
+			if f := v.Field(i); f.Kind() == reflect.Map {
+				out[v.Type().Field(i).Name] = f.Len()
+			}
+		}
+		for _, about := range reg.said {
+			out["alerts said"] += len(about)
+		}
+		return out
+	}
+	for _, lost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("events lost %v", lost), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rt := newScriptedRuntime(containerNamed("kept", "db"))
+				cfg := volumeConfig(t.TempDir(), "@every 1h")
+				reg, sched, deps := newRegistry(), newSched(t), orchestrator.Deps{Config: cfg}
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					watchLoop(ctx, rt, cfg, reg, sched, deps, discardLog(), nil)
+				}()
+				synctest.Wait()
+				before := sizes(reg)
+				for i := range 220 {
+					oneOff := volumeContainer(fmt.Sprint("run-", i), map[string]string{"ballast.enable": "true", "com.docker.compose.oneoff": "True"})
+					rival := containerNamed(fmt.Sprint("rival-", i), "db")
+					throwaways := []runtime.Container{
+						volumeContainer(fmt.Sprint("good-", i), optedIn),
+						volumeContainer(fmt.Sprint("typo-", i), map[string]string{"ballast.enabled": "true"}),
+						volumeContainer(fmt.Sprint("other-", i), nil), oneOff, rival,
+					}
+					for _, c := range throwaways {
+						rt.start(c)
+						synctest.Wait()
+					}
+					rt.die("c-kept") // the rival takes its name, and it takes the name back
+					synctest.Wait()
+					rt.start(containerNamed("kept", "db"))
+					synctest.Wait()
+					rt.die(rival.ID)
+					synctest.Wait()
+					for _, c := range throwaways {
+						if lost {
+							rt.vanish(c.ID)
+						} else {
+							rt.remove(c.ID)
+						}
+						synctest.Wait()
+					}
+				}
+				if lost {
+					rt.breakStream(errAway)
+					after(time.Minute)
+				}
+				if got := sizes(reg); !reflect.DeepEqual(got, before) {
+					t.Errorf("the registry holds %v after the containers were gone, want %v as before", got, before)
+				}
+				if holder := reg.byContainer["c-kept"]; holder != "db" {
+					t.Errorf("the container that stays has the service name %q, want db", holder)
+				}
+				cancel()
+				<-done
+			})
+		})
 	}
 }
