@@ -596,6 +596,9 @@ func TestRun_BackupsDuringALongCheck(t *testing.T) {
 // wait began, however many runs are left out by then. A wait that ends in time is
 // none.
 func TestRun_AWaitThatDoesNotEnd(t *testing.T) {
+	// A backup that was missed is made up for after the restart, and one of a service
+	// that is stopped for its backup is not, so the text has both.
+	const restartText = "restart ballast. A backup that was missed is then made up for, unless its service has ballast.stop, and the other jobs run at their next scheduled time."
 	const check, backup = "he scheduled check that reads the backed-up data", "he scheduled backup of app"
 	for _, tc := range []struct {
 		name, backup, read string // with "prune" for read, a prune is the other job
@@ -605,14 +608,14 @@ func TestRun_AWaitThatDoesNotEnd(t *testing.T) {
 		at                 time.Duration
 	}{
 		{"the check hangs", "0 2 * * *", "0 1 1 * *", false, 1000 * time.Hour, 0,
-			[]string{"T" + backup + " has waited for a day for t" + check + ", which is at the repository local:app.", "restart ballast"}, 26 * time.Hour},
+			[]string{"T" + backup + " has waited for a day for t" + check + ", which is at the repository local:app.", restartText}, 26 * time.Hour},
 		{"the check hangs, and the service is muted", "0 2 * * *", "0 1 1 * *", true, 1000 * time.Hour, 0, nil, 0},
 		{"the backup hangs", "0 2 * * *", "0 3 * * *", false, 0, 1000 * time.Hour,
-			[]string{"T" + check + " has waited for a day for t" + backup + ".", "restart ballast"}, 27 * time.Hour},
+			[]string{"T" + check + " has waited for a day for t" + backup + ".", restartText}, 27 * time.Hour},
 		{"the backup hangs, and the service is muted", "0 2 * * *", "0 3 * * *", true, 0, 1000 * time.Hour,
 			[]string{"T" + check}, 27 * time.Hour},
 		{"the prune hangs", "0 2 * * *", "prune", false, 1000 * time.Hour, 0,
-			[]string{"T" + backup + " has waited for a day for the scheduled prune.", "restart ballast"}, 26 * time.Hour},
+			[]string{"T" + backup + " has waited for a day for the scheduled prune.", restartText}, 26 * time.Hour},
 		{"the check takes 23 hours", "0 2 * * *", "0 1 1 * *", false, 23 * time.Hour, 0, nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

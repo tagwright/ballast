@@ -238,7 +238,7 @@ func waiting(job string, blocker func() string, log *slog.Logger, notifier sende
 		what := blocker()
 		log.Error("daemon: a job has waited for a day", "job", job, "for", what)
 		notify(log, notifier, courier.LevelError, "Ballast: a job has waited for a day",
-			fmt.Sprintf("%s has waited for a day for %s. It goes on when that has ended, and no other run of it starts before. If that hangs, as when a storage does not answer, restart ballast. The jobs then run at their next scheduled time.",
+			fmt.Sprintf("%s has waited for a day for %s. It goes on when that has ended, and no other run of it starts before. If that hangs, as when a storage does not answer, restart ballast. A backup that was missed is then made up for, unless its service has ballast.stop, and the other jobs run at their next scheduled time.",
 				describeJob(job), what))
 	}).Stop
 }
