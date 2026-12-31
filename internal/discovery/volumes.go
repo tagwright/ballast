@@ -254,8 +254,8 @@ func dropIndexes(s []string, indexes []int) []string {
 // A folder that ballast mounts at the same path as the host has it is a mount of
 // its own and is none of this, so its real data is saved.
 type Own struct {
-	// Dirs are the folders of ballast's own: its secrets, its state, the folder of
-	// its config file and the local destinations.
+	// Dirs are the absolute paths of ballast's own: the folders of its secrets, its
+	// state and the local destinations, and its config file.
 	Dirs []string
 
 	// InContainer is whether ballast runs in a container. Only then does 1 hold,

@@ -357,6 +357,29 @@ func TestLeftOutPathsAreBallastsOwn(t *testing.T) {
 			set: func(h *linkedHost, d *Deps) { d.Config.File = h.path("own/x/../conf/./ballast.yml") }},
 		{name: "a config file at the top of the file system, which is not all of it ballast's own", to: "repos",
 			set: func(h *linkedHost, d *Deps) { d.Config.File = "/ballast.yml" }},
+		{name: "data beside the config file", to: "own/conf/photos",
+			set: func(h *linkedHost, d *Deps) { d.Config.File = h.path("own/conf/ballast.yml") }},
+		{name: "a relative config file", to: "own/conf", left: true,
+			set: func(h *linkedHost, d *Deps) { h.t.Chdir(h.dir); d.Config.File = "own/conf/ballast.yml" }},
+		{name: "data beside a relative config file", to: "own/conf/photos",
+			set: func(h *linkedHost, d *Deps) { h.t.Chdir(h.path("own/conf")); d.Config.File = "ballast.yml" }},
+		{name: "a relative secrets_dir", to: "own/sec", left: true,
+			set: func(h *linkedHost, d *Deps) { h.t.Chdir(h.dir); d.Config.SecretsDir = "own/sec" }},
+		{name: "a folder in a relative secrets_dir that is not clean", to: "own/sec/photos", left: true,
+			set: func(h *linkedHost, d *Deps) { h.t.Chdir(h.path("own/conf")); d.Config.SecretsDir = "./..//sec/" }},
+		{name: "a folder that holds a relative secrets_dir", to: "own", left: true,
+			set: func(h *linkedHost, d *Deps) { h.t.Chdir(h.dir); d.Config.SecretsDir = "own/sec" }},
+		{name: "a folder beside a relative secrets_dir", to: "own/conf",
+			set: func(h *linkedHost, d *Deps) { h.t.Chdir(h.dir); d.Config.SecretsDir = "own/sec" }},
+		{name: "a relative state_dir", to: "own/state", left: true,
+			set: func(h *linkedHost, d *Deps) { h.t.Chdir(h.dir); d.StateDir, d.Config.StateDir = "", "own/state" }},
+		{name: "a relative state_dir of the run", to: "own/state", left: true,
+			set: func(h *linkedHost, d *Deps) { h.t.Chdir(h.dir); d.StateDir, d.Config.StateDir = "own/state", "" }},
+		{name: "folders nobody gave", to: "own/sec",
+			set: func(h *linkedHost, d *Deps) {
+				h.t.Chdir(h.path("own/sec"))
+				d.StateDir, d.Config.StateDir, d.Config.SecretsDir, d.Config.File = "", "", "", ""
+			}},
 		{name: "a config file nobody gave", to: "own/conf",
 			set: func(h *linkedHost, d *Deps) {}},
 		{name: "a local destination", to: "repos", left: true,
@@ -392,6 +415,8 @@ func TestLeftOutPathsAreBallastsOwn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newLinkedHost(t)
 			h.file("own/conf/ballast.yml", "x")
+			h.file("own/conf/photos/1.jpg", "x")
+			h.file("own/sec/photos/BALLAST_REPO_PASSWORD", "x")
 			h.file("own/state/f", "x")
 			h.file("repos/config", "x")
 			h.file("img/etc", "x")
@@ -434,6 +459,8 @@ func TestLocalPath(t *testing.T) {
 		"repos/x":             filepath.Join(cwd, "repos/x"),
 		"":                    "",
 		"local:":              "",
+		"local:x:y":           filepath.Join(cwd, "x:y"),
+		"repos/x:y":           filepath.Join(cwd, "repos/x:y"),
 		"s3:https://h/bucket": "",
 		"sftp:u@h:/repos":     "",
 		"rest:http://h:8000/": "",

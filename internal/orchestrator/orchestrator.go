@@ -119,29 +119,24 @@ type Deps struct {
 }
 
 // ownPaths is what ballast holds as its own, for a link that did not lead to its
-// data: the folders of its secrets and state, of its config file, and the local
-// destinations. The mount table is read only when ballast runs in a container,
-// and one that cannot be read leaves only the folders.
+// data: the folders of its secrets and state, its config file, and the local
+// destinations, each from the working folder when it is relative. What lies beside
+// the config file can be data. The mount table is read only when ballast runs in a
+// container, and one that cannot be read leaves only the folders.
 func (d Deps) ownPaths(log *slog.Logger) discovery.Own {
 	own := discovery.Own{InContainer: d.InContainer}
 	own.Dirs = append(own.Dirs, d.StateDir)
 	if cfg := d.Config; cfg != nil {
-		own.Dirs = append(own.Dirs, cfg.SecretsDir, cfg.StateDir)
-		if cfg.File != "" {
-			if file, err := filepath.Abs(cfg.File); err == nil {
-				// A config file at the top has the whole file system for a folder,
-				// and all of it is not ballast's own.
-				if dir := filepath.Dir(file); dir != "/" {
-					own.Dirs = append(own.Dirs, dir)
-				} else {
-					own.Dirs = append(own.Dirs, file)
-				}
-			}
-		}
+		own.Dirs = append(own.Dirs, cfg.SecretsDir, cfg.StateDir, cfg.File)
 		for _, dest := range cfg.Destinations {
 			if p, ok := localPath(dest.URL); ok {
 				own.Dirs = append(own.Dirs, p)
 			}
+		}
+	}
+	for i, dir := range own.Dirs {
+		if abs, err := filepath.Abs(dir); dir != "" && err == nil {
+			own.Dirs[i] = abs
 		}
 	}
 	if d.InContainer {
@@ -160,15 +155,12 @@ func (d Deps) ownPaths(log *slog.Logger) discovery.Own {
 // machine ballast runs on, as restic reads it: a path, or one after "local:".
 // Any other scheme, such as "s3:" or "sftp:", is not.
 func localPath(url string) (string, bool) {
-	url = strings.TrimPrefix(url, "local:")
-	if url == "" {
+	path := strings.TrimPrefix(url, "local:")
+	if path == "" || backendOf(url) != "local" {
 		return "", false
 	}
-	if i := strings.IndexAny(url, ":/"); i >= 0 && url[i] == ':' {
-		return "", false
-	}
-	p, err := filepath.Abs(url)
-	return p, err == nil
+	path, err := filepath.Abs(path)
+	return path, err == nil
 }
 
 // logger returns d.Logger, falling back to slog.Default() if unset.
