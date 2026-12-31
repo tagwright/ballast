@@ -6,11 +6,13 @@ package schedule
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log"
 	"log/slog"
 	"maps"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -739,4 +741,103 @@ func TestWaitingAndSlotlessJobsLeaveTheSlot(t *testing.T) {
 			t.Errorf("ran at %v with %d calls after, want %v and 1", ran, after, want)
 		}
 	})
+}
+
+// A job with a first run time runs then, once, and on its schedule after it. A time
+// of the schedule that is no later takes its place.
+func TestJobFirst(t *testing.T) {
+	ny := mustZone(t, "America/New_York")
+	nine := time.Date(2026, 7, 2, 9, 0, 0, 0, ny)
+	leapDay := time.Date(2096, 3, 1, 9, 0, 0, 0, ny) // February 29 is eight years away then
+	for _, tc := range []struct {
+		name, expr string
+		start      time.Time
+		hours      time.Duration
+		want       []string
+	}{
+		{"before the next time", "0 3 * * *", nine, 48, []string{"02 09:10", "03 03:00", "04 03:00"}},
+		{"the next time is sooner", "5 9 * * *", nine, 25, []string{"02 09:05", "03 09:05"}},
+		{"at the same moment", "10 9 * * *", nine, 25, []string{"02 09:10", "03 09:10"}},
+		{"a minute before the next time", "11 9 * * *", nine, 25, []string{"02 09:10", "02 09:11", "03 09:11"}},
+		{"counts elapsed time", "@every 6h", nine, 13, []string{"02 09:10", "02 15:10", "02 21:10"}},
+		{"with a time zone", "CRON_TZ=UTC 0 14 * * *", nine, 25, []string{"02 09:10", "02 10:00", "03 10:00"}},
+		{"the schedule has no next time", "0 3 29 2 *", leapDay, 48, []string{"01 09:10"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var dropped []string
+				s, err := New(Config{Logger: slog.New(&countLines{}), OnDrop: func(j Job) { dropped = append(dropped, j.Name) }})
+				if err != nil {
+					t.Fatal(err)
+				}
+				clock := newBubbleClock(tc.start)
+				s.SetClock(clock.now)
+				var got []string
+				if err := s.Add(Job{Name: "app", Schedule: tc.expr, First: tc.start.Add(10 * time.Minute),
+					Run: func(context.Context) { got = append(got, clock.now().Format("02 15:04")) }}); err != nil {
+					t.Fatal(err)
+				}
+				stop := startRun(s)
+				time.Sleep(tc.hours * time.Hour)
+				synctest.Wait()
+				stop()
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("the job ran at %v, want %v", got, tc.want)
+				}
+				if ended := tc.start == leapDay; (len(dropped) == 1) != ended {
+					t.Errorf("told that these jobs have ended: %v, want that to be %v", dropped, ended)
+				}
+			})
+		})
+	}
+}
+
+// Next gives, for any time and in any zone it is written in, the time at which the
+// job would come due if it were added then.
+func TestNextIsWhatTheJobGets(t *testing.T) {
+	for _, zone := range []string{"UTC", "America/New_York", "Europe/Berlin", "Asia/Kolkata"} {
+		loc := mustZone(t, zone)
+		var from []time.Time
+		for _, day := range []time.Time{ // around both clock changes, a leap day, and with no February 29 near
+			time.Date(2026, 3, 7, 20, 0, 0, 0, loc), time.Date(2026, 3, 28, 20, 0, 0, 0, loc), time.Date(2026, 10, 24, 20, 0, 0, 0, loc),
+			time.Date(2026, 10, 31, 20, 0, 0, 0, loc), time.Date(2028, 2, 28, 20, 0, 0, 0, loc), time.Date(2096, 3, 1, 0, 0, 0, 0, loc),
+		} {
+			for n := range 40 {
+				from = append(from, day.Add(time.Duration(n)*17*time.Minute+time.Duration(n)*time.Second))
+			}
+		}
+		for _, splay := range []bool{true, false} {
+			now := from[0]
+			s, err := New(Config{Splay: &splay, Logger: slog.New(&countLines{})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.SetClock(func() time.Time { return now })
+			for _, job := range []Job{
+				{Name: "app", Schedule: "0 3 * * *"}, {Name: "app", Schedule: "30 2 * * *"}, {Name: "app", Schedule: "30 1 * * *"},
+				{Name: "app", Schedule: "CRON_TZ=Asia/Tokyo 0 3 * * *"}, {Name: "app", Schedule: "0 3 29 2 *"}, {Name: "app", Schedule: "@every 7h"},
+				{Name: "app", Schedule: "@hourly"}, {Name: "app", Schedule: "@daily"}, {Name: "app", Schedule: "@weekly"},
+				{Name: "app", Schedule: "@monthly"}, {Name: "app", Schedule: "@daily", Covers: "other"},
+			} {
+				for _, now = range from {
+					s.lastPass = time.Time{} // no step of the clock
+					if err := s.Add(job); err != nil {
+						t.Fatal(err)
+					}
+					want, _ := s.collectDue()
+					got, err := s.Next(job, now.UTC())
+					if err != nil || !got.Equal(want) {
+						t.Fatalf("%s, splay %v, %+v after %v: %v, %v, want %v", zone, splay, job, now, got, err, want)
+					}
+				}
+			}
+		}
+	}
+	s, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Next(Job{Name: "app", Schedule: "0 3 31 4 *"}, time.Now()); !errors.Is(err, ErrNeverFires) {
+		t.Errorf("a schedule that matches no date gives %v, want ErrNeverFires", err)
+	}
 }

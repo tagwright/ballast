@@ -42,6 +42,10 @@ type Job struct {
 	// splayed period aliases: @hourly, @daily, @weekly, @monthly.
 	Schedule string
 
+	// First, when set, is when the job runs for the first time, unless Schedule
+	// has a time that is no later. Schedule goes on from there.
+	First time.Time
+
 	// Run performs the job's work. It receives the Scheduler's Run context,
 	// cancelled when the scheduler is shutting down.
 	Run func(ctx context.Context)
@@ -200,6 +204,17 @@ func (s *Scheduler) Add(job Job) error {
 	return nil
 }
 
+// Next returns the first time job's schedule has after the given one, in the zone
+// of the Scheduler's clock, or the zero time when it has none. It is what the job
+// itself would get, also on a period alias.
+func (s *Scheduler) Next(job Job, after time.Time) (time.Time, error) {
+	next, err := Parse(cmp.Or(job.Covers, job.Name), job.Schedule, s.window, s.splay)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return next(after.In(s.Now().Location())), nil
+}
+
 // Remove unregisters the named job. It is a no-op if the name is not
 // registered. A run already in flight for that job is not interrupted; it
 // simply will not be rescheduled.
@@ -244,7 +259,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 
 		wait := maxWait
 		if !soonest.IsZero() {
-			wait = max(0, min(wait, soonest.Sub(s.clock())))
+			wait = max(0, min(wait, soonest.Sub(s.Now())))
 		}
 
 		timer := time.NewTimer(wait)
@@ -259,8 +274,8 @@ func (s *Scheduler) Run(ctx context.Context) {
 	}
 }
 
-// clock returns the Scheduler's current notion of "now".
-func (s *Scheduler) clock() time.Time {
+// Now returns the Scheduler's current notion of "now".
+func (s *Scheduler) Now() time.Time {
 	s.mu.Lock()
 	now := s.now
 	s.mu.Unlock()
@@ -297,7 +312,12 @@ func (s *Scheduler) collectDue() (soonest time.Time, ready []*entry) {
 	for _, e := range s.entries {
 		ok := true
 		if e.nextFire.IsZero() {
-			ok = s.advance(e, now)
+			// A job whose schedule has no next time still gets its first run.
+			if first, next := e.job.First, e.next(now); !first.IsZero() && (first.Before(next) || !next.After(now)) {
+				e.nextFire = first
+			} else {
+				ok = s.advance(e, now)
+			}
 		} else if movedBack {
 			// Only ever earlier: an "@every" job counts elapsed time, so its
 			// pending firing still stands.
