@@ -1768,3 +1768,46 @@ func TestWatchLoop_ForgetsWhatIsGone(t *testing.T) {
 		})
 	}
 }
+
+// TestRun_RegistrationIsLogged reads the log for the services that came in. Each
+// registration has one line, with the schedule that is used, and a stop and a
+// start add none.
+func TestRun_RegistrationIsLogged(t *testing.T) {
+	line := func(service, id, schedule string) string {
+		return fmt.Sprintf(`"msg":"daemon: service registered","service":%q,"container":%q,"schedule":%q}`, service, id, schedule)
+	}
+	fake := func() *scriptedRuntime {
+		return newScriptedRuntime(
+			volumeContainer("app", optedIn),
+			volumeContainer("own", map[string]string{"ballast.enable": "true", "ballast.schedule": "@every 5m"}),
+			volumeContainer("bad", map[string]string{"ballast.enable": "true", "ballast.schedule": "@dialy"}),
+			containerNamed("one", "db"), containerNamed("two", "db"))
+	}
+	logs := watched(t, fake, "@every 10m", func(t *testing.T, rt *scriptedRuntime, _ *backupEngine, _ *maintCapture) {
+		after(time.Second)
+		rt.breakStream(errAway) // a list of what is there already adds none either
+		after(time.Minute)
+		rt.die("c-app")
+		after(time.Minute)
+		rt.start(volumeContainer("app", optedIn))
+		after(time.Minute)
+		rt.remove("c-app")
+		anew := volumeContainer("app", optedIn)
+		anew.ID = "c-anew"
+		rt.start(anew)
+		after(time.Minute)
+		rt.remove("c-one")
+		after(time.Minute)
+	})
+	want := []string{line("app", "c-app", "@every 10m"), line("own", "c-own", "@every 5m"), line("bad", "c-bad", "@every 10m"),
+		line("db", "c-one", "@every 10m"), line("app", "c-anew", "@every 10m"), line("db", "c-two", "@every 10m")}
+	var got []string
+	for _, l := range strings.Split(logs, "\n") {
+		if _, about, ok := strings.Cut(l, `"level":"INFO",`); ok && strings.Contains(about, "daemon: service registered") {
+			got = append(got, about)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("the log has\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

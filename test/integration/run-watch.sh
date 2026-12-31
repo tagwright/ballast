@@ -188,6 +188,13 @@ if ! grep -q "service=$SVC" <<<"$STOP_LOG" || docker logs "$DAEMON" 2>&1 | grep 
 fi
 echo "PASS: $SVC was backed up while its container was stopped"
 docker start "$SVC" >/dev/null
+sleep 2
+REGISTERED="$(docker logs "$DAEMON" 2>&1 | grep "daemon: service registered" | grep -c "service=$SVC" || true)"
+if [ "$REGISTERED" -ne 1 ]; then
+  echo "FAIL: $REGISTERED lines say that $SVC was registered, want 1 after a start, a stop and a start" >&2
+  docker logs "$DAEMON" 2>&1 | tail -60
+  exit 1
+fi
 
 SNAP_COUNT_BEFORE="$(ballast snapshots "$SVC" --destination local --repo-path "$SVC" | tail -n +2 | grep -c . || true)"
 echo "snapshot count for $SVC before removal: $SNAP_COUNT_BEFORE"

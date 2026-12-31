@@ -332,6 +332,8 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 	}
 	if err != nil {
 		log.Error("daemon: schedule job failed", "service", spec.Service, "error", err)
+	} else {
+		log.Info("daemon: service registered", "service", spec.Service, "container", spec.ContainerID, "schedule", job.Schedule)
 	}
 
 	// A service may also carry an optional local verify.schedule, registered as

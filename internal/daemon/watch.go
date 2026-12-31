@@ -522,7 +522,6 @@ func offerName(ctx context.Context, service string, rt runtime.Runtime, cfg *con
 		}
 		discoverOne(c, cfg, reg, sched, deps, log, notifier)
 		if reg.holder(service) == c.ID {
-			log.Info("daemon: service registered, its name was free", "service", service, "container", c.ID)
 			break
 		}
 	}
