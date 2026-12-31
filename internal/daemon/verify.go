@@ -44,7 +44,7 @@ func (r *registry) scheduleVerify(sched *schedule.Scheduler, deps orchestrator.D
 		Before:   r.before(verifyJobName(spec.Service), repoKey(spec), log, unlessMuted(spec, notifier)),
 		Run: func(ctx context.Context) {
 			r.turns.alone(ctx, verifyJobName(spec.Service), repoKey(spec), log, unlessMuted(spec, notifier), func() {
-				runScheduledVerify(ctx, deps, r.current(spec), log, notifier)
+				runScheduledVerify(ctx, r, deps, r.current(spec), log, notifier)
 			})
 		},
 	})
@@ -67,8 +67,8 @@ func (r *registry) scheduleVerify(sched *schedule.Scheduler, deps orchestrator.D
 // restore. ballast.notify.suppress mutes it. A verify that the daemon's own stop
 // cut off sends nothing either, since its outcome says nothing about the backup.
 // One that had its verdict before the stop does, even when the stop came while it
-// cleaned up.
-func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *discovery.BackupSpec, log *slog.Logger, notifier sender) {
+// cleaned up. Nor does one before the first backup, see noBackupYet.
+func runScheduledVerify(ctx context.Context, reg *registry, deps orchestrator.Deps, spec *discovery.BackupSpec, log *slog.Logger, notifier sender) {
 	alert := func(title, body string) {
 		if !spec.NotifySuppress {
 			notify(log, notifier, courier.LevelError, title, body)
@@ -97,9 +97,10 @@ func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *disco
 		runtimeName = "docker"
 	}
 
+	eng := &listener{Engine: deps.Engine, service: spec.Service}
 	v, err := verify.Run(ctx, spec, container, "latest", verify.Deps{
 		Runtime:     deps.Runtime,
-		Engine:      deps.Engine,
+		Engine:      eng,
 		Repo:        repo,
 		Logger:      log,
 		StateDir:    deps.StateDir,
@@ -131,6 +132,9 @@ func runScheduledVerify(ctx context.Context, deps orchestrator.Deps, spec *disco
 	}
 	if v.Result == "pass" {
 		log.Info("daemon: scheduled verify complete", "service", spec.Service, "result", v.Result, "verify_id", v.VerifyID)
+		return
+	}
+	if eng.nothing && reg.noBackupYet(deps, log, "verify", spec, eng.others) {
 		return
 	}
 	log.Error("daemon: scheduled verify complete", "service", spec.Service, "result", outcome, "verify_id", v.VerifyID)

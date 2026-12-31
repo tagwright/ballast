@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -218,7 +219,7 @@ func TestScheduledCheckFailure_SurfacesToNotifier(t *testing.T) {
 	}
 	spec := &discovery.BackupSpec{Service: "svc", Destination: "gone", RepoPath: "svc"}
 
-	runCheckOne(context.Background(), spec, deps, discardLog(), notifier, false)
+	runCheckOne(context.Background(), newRegistry(), spec, deps, discardLog(), notifier, false)
 
 	notes := cap.notifications()
 	if len(notes) != 1 {
@@ -230,6 +231,156 @@ func TestScheduledCheckFailure_SurfacesToNotifier(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(n.Title+n.Body), "check") {
 		t.Errorf("check-failure notification (%q / %q) should name the check action", n.Title, n.Body)
+	}
+}
+
+// ranBefore puts the record of a run of service that ended with exit under stateDir.
+func ranBefore(t *testing.T, stateDir, service string, exit int) {
+	t.Helper()
+	if _, err := record.Write(stateDir, &record.Run{RunID: "01JGFJJZ000000000000000000", Service: service, Exit: exit}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Before the first backup there is no repository, and in one that services share no
+// snapshot of a new one. Prune, the check and the restore test then have nothing to
+// work on, which is no Error. It is one as soon as a good run says that there was a
+// backup, and also when that cannot be told. What goes wrong in another way is one
+// at any time. The records say the same in every case.
+func TestRun_NoBackupYet(t *testing.T) {
+	gone := fmt.Errorf("exit 10: %w", engine.ErrNoRepository)
+	jobs := map[string]struct{ title, reason string }{
+		"prune":  {"Ballast: maintenance failed", ""},
+		"check":  {"Ballast: integrity check did not finish", "repo_unreachable"},
+		"verify": {"Ballast: restore test inconclusive", "other"},
+	}
+	saved := func(services ...string) func() ([]engine.Snapshot, error) {
+		return func() (snaps []engine.Snapshot, err error) {
+			for _, service := range services {
+				snaps = append(snaps, engine.Snapshot{ID: "0123abcd", Host: service, Time: time.Now()})
+			}
+			return snaps, nil
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		before    func(t *testing.T, stateDir string)
+		err       error                             // what restic says, that there is no repository without it
+		snapshots func() ([]engine.Snapshot, error) // for the restore test alone
+		noState   bool
+		shared    bool // with the service web, which else has a repository of its own
+		alerts    bool
+	}{
+		{name: "no run"},
+		{name: "a run that failed", before: func(t *testing.T, dir string) { ranBefore(t, dir, "app", 1) }},
+		{name: "a good run", before: func(t *testing.T, dir string) { ranBefore(t, dir, "app", 0) }, alerts: true},
+		{name: "a good run of another service", before: func(t *testing.T, dir string) { ranBefore(t, dir, "web", 0) }},
+		{name: "a good run of another service in the repository", shared: true, before: func(t *testing.T, dir string) { ranBefore(t, dir, "web", 0) }, alerts: true},
+		{name: "no run of two services in the repository", shared: true},
+		{name: "a record that is cut short", before: func(t *testing.T, dir string) {
+			ranBefore(t, dir, "app", 1)
+			if err := os.WriteFile(filepath.Join(dir, "runs", "app", "01JGFJJZ000000000000000001.json"), []byte(`{"exit": 0, "serv`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, alerts: true},
+		{name: "records that cannot be listed", before: func(t *testing.T, dir string) {
+			if err := errors.Join(os.Mkdir(filepath.Join(dir, "runs"), 0o700), os.WriteFile(filepath.Join(dir, "runs", "app"), nil, 0o600)); err != nil {
+				t.Fatal(err)
+			}
+		}, alerts: true},
+		{name: "no state_dir", noState: true, alerts: true},
+		{name: "a storage that refuses, and no run", err: errors.New("403 Forbidden"), alerts: true},
+		{name: "a wrong password, and no run", err: fmt.Errorf("exit 12: %w", engine.ErrWrongPassword), alerts: true},
+		{name: "an empty repository, and no run", snapshots: saved()},
+		{name: "an empty repository, and a good run", snapshots: saved(), before: func(t *testing.T, dir string) { ranBefore(t, dir, "app", 0) }, alerts: true},
+		{name: "an empty repository, and a good run of another service in it", snapshots: saved(), shared: true,
+			before: func(t *testing.T, dir string) { ranBefore(t, dir, "web", 0) }, alerts: true},
+		{name: "snapshots of another service alone, and no run", snapshots: saved("web"), shared: true, before: func(t *testing.T, dir string) { ranBefore(t, dir, "web", 0) }},
+		{name: "snapshots of another service alone, and a good run", snapshots: saved("web"), shared: true, before: func(t *testing.T, dir string) { ranBefore(t, dir, "app", 0) }, alerts: true},
+	} {
+		for job, is := range jobs {
+			if tc.snapshots != nil && job != "verify" {
+				continue
+			}
+			t.Run(tc.name+", "+job, func(t *testing.T) {
+				stateDir := t.TempDir()
+				if tc.before != nil {
+					tc.before(t, stateDir)
+				}
+				notifier, sent := captureNotifier(t)
+				var logs syncBuffer
+				synctest.Test(t, func(t *testing.T) {
+					cfg := volumeConfig(stateDir, "@every 900h")
+					cfg.PruneSchedule, cfg.CheckSchedule = "@every 900h", "@every 900h"
+					labels := map[string]string{"ballast.enable": "true", "ballast.repo.path": "app"}
+					switch job {
+					case "prune":
+						cfg.PruneSchedule = "@every 1h"
+					case "check":
+						cfg.CheckSchedule = "@every 1h"
+					case "verify":
+						labels["ballast.verify.probe"], labels["ballast.verify.schedule"] = "true", "@every 1h"
+					}
+					web := map[string]string{"ballast.enable": "true"}
+					if tc.shared {
+						web["ballast.repo.path"] = "/app"
+					}
+					if tc.noState {
+						cfg.StateDir = ""
+					}
+					err := cmp.Or(tc.err, gone)
+					eng := &backupEngine{maintain: func(_ context.Context, repo string) error {
+						if repo != "app" {
+							return nil
+						}
+						return err
+					},
+						snapshots: func() ([]engine.Snapshot, error) { return nil, err }}
+					if tc.snapshots != nil {
+						eng.snapshots = tc.snapshots
+					}
+					stop := startDeps(Deps{Runtime: newScriptedRuntime(volumeContainer("app", labels), volumeContainer("web", web)), Engine: eng, Notifier: notifier,
+						Logger: slog.New(slog.NewTextHandler(&logs, nil)), Config: cfg})
+					after(time.Hour + time.Minute)
+					if err := stop(); err != nil {
+						t.Error(err)
+					}
+				})
+				if tc.alerts {
+					checkAlerts(t, sent, alert{courier.LevelError, []string{is.title}})
+				} else {
+					checkAlerts(t, sent)
+				}
+				if said := strings.Contains(logs.String(), `level=INFO msg="daemon: there is no backup yet" action=`+job); said == tc.alerts {
+					t.Errorf("the log says that there is no backup yet: %v, want %v:\n%s", said, !tc.alerts, logs.String())
+				}
+				if job == "prune" || tc.noState {
+					return // without a record
+				}
+				var kept struct {
+					Result string `json:"result"`
+					Code   string `json:"reason_code"`
+				}
+				service := "app"
+				if tc.shared {
+					service = "*" // the check takes one of the two
+				}
+				files, _ := filepath.Glob(filepath.Join(stateDir, map[string]string{"check": "checks", "verify": "verifies"}[job], service, "*.json"))
+				if len(files) != 1 {
+					t.Fatalf("%d records, want 1", len(files))
+				}
+				want := is.reason
+				if tc.snapshots != nil {
+					want = "snapshot_missing"
+				} else if job == "check" && tc.err != nil && !errors.Is(tc.err, engine.ErrWrongPassword) {
+					want = "other"
+				}
+				data, err := os.ReadFile(files[0])
+				if err := errors.Join(err, json.Unmarshal(data, &kept)); err != nil || kept.Result != "inconclusive" || kept.Code != want {
+					t.Errorf("the record says %+v, want inconclusive with %s (%v)", kept, want, err)
+				}
+			})
+		}
 	}
 }
 
@@ -251,11 +402,15 @@ func TestRun_ScheduledCheckAlerts(t *testing.T) {
 		{"wrong password", "echo 'Fatal: wrong password or no key found' >&2; exit 12", unfinished, "inconclusive (repo_unreachable): the repository refused the password: "},
 		{"killed", "kill -9 $$", unfinished, "inconclusive (other): restic was killed before it finished: "},
 		{"pass", "exit 0", "", ""},
+		{"no repository, before the first backup", "echo 'Fatal: repository does not exist' >&2; exit 10", "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			stateDir := t.TempDir()
+			if tc.name == "no repository" {
+				ranBefore(t, stateDir, "app", 0)
+			}
 			bin := filepath.Join(t.TempDir(), "restic")
-			testscript.Write(t, bin, "#!/bin/sh\ncase \"$1\" in check) "+tc.script+";; esac\n")
+			testscript.Write(t, bin, "#!/bin/sh\ncase \"$1\" in check) "+tc.script+";; version) echo 'restic 0.20.0 compiled with go1.26 on linux/amd64';; esac\n")
 			notifier, sent := captureNotifier(t)
 			cfg := volumeConfig(stateDir, "@every 900h")
 			cfg.PruneSchedule, cfg.CheckSchedule = "@every 900h", "@every 1s"
@@ -280,8 +435,8 @@ func TestRun_ScheduledCheckAlerts(t *testing.T) {
 				t.Fatalf("no record with a reason: %v\n%s", err, data)
 			}
 			if n := sent.alerts()[0]; n.Level != courier.LevelError || n.Title != tc.title ||
-				!strings.HasPrefix(n.Body, "Scheduled check of app: "+tc.opens) || !strings.HasSuffix(n.Body, *c.Reason) {
-				t.Errorf("alert %+v, want an Error %q with %q and the reason of the record, %q", n, tc.title, tc.opens, *c.Reason)
+				c.Engine.Version != "0.20.0" || !strings.HasPrefix(n.Body, "Scheduled check of app: "+tc.opens) || !strings.HasSuffix(n.Body, *c.Reason) {
+				t.Errorf("alert %+v, want an Error %q with %q and the reason of the record, %q, and restic's version in it, not %q", n, tc.title, tc.opens, *c.Reason, c.Engine.Version)
 			}
 		})
 	}
@@ -1142,6 +1297,9 @@ func TestRun_ScheduledVerifyAlerts(t *testing.T) {
 		{
 			name: "inconclusive",
 			eng:  &backupEngine{snapshots: func() ([]engine.Snapshot, error) { return nil, nil }},
+			before: func(t *testing.T, _ *scriptedRuntime, stateDir string) {
+				ranBefore(t, stateDir, "app", 0)
+			},
 			want: []alert{{courier.LevelError, []string{"restore test inconclusive", "app", "snapshot_missing", "no snapshots"}}},
 		},
 		{

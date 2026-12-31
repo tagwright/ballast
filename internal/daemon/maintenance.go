@@ -324,7 +324,7 @@ func runCheckMaintenance(ctx context.Context, reg *registry, deps orchestrator.D
 		seen[key] = true
 		if !readData {
 			reg.turns.alone(ctx, checkJob, key, log, notifier, func() {
-				runCheckOne(ctx, spec, deps, log, notifier, false)
+				runCheckOne(ctx, reg, spec, deps, log, notifier, false)
 			})
 			continue
 		}
@@ -332,16 +332,17 @@ func runCheckMaintenance(ctx context.Context, reg *registry, deps orchestrator.D
 		if !ok {
 			return
 		}
-		runCheckOne(ctx, spec, deps, log, notifier, true)
+		runCheckOne(ctx, reg, spec, deps, log, notifier, true)
 		done()
 	}
 }
 
 // runCheckOne builds spec's repo, runs one integrity check, logs the outcome, and
 // writes the record. Anything but a pass is an Error notification with the reason
-// of the record. Only a check that the daemon's own stop cut off sends none, since
-// its outcome says nothing about the repository.
-func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestrator.Deps, log *slog.Logger, notifier sender, readData bool) {
+// of the record. A check that the daemon's own stop cut off sends none, since its
+// outcome says nothing about the repository, and neither does one before the first
+// backup, see noBackupYet.
+func runCheckOne(ctx context.Context, reg *registry, spec *discovery.BackupSpec, deps orchestrator.Deps, log *slog.Logger, notifier sender, readData bool) {
 	repo, err := orchestrator.BuildRepo(spec, deps.Config, deps.Resolver)
 	if err != nil {
 		log.Error("daemon: maintenance failed", "action", "check", "service", spec.Service, "error", err)
@@ -355,7 +356,8 @@ func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestra
 		runtimeName = "docker"
 	}
 
-	c := check.Run(ctx, deps.Engine, repo, check.Params{
+	eng := &listener{Engine: deps.Engine, service: spec.Service}
+	c := check.Run(ctx, eng, repo, check.Params{
 		Spec:        spec,
 		HostID:      deps.HostID,
 		RuntimeName: runtimeName,
@@ -367,7 +369,7 @@ func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestra
 	// A non-pass does not stop the sweep over the other repositories.
 	if c.Result == "pass" {
 		log.Info("daemon: maintenance completed", "action", "check", "service", spec.Service, "method", c.Method)
-	} else {
+	} else if !eng.nothing || !reg.noBackupYet(deps, log, "check", spec, false) {
 		log.Error("daemon: maintenance failed", "action", "check", "service", spec.Service, "method", c.Method, "result", c.Result, "error", *c.Reason)
 		title := "Ballast: integrity check did not finish"
 		if c.Result == "fail" {
@@ -391,6 +393,63 @@ func runCheckOne(ctx context.Context, spec *discovery.BackupSpec, deps orchestra
 	}
 }
 
+// listener is the engine for a check or a restore test, whose records do not say all
+// that noBackupYet has to know. It notes what restic found for service.
+type listener struct {
+	engine.Engine
+	service string
+	nothing bool // there is no repository, or no snapshot of service in it
+	others  bool // there are snapshots of other services
+}
+
+// Version is optional for an engine, so embedding one does not pass it on.
+func (l *listener) Version(context.Context) string { return engine.VersionOf(l.Engine) }
+
+func (l *listener) Check(ctx context.Context, repo engine.Repo, readData bool) error {
+	err := l.Engine.Check(ctx, repo, readData)
+	l.nothing = errors.Is(err, engine.ErrNoRepository)
+	return err
+}
+
+func (l *listener) Snapshots(ctx context.Context, repo engine.Repo) ([]engine.Snapshot, error) {
+	snaps, err := l.Engine.Snapshots(ctx, repo)
+	own, others := engine.SavedFor(snaps, l.service)
+	l.nothing = errors.Is(err, engine.ErrNoRepository) || err == nil && len(own) == 0
+	l.others = len(others) > 0
+	return snaps, err
+}
+
+// noBackupYet reports whether action found nothing at the repository of spec only
+// because the first backup is still to come, and logs that. It is asked after the
+// failure and not before the job: a server that has lost its state_dir still has a
+// repository to look after.
+//
+// A good run on record says that there was a backup, so what is missing now is lost.
+// When the repository is missing or empty, one of any service that uses it does. When
+// it holds others, the snapshots of other services, only one of the service itself
+// does. Without a state_dir, or with a record that cannot be read, nobody knows, and
+// the answer is no.
+func (r *registry) noBackupYet(deps orchestrator.Deps, log *slog.Logger, action string, spec *discovery.BackupSpec, others bool) bool {
+	if deps.StateDir == "" {
+		return false
+	}
+	services := []string{spec.Service}
+	for _, s := range r.specs() {
+		if !others && repoKey(s) == repoKey(spec) {
+			services = append(services, s.Service)
+		}
+	}
+	for _, service := range services {
+		good, err := record.CountSuccessfulRuns(deps.StateDir, service)
+		_, unread := record.RunsOf(deps.StateDir, service, deps.HostID)
+		if good > 0 || err != nil || unread > 0 {
+			return false
+		}
+	}
+	log.Info("daemon: there is no backup yet", "action", action, "service", spec.Service)
+	return true
+}
+
 // runMaintenance runs do against every distinct (destination, repo path)
 // pair among reg's currently known services.
 func runMaintenance(ctx context.Context, action string, reg *registry, deps orchestrator.Deps, log *slog.Logger, notifier sender, do func(ctx context.Context, repo engine.Repo) error) {
@@ -408,6 +467,9 @@ func runMaintenance(ctx context.Context, action string, reg *registry, deps orch
 
 		reg.turns.alone(ctx, pruneJob, key, log, notifier, func() {
 			if err := runMaintenanceOne(ctx, action, spec, deps, log, do); err != nil {
+				if errors.Is(err, engine.ErrNoRepository) && reg.noBackupYet(deps, log, action, spec, false) {
+					return
+				}
 				log.Error("daemon: maintenance failed", "action", action, "service", spec.Service, "error", err)
 				if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
 					return
