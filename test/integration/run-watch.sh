@@ -9,13 +9,15 @@
 #
 # It starts a real `ballast daemon` (fast schedule) pointed at a service
 # that does NOT exist yet, then `docker run`s a new labeled container WHILE
-# the daemon is running and confirms three things from the daemon's own
+# the daemon is running and confirms four things from the daemon's own
 # behavior, not just its logs: (1) the daemon discovers the new container
 # via a real Docker "start" event and registers a scheduled job for it
-# (proven by a snapshot actually landing in the repository), (2) removing
+# (proven by a snapshot actually landing in the repository), (2) a
+# `docker stop` does not end its backups: the log says so, and another backup
+# runs while the container is down, (3) removing
 # that container (`docker rm -f`, a real "die"+"destroy" event pair) drops
 # its scheduled job, proven by "daemon: service unregistered" in the logs,
-# and (3) the drop is real, not just logged: after removal, waiting through
+# and (4) the drop is real, not just logged: after removal, waiting through
 # at least one more schedule interval produces no further snapshot.
 #
 # Then it breaks the connection. A second daemon reaches the engine through a
@@ -161,6 +163,31 @@ if [ "$DISCOVERED" -ne 1 ]; then
   exit 1
 fi
 echo "PASS: daemon discovered $SVC via the watch loop and backed it up"
+
+# --- stop the container: its backups go on -----------------------------------
+
+log "stopping $SVC, and waiting up to 60s for a backup of it while it is down"
+docker stop -t 1 "$SVC" >/dev/null
+OK_AT_STOP="$(docker logs "$DAEMON" 2>&1 | grep -c "Backup OK: $SVC" || true)"
+OK_WHILE_DOWN="$OK_AT_STOP"
+for i in $(seq 1 30); do
+  OK_WHILE_DOWN="$(docker logs "$DAEMON" 2>&1 | grep -c "Backup OK: $SVC" || true)"
+  [ "$OK_WHILE_DOWN" -gt "$OK_AT_STOP" ] && break
+  sleep 2
+done
+if [ "$OK_WHILE_DOWN" -le "$OK_AT_STOP" ]; then
+  echo "FAIL: no backup of $SVC ran while its container was stopped" >&2
+  docker logs "$DAEMON" 2>&1 | tail -60
+  exit 1
+fi
+STOP_LOG="$(docker logs "$DAEMON" 2>&1 | grep "daemon: container stopped, its backups go on" || true)"
+if ! grep -q "service=$SVC" <<<"$STOP_LOG" || docker logs "$DAEMON" 2>&1 | grep -c "daemon: service unregistered" >/dev/null; then
+  echo "FAIL: the log does not say that the backups of $SVC go on, or it says that the service was unregistered" >&2
+  docker logs "$DAEMON" 2>&1 | tail -60
+  exit 1
+fi
+echo "PASS: $SVC was backed up while its container was stopped"
+docker start "$SVC" >/dev/null
 
 SNAP_COUNT_BEFORE="$(ballast snapshots "$SVC" --destination local --repo-path "$SVC" | tail -n +2 | grep -c . || true)"
 echo "snapshot count for $SVC before removal: $SNAP_COUNT_BEFORE"

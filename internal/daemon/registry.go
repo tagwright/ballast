@@ -35,14 +35,16 @@ type registry struct {
 	said map[string]map[string]bool
 
 	// held counts, for each container, the running backups that may have
-	// stopped it (ballast.stop).
+	// stopped it (ballast.stop). No other container takes its name meanwhile.
 	held map[string]int
 
 	// saving holds the services whose backup runs now.
 	saving map[string]bool
 
-	// released gets a value when the last such backup of a container ends. A die
-	// that came before was not acted on, so the containers have to be listed.
+	// released gets a value when the containers have to be listed: when the last
+	// such backup of a container ends, since a die that came before was not acted
+	// on, and after a backup of a container that is down, which can be gone
+	// without an event that said so.
 	released chan struct{}
 
 	// down holds the containers that were not running when last looked at.
@@ -70,6 +72,31 @@ func (r *registry) owns(containerID string) bool {
 	defer r.mu.Unlock()
 	_, ok := r.byContainer[containerID]
 	return ok
+}
+
+// holder returns the container that is registered for service, or "".
+func (r *registry) holder(service string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if spec, ok := r.byService[service]; ok {
+		return spec.ContainerID
+	}
+	return ""
+}
+
+// specOf returns the spec containerID is registered with, or nil.
+func (r *registry) specOf(containerID string) *discovery.BackupSpec {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.byService[r.byContainer[containerID]]
+}
+
+// replace swaps in spec for the one its service has. The jobs of the service
+// read it at their next run, and their schedules keep their count.
+func (r *registry) replace(spec *discovery.BackupSpec) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.byService[spec.Service] = spec
 }
 
 // containers returns the ID of every registered container.
@@ -124,24 +151,37 @@ func (r *registry) hold(containerID string) (release func()) {
 		defer r.mu.Unlock()
 		if r.held[containerID]--; r.held[containerID] == 0 {
 			delete(r.held, containerID)
-			select {
-			case r.released <- struct{}{}:
-			default: // the watch has yet to take the one before, which is enough
-			}
+			r.look()
 		}
 	}
 }
 
-// setRunning records whether containerID is running. One that a backup has
-// stopped counts as running.
-func (r *registry) setRunning(containerID string, running bool) {
+// look asks the watch to list the containers.
+func (r *registry) look() {
+	select {
+	case r.released <- struct{}{}:
+	default: // the watch has yet to take the one before, which is enough
+	}
+}
+
+// setRunning records whether containerID is running, and reports whether it was
+// until now and is not any more. One that a backup has stopped counts as running.
+func (r *registry) setRunning(containerID string, running bool) (stopped bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if running || r.held[containerID] > 0 {
 		delete(r.down, containerID)
-	} else {
-		r.down[containerID] = true
+		return false
 	}
+	stopped = !r.down[containerID]
+	r.down[containerID] = true
+	return stopped
+}
+
+func (r *registry) isDown(containerID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.down[containerID]
 }
 
 func (r *registry) isHeld(containerID string) bool {
@@ -253,6 +293,9 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 			if spec.Stop {
 				defer r.hold(spec.ContainerID)()
 			}
+			if r.isDown(spec.ContainerID) {
+				defer r.look()
+			}
 			if err := orchestrator.RunBackup(ctx, spec, deps); err != nil {
 				log.Error("daemon: backup run failed", "service", spec.Service, "error", err)
 			}
@@ -282,13 +325,12 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 }
 
 // unregisterContainer removes whatever service containerID owns, if any,
-// and cancels its scheduled job. Used on a die/destroy lifecycle event: the
-// container can no longer be backed up until it starts again, at which
-// point a fresh start event re-discovers and re-registers it.
+// and cancels its scheduled job. Used when the container is gone, or another one
+// takes its name. One that has only stopped stays registered.
 //
 // It returns the service name that was actually unregistered, or "" if
 // containerID owned nothing (already removed, or never registered in the
-// first place, e.g. a die event for a container that was never opted in).
+// first place, e.g. a destroy event for a container that was never opted in).
 // The caller logs on a non-empty result: a service dropping out of the
 // schedule is exactly the kind of state change an operator watching the
 // daemon's logs needs to see, matching register's own logging on the way

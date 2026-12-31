@@ -71,9 +71,9 @@ func listContainers(ctx context.Context, rt runtime.Runtime) ([]runtime.Containe
 // is, so its schedule keeps its count.
 //
 // Only a container the engine itself says does not exist is dropped. One that
-// is listed but not running stays, because it can be a backup that has it
-// stopped, and one that is missing from the list is looked up first. The error
-// says the picture is not complete, so the caller has to try again.
+// is listed but not running stays, and one that is missing from the list is
+// looked up first. The error says the picture is not complete, so the caller has
+// to try again.
 func reconcile(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg *registry, sched *schedule.Scheduler, deps orchestrator.Deps, log *slog.Logger, notifier sender) error {
 	containers, err := listContainers(ctx, rt)
 	if err != nil {
@@ -82,26 +82,25 @@ func reconcile(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg 
 	listed := make(map[string]bool, len(containers))
 	for _, c := range containers {
 		listed[c.ID] = true
-		if reg.owns(c.ID) {
-			reg.setRunning(c.ID, orchestrator.Running(c.State))
+		if spec := reg.specOf(c.ID); spec != nil {
+			noteRunning(reg, spec, orchestrator.Running(c.State), log)
+			// A list can call a container by the name another one has for it, so
+			// refresh asks the engine for the container's own.
+			listed[c.ID] = c.Name == spec.ContainerName
 		}
 	}
 
 	var unsure error
+	var left []string // the names whose container was not in the list
 	for _, id := range reg.containers() {
 		if listed[id] {
 			continue
 		}
-		ictx, cancel := context.WithTimeout(ctx, listTimeout)
-		_, err := rt.Inspect(ictx, id)
-		cancel()
-		switch {
-		case runtime.IsNotFound(err):
-			if service := reg.unregisterContainer(sched, id); service != "" {
-				log.Info("daemon: service unregistered", "service", service, "container", id, "event", "gone")
-			}
-		case err != nil:
-			unsure = fmt.Errorf("daemon: look up container %s, which is not in the list: %w", id, err)
+		if spec := reg.specOf(id); spec != nil {
+			left = append(left, spec.Service)
+		}
+		if _, err := refresh(ctx, id, rt, cfg, reg, sched, deps, log, notifier); err != nil {
+			unsure = err
 		}
 	}
 
@@ -110,7 +109,70 @@ func reconcile(ctx context.Context, rt runtime.Runtime, cfg *config.Config, reg 
 			discoverOne(c, cfg, reg, sched, deps, log, notifier)
 		}
 	}
+	for _, service := range left {
+		if reg.holder(service) == "" && !offerName(ctx, service, rt, cfg, reg, sched, deps, log, notifier) {
+			unsure = fmt.Errorf("daemon: look up the containers that want the name %q", service)
+		}
+	}
 	return unsure
+}
+
+// noteRunning records whether the container of spec is running, and logs it when
+// it has stopped.
+func noteRunning(reg *registry, spec *discovery.BackupSpec, running bool, log *slog.Logger) {
+	if reg.setRunning(spec.ContainerID, running) {
+		log.Info("daemon: container stopped, its backups go on", "service", spec.Service, "container", spec.ContainerID)
+	}
+}
+
+// up reports whether c is running and has not ended just now, to be started
+// again by the engine.
+func up(c runtime.Container) bool {
+	return orchestrator.Running(c.State) && c.State != "restarting"
+}
+
+// inspect looks container id up within listTimeout.
+func inspect(ctx context.Context, rt runtime.Runtime, id string) (runtime.Container, error) {
+	ctx, cancel := context.WithTimeout(ctx, listTimeout)
+	defer cancel()
+	return rt.Inspect(ctx, id)
+}
+
+// refresh looks a registered container up and brings its registration in line
+// with it. One that does not exist is dropped. One that was renamed gets the
+// service name it has now, as a restart of the daemon would give it. With the
+// same service name its schedule keeps its count.
+func refresh(ctx context.Context, id string, rt runtime.Runtime, cfg *config.Config, reg *registry, sched *schedule.Scheduler, deps orchestrator.Deps, log *slog.Logger, notifier sender) (runtime.Container, error) {
+	c, err := inspect(ctx, rt, id)
+	if runtime.IsNotFound(err) {
+		if service := reg.unregisterContainer(sched, id); service != "" {
+			log.Info("daemon: service unregistered", "service", service, "container", id, "event", "gone")
+		}
+		return c, nil
+	}
+	if err != nil {
+		return c, fmt.Errorf("daemon: look up container %s: %w", id, err)
+	}
+	spec := reg.specOf(id)
+	if spec == nil {
+		return c, nil
+	}
+	noteRunning(reg, spec, up(c), log)
+	if c.Name == spec.ContainerName {
+		return c, nil
+	}
+	renamed, _, err := discovery.Discover(c, cfg)
+	switch {
+	case err != nil || renamed == nil:
+		log.Error("daemon: a container was renamed, its backups go on under the old service name", "service", spec.Service, "container", id, "name", c.Name, "error", err)
+	case renamed.Service == spec.Service:
+		reg.replace(renamed)
+	default:
+		reg.unregisterContainer(sched, id)
+		log.Info("daemon: service unregistered", "service", spec.Service, "container", id, "event", "renamed")
+		discoverOne(c, cfg, reg, sched, deps, log, notifier)
+	}
+	return c, nil
 }
 
 // discoverOne runs discovery against a single container and, if it opts in,
@@ -180,7 +242,8 @@ func discoverOne(c runtime.Container, cfg *config.Config, reg *registry, sched *
 
 // watchLoop keeps reg (and the scheduler) in sync with the runtime until ctx is
 // cancelled. It subscribes to the lifecycle events: a start event discovers the
-// container and adds its job, a die or destroy event removes it.
+// container and adds its job, a destroy event removes it. A container that has
+// only stopped keeps its job.
 //
 // After every subscribe it reconciles reg with a list of the containers, which
 // covers what happened while no stream was there to tell. It does so too when a
@@ -360,30 +423,70 @@ func stoppedTimer() *time.Timer {
 func handleEvent(ctx context.Context, ev runtime.Event, rt runtime.Runtime, cfg *config.Config, reg *registry, sched *schedule.Scheduler, deps orchestrator.Deps, log *slog.Logger, notifier sender) bool {
 	switch ev.Type {
 	case runtime.EventStart:
-		if reg.owns(ev.ID) {
-			// Nothing to learn: a backup has started its container again, or
-			// the container was listed before its start event came through.
+		if spec := reg.specOf(ev.ID); spec != nil {
 			reg.setRunning(ev.ID, true)
+			if reg.isHeld(ev.ID) {
+				return true // a backup has started its container again
+			}
+			// It was registered when it started before, or it was listed before
+			// its start event came through. A rename can have come in between.
+			if _, err := refresh(ctx, ev.ID, rt, cfg, reg, sched, deps, log, notifier); err != nil {
+				log.Error("daemon: inspect container after start event", "container", ev.ID, "error", err)
+				return false
+			}
+			if reg.holder(spec.Service) == "" {
+				return offerName(ctx, spec.Service, rt, cfg, reg, sched, deps, log, notifier)
+			}
 			return true
 		}
-		ictx, cancel := context.WithTimeout(ctx, listTimeout)
-		defer cancel()
-		c, err := rt.Inspect(ictx, ev.ID)
+		c, err := inspect(ctx, rt, ev.ID)
 		if err != nil {
 			log.Error("daemon: inspect container after start event", "container", ev.ID, "error", err)
 			return false
 		}
+		// The container that has the name can be gone or renamed by now, as when
+		// a tool that makes containers anew sets the old one aside first.
+		if spec, _, err := discovery.Discover(c, cfg); err == nil && spec != nil && !discovery.IsOneOff(c) {
+			if holder := reg.holder(spec.Service); holder != "" {
+				if _, err := refresh(ctx, holder, rt, cfg, reg, sched, deps, log, notifier); err != nil {
+					log.Error("daemon: look up the container that has a service name", "service", spec.Service, "container", holder, "error", err)
+					return false
+				}
+			}
+		}
 		discoverOne(c, cfg, reg, sched, deps, log, notifier)
 
-	case runtime.EventDie, runtime.EventDestroy:
-		if ev.Type == runtime.EventDie && reg.isHeld(ev.ID) {
-			// A backup has stopped the container and will start it again. The
-			// service stays registered, or its schedule would lose its count.
+	case runtime.EventDie:
+		spec := reg.specOf(ev.ID)
+		if spec == nil {
+			reg.unregisterContainer(sched, ev.ID) // its next start says again what is wrong with it
 			return true
 		}
+		if reg.isHeld(ev.ID) {
+			// A backup that has stopped the container will start it again, and
+			// no other one takes its name until then.
+			return true
+		}
+		noteRunning(reg, spec, false, log)
+		if len(reg.refused(spec.Service)) == 0 {
+			return true
+		}
+		// The event can be read so late that the container runs again, as when a
+		// backup has stopped it and started it since. Then it keeps its name.
+		c, err := refresh(ctx, ev.ID, rt, cfg, reg, sched, deps, log, notifier)
+		if err != nil {
+			log.Error("daemon: look up a container that has stopped", "service", spec.Service, "container", ev.ID, "error", err)
+			return false
+		}
+		if reg.holder(spec.Service) == ev.ID && up(c) {
+			return true
+		}
+		return offerName(ctx, spec.Service, rt, cfg, reg, sched, deps, log, notifier)
+
+	case runtime.EventDestroy:
 		if service := reg.unregisterContainer(sched, ev.ID); service != "" {
 			log.Info("daemon: service unregistered", "service", service, "container", ev.ID, "event", string(ev.Type))
-			return offerName(ctx, ev.ID, service, rt, cfg, reg, sched, deps, log, notifier)
+			return offerName(ctx, service, rt, cfg, reg, sched, deps, log, notifier)
 		}
 
 	default:
@@ -393,23 +496,16 @@ func handleEvent(ctx context.Context, ev runtime.Event, rt runtime.Runtime, cfg 
 	return true
 }
 
-// offerName registers a running container for service, whose holder has just
-// been dropped, from the ones that were refused because it had the name. No event
-// would come for them, since nothing about them has changed. It returns false
-// when the containers have to be listed instead.
-//
-// The holder itself goes first. Its event can be read so late that it runs
-// again, as when a backup has stopped it and started it since, and then it keeps
-// its name.
-func offerName(ctx context.Context, holder, service string, rt runtime.Runtime, cfg *config.Config, reg *registry, sched *schedule.Scheduler, deps orchestrator.Deps, log *slog.Logger, notifier sender) bool {
-	refused := reg.refused(service)
-	if len(refused) == 0 {
-		return true
-	}
-	for _, id := range append([]string{holder}, refused...) {
-		ictx, cancel := context.WithTimeout(ctx, listTimeout)
-		c, err := rt.Inspect(ictx, id)
-		cancel()
+// offerName registers a container for service, whose holder is down or gone,
+// from the ones that were refused because it had the name. No event would come
+// for them, since nothing about them has changed. One that runs comes first. One
+// that is stopped gets the name only when nothing has it, as it would when the
+// daemon starts. offerName returns false when the containers have to be listed
+// instead.
+func offerName(ctx context.Context, service string, rt runtime.Runtime, cfg *config.Config, reg *registry, sched *schedule.Scheduler, deps orchestrator.Deps, log *slog.Logger, notifier sender) bool {
+	var running, stopped []runtime.Container
+	for _, id := range reg.refused(service) {
+		c, err := inspect(ctx, rt, id)
 		if runtime.IsNotFound(err) {
 			continue
 		}
@@ -417,15 +513,20 @@ func offerName(ctx context.Context, holder, service string, rt runtime.Runtime, 
 			log.Error("daemon: look up a container for a service name that is free", "service", service, "container", id, "error", err)
 			return false
 		}
-		// One that is restarting raises a start event if it comes up, and
-		// nothing if it is stopped before that.
-		if c.State != "running" && c.State != "paused" {
-			continue
+		if up(c) {
+			running = append(running, c)
+		} else {
+			stopped = append(stopped, c)
+		}
+	}
+	for _, c := range append(running, stopped...) {
+		if !up(c) && reg.holder(service) != "" {
+			break
 		}
 		discoverOne(c, cfg, reg, sched, deps, log, notifier)
-		if reg.owns(id) {
-			log.Info("daemon: service registered, its name was free", "service", service, "container", id)
-			return true
+		if reg.holder(service) == c.ID {
+			log.Info("daemon: service registered, its name was free", "service", service, "container", c.ID)
+			break
 		}
 	}
 	return true

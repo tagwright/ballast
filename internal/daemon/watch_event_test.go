@@ -106,10 +106,9 @@ func TestHandleEvent_StartInspectFailureSurfaces(t *testing.T) {
 	}
 }
 
-// TestHandleEvent_DieUnregistersService proves a die event removes the service a
-// container owned, so a dead container stops being scheduled until it starts
-// again.
-func TestHandleEvent_DieUnregistersService(t *testing.T) {
+// TestHandleEvent_DieKeepsTheService proves a die event leaves the service of a
+// container registered, and that a destroy event removes it.
+func TestHandleEvent_DieKeepsTheService(t *testing.T) {
 	cfg := watchTestCfg()
 	sched := newSched(t)
 	reg := newRegistry()
@@ -130,8 +129,15 @@ func TestHandleEvent_DieUnregistersService(t *testing.T) {
 	handleEvent(context.Background(), runtime.Event{Type: runtime.EventDie, ID: "c-web"},
 		nil, cfg, reg, sched, deps, discardLog(), nil)
 
+	if got := len(reg.specs()); got != 1 {
+		t.Fatalf("a die event left %d services registered, want 1 (a stopped container keeps its backup)", got)
+	}
+
+	handleEvent(context.Background(), runtime.Event{Type: runtime.EventDestroy, ID: "c-web"},
+		nil, cfg, reg, sched, deps, discardLog(), nil)
+
 	if got := len(reg.specs()); got != 0 {
-		t.Fatalf("a die event left %d services registered, want 0 (the dead container must be unregistered)", got)
+		t.Fatalf("a destroy event left %d services registered, want 0", got)
 	}
 }
 
@@ -163,7 +169,7 @@ func TestHandleEvent_StopIsNotActedOn(t *testing.T) {
 }
 
 // TestWatchLoop_DrivesStartDieAndError exercises the loop itself: it pumps a
-// start (register), a die (unregister), a mid-stream error (which must reach the
+// start (register), a die and a destroy (unregister), a mid-stream error (which must reach the
 // log, not be swallowed), then a clean stream close. The loop outlives both ends
 // of its stream and returns when its context is cancelled.
 func TestWatchLoop_DrivesStartDieAndError(t *testing.T) {
@@ -201,8 +207,14 @@ func TestWatchLoop_DrivesStartDieAndError(t *testing.T) {
 		"start event never registered the service")
 
 	rt.Emit(runtime.Event{Type: runtime.EventDie, ID: "c-web"})
+	waitUntil(t, 5*time.Second, func() bool { return contains(logBuf.String(), "container stopped, its backups go on") },
+		"die event was not acted on")
+	if len(reg.specs()) != 1 {
+		t.Fatal("die event unregistered the service")
+	}
+	rt.Emit(runtime.Event{Type: runtime.EventDestroy, ID: "c-web"})
 	waitUntil(t, 5*time.Second, func() bool { return len(reg.specs()) == 0 },
-		"die event never unregistered the service")
+		"destroy event never unregistered the service")
 
 	rt.Fail(errors.New("injected watch stream error"))
 	waitUntil(t, 5*time.Second, func() bool { return contains(logBuf.String(), "injected watch stream error") },
@@ -373,6 +385,10 @@ func (r *scriptedRuntime) die(id string) { r.dieInto(id, "exited") }
 func (r *scriptedRuntime) dieInto(id, state string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.dieLocked(id, state)
+}
+
+func (r *scriptedRuntime) dieLocked(id, state string) {
 	for i := range r.containers {
 		if r.containers[i].ID == id {
 			r.containers[i].State = state
@@ -381,13 +397,34 @@ func (r *scriptedRuntime) dieInto(id, state string) {
 	r.emitLocked(runtime.EventDie, id)
 }
 
-// remove takes a container away, as "docker rm -f" does.
+// remove takes a container away, as "docker rm -f" does. The watch reads its die
+// when the container is gone. One that is to be seen stopped first gets a die.
 func (r *scriptedRuntime) remove(id string) {
-	r.die(id)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if slices.ContainsFunc(r.containers, func(c runtime.Container) bool { return c.ID == id && c.State == "running" }) {
+		r.dieLocked(id, "exited")
+	}
+	r.containers = slices.DeleteFunc(r.containers, func(c runtime.Container) bool { return c.ID == id })
+	r.emitLocked(runtime.EventDestroy, id)
+}
+
+// vanish takes a container away, and no event says so.
+func (r *scriptedRuntime) vanish(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.containers = slices.DeleteFunc(r.containers, func(c runtime.Container) bool { return c.ID == id })
-	r.emitLocked(runtime.EventDestroy, id)
+}
+
+// rename gives a container another name, which raises no event the watch hears.
+func (r *scriptedRuntime) rename(id, name string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.containers {
+		if r.containers[i].ID == id {
+			r.containers[i].Name = name
+		}
+	}
 }
 
 func (r *scriptedRuntime) Stop(_ context.Context, id string, _ int) error {
@@ -923,11 +960,25 @@ func TestRun_OwnStopKeepsTheService(t *testing.T) {
 				}
 				checkAlerts(t, sent, tc.want...)
 
-				// A container somebody else stops is still dropped.
+				// A container somebody else stops keeps its backup too, and
+				// ballast does not start it.
 				rt.die("c-app")
-				after(time.Hour)
-				if n := eng.count("app"); n != 3 {
-					t.Errorf("app was backed up %d times after its container was stopped by hand, want still 3", n)
+				after(30 * time.Minute)
+				if got := eng.minutes("app", start); !reflect.DeepEqual(got, []float64{10, 20, 30, 40, 50, 60}) {
+					t.Errorf("app was backed up at minutes %v after its container was stopped by hand, want every tenth", got)
+				}
+				if stops, starts := rt.stopsAndStarts(); stops != 3 || starts != 3 {
+					t.Errorf("%d stops and %d starts of a container that was stopped by hand, want still 3 of each", stops, starts)
+				}
+				checkAlerts(t, sent, tc.want...)
+				var down []courier.Level
+				for _, n := range sent.notifications() {
+					if n.Title == "Backup OK, container not running: app" {
+						down = append(down, n.Level)
+					}
+				}
+				if want := []courier.Level{courier.LevelWarning, courier.LevelWarning, courier.LevelWarning}; !slices.Equal(down, want) {
+					t.Errorf("the backups of the stopped container were reported at %v, want %v", down, want)
 				}
 			})
 		})
@@ -1004,6 +1055,7 @@ func TestRun_RunningContainerHasTheName(t *testing.T) {
 		return []runtime.Container{containerNamed("stale", "db"), containerNamed("live", "db")}
 	}
 	takeover := alert{courier.LevelError, []string{"duplicate service name", `"db"`, "live, is backed up now", "stale, is no longer"}}
+	takenBack := alert{courier.LevelError, []string{"duplicate service name", `"db"`, "stale, is backed up now", "live, is no longer"}}
 	for _, tc := range []struct {
 		name       string
 		containers func() []runtime.Container
@@ -1075,7 +1127,7 @@ func TestRun_RunningContainerHasTheName(t *testing.T) {
 			name:       "both run, and the one with the name stops",
 			containers: bothRun,
 			then:       func(rt *scriptedRuntime) { rt.die("c-stale") },
-			reads:      []string{live}, want: []alert{refused("live")},
+			reads:      []string{live}, want: []alert{refused("live"), takeover},
 		},
 		{
 			name:       "both run, and the one with the name is removed",
@@ -1101,7 +1153,36 @@ func TestRun_RunningContainerHasTheName(t *testing.T) {
 				after(time.Second)
 				rt.start(containerNamed("stale", "db"))
 			},
-			reads: []string{live}, want: []alert{refused("live"), refused("stale")},
+			reads: []string{live}, want: []alert{refused("live"), takeover, refused("stale")},
+		},
+		{
+			name:       "both run, and the one with the name stops and is removed later",
+			containers: bothRun,
+			then: func(rt *scriptedRuntime) {
+				rt.die("c-stale")
+				after(time.Second)
+				rt.remove("c-stale")
+			},
+			reads: []string{live}, want: []alert{refused("live"), takeover},
+		},
+		{
+			name: "the live one is removed beside one that is down",
+			containers: func() []runtime.Container {
+				return []runtime.Container{containerNamed("live", "db"), exited(containerNamed("stale", "db"))}
+			},
+			then:  func(rt *scriptedRuntime) { rt.remove("c-live") },
+			reads: []string{stale}, want: []alert{refused("stale")},
+		},
+		{
+			name: "the live one is removed beside one that is down, and no event says so",
+			containers: func() []runtime.Container {
+				return []runtime.Container{containerNamed("live", "db"), exited(containerNamed("stale", "db"))}
+			},
+			then: func(rt *scriptedRuntime) {
+				rt.vanish("c-live")
+				rt.breakStream(errAway)
+			},
+			reads: []string{stale}, want: []alert{refused("stale")},
 		},
 		{
 			name:       "the one with the name stops, comes back, and the other one stops",
@@ -1121,13 +1202,13 @@ func TestRun_RunningContainerHasTheName(t *testing.T) {
 				after(time.Second)
 				rt.die("c-stale")
 			},
-			reads: []string{live}, want: []alert{refused("live"), refused("live"), refused("stale"), refused("live")},
+			reads: []string{live}, want: []alert{refused("live"), refused("live"), takeover, refused("stale"), takenBack, refused("live"), takeover},
 		},
 		{
 			name:       "the one with the name ends in a restart",
 			containers: bothRun,
 			then:       func(rt *scriptedRuntime) { rt.dieInto("c-stale", "restarting") },
-			reads:      []string{live}, want: []alert{refused("live")},
+			reads:      []string{live}, want: []alert{refused("live"), takeover},
 		},
 		{
 			name:       "the engine fails the lookup when the name comes free",
@@ -1141,8 +1222,8 @@ func TestRun_RunningContainerHasTheName(t *testing.T) {
 			containers: func() []runtime.Container {
 				return []runtime.Container{containerNamed("live", "db"), exited(containerNamed("stale", "db"))}
 			},
-			then: func(rt *scriptedRuntime) { rt.die("c-live") },
-			want: []alert{refused("stale")},
+			then:  func(rt *scriptedRuntime) { rt.die("c-live") },
+			reads: []string{live}, want: []alert{refused("stale")},
 		},
 		{
 			name: "the live one restarts beside one that is down",
@@ -1220,11 +1301,7 @@ func TestRun_HolderThatStaysDownLosesTheName(t *testing.T) {
 				}
 				refused := alert{courier.LevelError, []string{"Container second is not backed up"}}
 				took := alert{courier.LevelError, []string{"duplicate service name", "second, is backed up now", "holder, is no longer"}}
-				if tc.dies > 12*time.Minute { // its die says the name is free
-					checkAlerts(t, sent, refused)
-				} else {
-					checkAlerts(t, sent, refused, took)
-				}
+				checkAlerts(t, sent, refused, took)
 			})
 		})
 	}
@@ -1292,5 +1369,253 @@ func TestRun_OwnStopKeepsTheName(t *testing.T) {
 				checkAlerts(t, sent, alert{courier.LevelError, []string{"Container second is not backed up"}})
 			})
 		})
+	}
+}
+
+// TestRun_StoppedContainerKeepsItsBackup stops the container of a service with
+// files. Its next runs come when they were due, whether it stays down or starts
+// again, and they end when the engine says that it is gone.
+func TestRun_StoppedContainerKeepsItsBackup(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		drive func(rt *scriptedRuntime, start time.Time)
+		want  []float64 // the minutes of the backups in 45 minutes
+	}{
+		{"it stays down", func(rt *scriptedRuntime, _ time.Time) { rt.die("c-app") }, []float64{10, 20, 30, 40}},
+		{"it starts again", func(rt *scriptedRuntime, _ time.Time) {
+			rt.die("c-app")
+			after(9 * time.Minute)
+			rt.start(volumeContainer("app", optedIn))
+		}, []float64{10, 20, 30, 40}},
+		{"it crashes every minute", func(rt *scriptedRuntime, start time.Time) {
+			for time.Since(start) < 44*time.Minute {
+				rt.dieInto("c-app", "restarting")
+				after(30 * time.Second)
+				rt.start(volumeContainer("app", optedIn))
+				after(30 * time.Second)
+			}
+		}, []float64{10, 20, 30, 40}},
+		{"it stops and no event says so", func(rt *scriptedRuntime, _ time.Time) {
+			rt.breakStream(errAway)
+			rt.die("c-app")
+		}, []float64{10, 20, 30, 40}},
+		{"it is removed later", func(rt *scriptedRuntime, start time.Time) {
+			rt.die("c-app")
+			after(15*time.Minute - time.Since(start))
+			rt.remove("c-app")
+		}, []float64{10}},
+		{"it is removed while the stream is broken", func(rt *scriptedRuntime, start time.Time) {
+			rt.die("c-app")
+			after(15*time.Minute - time.Since(start))
+			rt.breakStream(errAway)
+			rt.remove("c-app")
+		}, []float64{10}},
+		{"it is removed and the event is lost", func(rt *scriptedRuntime, start time.Time) {
+			rt.die("c-app")
+			after(15*time.Minute - time.Since(start))
+			rt.vanish("c-app")
+		}, []float64{10, 20}}, // the run at minute 20 ends in a list, which finds it gone
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := func() *scriptedRuntime { return newScriptedRuntime(volumeContainer("app", optedIn)) }
+			watched(t, fake, "@every 10m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+				start := time.Now()
+				after(time.Minute)
+				tc.drive(rt, start)
+				after(45*time.Minute - time.Since(start))
+				if got := eng.minutes("app", start); !reflect.DeepEqual(got, tc.want) {
+					t.Errorf("app was backed up at minutes %v, want %v", got, tc.want)
+				}
+				checkAlerts(t, sent)
+			})
+		})
+	}
+}
+
+// TestRun_StopIsLoggedOnce stops a container, and the log says that its backups
+// go on, once for each stop however the daemon hears of it.
+func TestRun_StopIsLoggedOnce(t *testing.T) {
+	const line = `"msg":"daemon: container stopped, its backups go on","service":"app","container":"c-app"`
+	for _, lost := range []bool{false, true} {
+		logs := watched(t, func() *scriptedRuntime { return newScriptedRuntime(volumeContainer("app", optedIn)) }, "@every 10m",
+			func(t *testing.T, rt *scriptedRuntime, _ *backupEngine, _ *maintCapture) {
+				for range 2 {
+					after(time.Minute)
+					if lost {
+						rt.breakStream(errAway)
+					}
+					rt.die("c-app")
+					after(25 * time.Minute)
+					rt.start(volumeContainer("app", optedIn))
+				}
+			})
+		if n := strings.Count(logs, line); n != 2 {
+			t.Errorf("event lost %v: %d lines for two stops, want 2:\n%s", lost, n, logs)
+		}
+	}
+}
+
+// TestRun_ContainerIsMadeAnew plays the orders in which tools replace a
+// container. The new one is backed up with its own labels, the old one is not
+// left behind, and only an old one that is still there and wants the same name
+// is told of.
+func TestRun_ContainerIsMadeAnew(t *testing.T) {
+	composed := func(id, name string, labels map[string]string) runtime.Container {
+		c := volumeContainer(name, labels)
+		c.ID, c.Service = id, "web"
+		c.Mounts[0].Source = "/var/lib/docker/volumes/" + id + "/_data"
+		return c
+	}
+	plain := func(id, name string, labels map[string]string) runtime.Container {
+		c := composed(id, name, labels)
+		c.Service = ""
+		return c
+	}
+	reads := func(id string) []string { return []string{"/var/lib/docker/volumes/" + id + "/_data"} }
+	took := alert{courier.LevelError, []string{"duplicate service name", `"web"`, "no longer backed up"}}
+	for _, tc := range []struct {
+		name  string
+		first runtime.Container
+		drive func(rt *scriptedRuntime)
+		reads []string // of the last backup of web
+		count int      // backups of web in ten minutes
+		want  []alert
+	}{
+		{"removed, then started", plain("old", "web", optedIn), func(rt *scriptedRuntime) {
+			rt.die("old")
+			after(time.Second)
+			rt.remove("old")
+			rt.start(plain("new", "web", optedIn))
+		}, reads("new"), 10, nil},
+		{"under compose's temporary name", composed("old", "web-1", optedIn), func(rt *scriptedRuntime) {
+			created := composed("new", "old_web-1", optedIn)
+			created.State = "created"
+			rt.mu.Lock()
+			rt.containers = append(rt.containers, created)
+			rt.mu.Unlock()
+			rt.breakStream(errAway) // and the containers are listed in the middle of it
+			after(5 * time.Second)
+			rt.die("old")
+			after(time.Second)
+			rt.remove("old")
+			rt.rename("new", "web-1")
+			rt.start(composed("new", "web-1", optedIn))
+		}, reads("new"), 10, nil},
+		{"the old one is set aside under another name, and removed at the end", plain("old", "web", optedIn), func(rt *scriptedRuntime) {
+			rt.die("old")
+			rt.rename("old", "web-old")
+			after(time.Second)
+			rt.start(plain("new", "web", optedIn))
+			after(time.Second)
+			rt.remove("old")
+		}, reads("new"), 10, nil},
+		{"the old one is removed after the new one has started", composed("old", "web-1", optedIn), func(rt *scriptedRuntime) {
+			rt.die("old")
+			after(time.Second)
+			rt.start(composed("new", "web-2", optedIn))
+			after(time.Second)
+			rt.remove("old")
+		}, reads("new"), 10, []alert{took}},
+		{"the old one is gone, and no event said so", plain("old", "web", optedIn), func(rt *scriptedRuntime) {
+			rt.vanish("old")
+			rt.start(plain("new", "web", optedIn))
+		}, reads("new"), 10, nil},
+		{"without ballast.enable", plain("old", "web", optedIn), func(rt *scriptedRuntime) {
+			rt.remove("old")
+			rt.start(plain("new", "web", map[string]string{}))
+		}, nil, 0, nil},
+		{"with another schedule", plain("old", "web", optedIn), func(rt *scriptedRuntime) {
+			rt.remove("old")
+			rt.start(plain("new", "web", map[string]string{"ballast.enable": "true", "ballast.schedule": "@every 5m"}))
+		}, reads("new"), 2, nil},
+		{"only renamed, and started again", plain("old", "web", optedIn), func(rt *scriptedRuntime) {
+			rt.rename("old", "shop")
+			rt.start(plain("old", "shop", optedIn))
+		}, nil, 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			watched(t, func() *scriptedRuntime { return newScriptedRuntime(tc.first) }, "@every 1m", func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, sent *maintCapture) {
+				after(time.Second)
+				tc.drive(rt)
+				after(10*time.Minute + 2*time.Second)
+				if got := eng.read("web"); !slices.Equal(got, tc.reads) {
+					t.Errorf("the last backup of web read %v, want %v", got, tc.reads)
+				}
+				if n := eng.count("web"); n != tc.count {
+					t.Errorf("web was backed up %d times, want %d", n, tc.count)
+				}
+				if n := eng.count("web-old"); n != 0 {
+					t.Errorf("the old container was backed up %d times under the name it was set aside with", n)
+				}
+				if tc.name == "only renamed, and started again" && eng.count("shop") != 10 {
+					t.Errorf("shop was backed up %d times, want 10", eng.count("shop"))
+				}
+				var about []courier.Notification
+				for _, n := range sent.alerts() {
+					if !strings.Contains(n.Title, "container events") {
+						about = append(about, n)
+					}
+				}
+				if len(about) != len(tc.want) || len(about) > 0 && !strings.Contains(about[0].Body, tc.want[0].texts[2]) {
+					t.Errorf("alerts %+v, want %+v", about, tc.want)
+				}
+			})
+		})
+	}
+}
+
+// TestRun_ContainerLeavesDuringItsBackup has a backup of five minutes run while
+// its container stops, is replaced or loses its name. The run comes to its end,
+// no second one of the service begins beside it, and ballast.stop does not bring
+// back what somebody else has taken away.
+func TestRun_ContainerLeavesDuringItsBackup(t *testing.T) {
+	for _, stop := range []string{"false", "true"} {
+		labels := map[string]string{"ballast.enable": "true", "ballast.stop": stop}
+		successor := func() runtime.Container {
+			c := volumeContainer("app", labels)
+			c.ID, c.Mounts[0].Source = "c-new", "/var/lib/docker/volumes/new/_data"
+			return c
+		}
+		for _, tc := range []struct {
+			name  string
+			drive func(rt *scriptedRuntime)
+			reads string // the folder that the last run read
+			next  float64
+		}{
+			{"it stops", func(rt *scriptedRuntime) { rt.die("c-app") }, "app-data", 20},
+			{"it is replaced", func(rt *scriptedRuntime) {
+				rt.remove("c-app")
+				rt.start(successor())
+			}, "new", 22},
+			{"it is replaced and the events are lost", func(rt *scriptedRuntime) {
+				rt.breakStream(errAway)
+				rt.remove("c-app")
+				rt.start(successor())
+				after(5 * time.Second)
+			}, "new", 22},
+		} {
+			t.Run(tc.name+", ballast.stop "+stop, func(t *testing.T) {
+				watched(t, func() *scriptedRuntime { return newScriptedRuntime(volumeContainer("app", labels)) }, "@every 10m",
+					func(t *testing.T, rt *scriptedRuntime, eng *backupEngine, _ *maintCapture) {
+						start := time.Now()
+						eng.mu.Lock()
+						eng.during = func(string) { time.Sleep(5 * time.Minute) }
+						eng.mu.Unlock()
+						after(12 * time.Minute)
+						tc.drive(rt)
+						after(29*time.Minute - time.Since(start))
+						got := eng.minutes("app", start)
+						if len(got) != 2 || got[0] != 10 || got[1] < tc.next || got[1] > tc.next+0.1 {
+							t.Errorf("app was backed up at minutes %v, want 10 and %v", got, tc.next)
+						}
+						if ended, _, _ := eng.totals(); ended != 2 {
+							t.Errorf("%d backups ended, want 2", ended)
+						}
+						if got := eng.read("app"); !slices.Equal(got, []string{"/var/lib/docker/volumes/" + tc.reads + "/_data"}) {
+							t.Errorf("the last backup read %v, want the folder %s", got, tc.reads)
+						}
+					})
+			})
+		}
 	}
 }
