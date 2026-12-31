@@ -392,8 +392,8 @@ func TestCollectDueDropsAScheduleThatStandsStill(t *testing.T) {
 					}
 					return answer(after)
 				}
-				s.entries["stuck"] = &stuck
-				s.entries["good"] = &entry{job: Job{Name: "good"}, next: everyFunc(time.Minute)}
+				good := &entry{job: Job{Name: "good"}, next: everyFunc(time.Minute)}
+				s.entries["stuck"], s.entries["good"] = &stuck, good
 
 				var soonest time.Time
 				var ready []*entry
@@ -401,6 +401,10 @@ func TestCollectDueDropsAScheduleThatStandsStill(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
+					s.plan(good, now)
+					if state == "new" {
+						s.plan(&stuck, now)
+					}
 					for range 2 { // a second pass is where a job just started is seen running
 						var due []*entry
 						soonest, due = s.collectDue()
@@ -786,6 +790,60 @@ func TestJobFirst(t *testing.T) {
 				}
 				if ended := tc.start == leapDay; (len(dropped) == 1) != ended {
 					t.Errorf("told that these jobs have ended: %v, want that to be %v", dropped, ended)
+				}
+			})
+		})
+	}
+}
+
+// TestSlotBeforeTheFirstPass adds a job and lets time go by before the scheduler gets
+// to it, as when the daemon registers many services on a slow disk. A slot that passes
+// then still runs. So does one of a job that is added later, and one of a clock that
+// was set right in between.
+func TestSlotBeforeTheFirstPass(t *testing.T) {
+	start := time.Date(2026, 7, 2, 2, 59, 50, 0, time.UTC)
+	for _, tc := range []struct {
+		name, expr string
+		running    bool          // whether Run was there before the job
+		step       time.Duration // how far the clock is set in between
+		hours      time.Duration
+		want       []string
+	}{
+		{"a cron slot", "0 3 * * *", false, 0, 25, []string{"02 03:00:05", "03 03:00:00"}},
+		{"elapsed time that is not over", "@every 1h", false, 0, 2, []string{"02 03:59:50", "02 04:59:50"}},
+		{"elapsed time that is over", "@every 10s", false, 0, 0, []string{"02 03:00:05"}},
+		{"added while it runs", "0 3 * * *", true, 0, 25, []string{"02 03:00:00", "03 03:00:00"}},
+		{"elapsed time, added while it runs", "@every 1h", true, 0, 2, []string{"02 03:59:50", "02 04:59:50"}},
+		{"the clock was a month ahead", "0 3 * * *", false, -30 * 24 * time.Hour, 25, []string{"03 03:00:00"}},
+		{"the clock was a month ahead, added while it runs", "0 3 * * *", true, -30 * 24 * time.Hour, 24, []string{"02 03:00:00", "03 03:00:00"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s, err := New(Config{Logger: slog.New(&countLines{})})
+				if err != nil {
+					t.Fatal(err)
+				}
+				clock := newBubbleClock(start)
+				s.SetClock(clock.now)
+				var stop func() bool
+				if tc.running {
+					stop = startRun(s)
+					synctest.Wait()
+				}
+				var got []string
+				if err := s.Add(Job{Name: "app", Schedule: tc.expr, Run: func(context.Context) { got = append(got, clock.now().Format("02 15:04:05")) }}); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(15 * time.Second)
+				clock.step.Store(int64(tc.step))
+				if !tc.running {
+					stop = startRun(s)
+				}
+				time.Sleep(tc.hours * time.Hour)
+				synctest.Wait()
+				stop()
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("the job ran at %v, want %v", got, tc.want)
 				}
 			})
 		})

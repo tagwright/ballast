@@ -1277,6 +1277,43 @@ func TestRun_ManyMissedBackups(t *testing.T) {
 	}, all...)
 }
 
+// TestRun_SlotWhileTheDaemonStarts has 40 services registered over the slot, with a
+// second gone at each look at the clock, as on a disk that is slow to give the run
+// records. Each is backed up once: at once, or ten minutes later when the slot had
+// passed before its turn. The start is a second later each time, so the slot falls
+// between any two steps of a registration.
+func TestRun_SlotWhileTheDaemonStarts(t *testing.T) {
+	var all []runtime.Container
+	for i := range 40 {
+		all = append(all, volumeContainer(fmt.Sprintf("app-%02d", i), optedIn))
+	}
+	for lead := range 8 {
+		t.Run(fmt.Sprintf("%d s", 50+lead), func(t *testing.T) {
+			afterOutage(t, func(t *testing.T, o *outage) {
+				for _, c := range all {
+					o.ran(t, c.Name, "02 03:00", nil)
+				}
+				time.Sleep(time.Until(on(t, "03 03:00")) - time.Duration(50+lead)*time.Second)
+				o.halt = startDeps(Deps{Runtime: o.rt, Engine: o.eng, Notifier: o.notifier, Config: o.cfg, Logger: slog.New(slog.NewJSONHandler(&o.logs, nil)),
+					Clock: func() time.Time {
+						now := time.Now().UTC()
+						if strings.Count(o.logs.String(), "daemon: service registered") < len(all) {
+							time.Sleep(time.Second)
+						}
+						return now
+					}})
+				o.until(t, "03 04:00")
+				for _, c := range all {
+					if n := o.eng.count(c.Name); n != 1 {
+						t.Errorf("%s was backed up %d times by 04:00, want 1", c.Name, n)
+					}
+				}
+				checkAlerts(t, o.sent)
+			}, all...)
+		})
+	}
+}
+
 // TestRun_CatchUpThatFails has the container of a dump down when a missed backup is
 // made up for. The run fails with the usual Error, and that is not a missed backup, so
 // another start of the daemon does not try again before the next slot.

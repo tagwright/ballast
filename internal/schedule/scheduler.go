@@ -114,7 +114,7 @@ type Scheduler struct {
 	mu      sync.Mutex
 	entries map[string]*entry
 	now     func() time.Time
-	// lastPass is the wall clock time of the previous collectDue pass.
+	// lastPass is the wall clock time of the latest collectDue pass or Add.
 	lastPass time.Time
 
 	wake chan struct{}
@@ -188,8 +188,9 @@ func (s *Scheduler) Check(expr string) error {
 }
 
 // Add registers job, parsing its schedule and computing its first firing
-// time. A job whose name already exists is replaced: its prior entry is
-// discarded and a fresh next-fire is computed from the current time.
+// time from the current time, also before Run: a slot that passes until Run gets
+// to the job is overdue then, and not lost. A job whose name already exists is
+// replaced, and its prior entry is discarded.
 func (s *Scheduler) Add(job Job) error {
 	next, err := Parse(cmp.Or(job.Covers, job.Name), job.Schedule, s.window, s.splay)
 	if err != nil {
@@ -197,7 +198,12 @@ func (s *Scheduler) Add(job Job) error {
 	}
 
 	s.mu.Lock()
-	s.entries[job.Name] = &entry{job: job, next: next}
+	e, now := &entry{job: job, next: next}, s.now()
+	s.entries[job.Name] = e
+	s.plan(e, now)
+	if now.After(s.lastPass) {
+		s.lastPass = now.Round(0)
+	}
 	s.mu.Unlock()
 
 	s.notifyWake()
@@ -293,14 +299,14 @@ func (s *Scheduler) Now() time.Time {
 //
 // An entry that another ready one covers is not returned, see Job.Covers.
 //
-// When the clock has moved back since the last pass, every entry still waiting
+// When the clock has moved back since the last pass or Add, every entry still waiting
 // for a time on the old clock is given its next firing on the new one.
 func (s *Scheduler) collectDue() (soonest time.Time, ready []*entry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	now := s.now()
-	movedBack := !s.lastPass.IsZero() && now.Before(s.lastPass.Add(-clockBackTolerance))
+	movedBack := now.Before(s.lastPass.Add(-clockBackTolerance))
 	if movedBack {
 		s.log.Warn("schedule: the clock moved back, computing the next runs again",
 			"from", s.lastPass, "to", now)
@@ -310,15 +316,7 @@ func (s *Scheduler) collectDue() (soonest time.Time, ready []*entry) {
 	s.lastPass = now.Round(0)
 
 	for _, e := range s.entries {
-		ok := true
-		if e.nextFire.IsZero() {
-			// A job whose schedule has no next time still gets its first run.
-			if first, next := e.job.First, e.next(now); !first.IsZero() && (first.Before(next) || !next.After(now)) {
-				e.nextFire = first
-			} else {
-				ok = s.advance(e, now)
-			}
-		} else if movedBack {
+		if movedBack {
 			// Only ever earlier: an "@every" job counts elapsed time, so its
 			// pending firing still stands.
 			if next := e.next(now); next.After(now) && next.Before(e.nextFire) {
@@ -326,6 +324,7 @@ func (s *Scheduler) collectDue() (soonest time.Time, ready []*entry) {
 			}
 		}
 
+		ok := true
 		for ok && !e.nextFire.After(now) {
 			due := e.nextFire
 			ok = s.advance(e, due)
@@ -360,6 +359,17 @@ func (s *Scheduler) collectDue() (soonest time.Time, ready []*entry) {
 
 	sort.Slice(ready, func(i, j int) bool { return ready[i].job.Name < ready[j].job.Name })
 	return soonest, ready
+}
+
+// plan sets when e fires for the first time: at Job.First, or at the next time of
+// its schedule when that comes no later. A job whose schedule has no next time
+// still gets its first run. The caller holds s.mu.
+func (s *Scheduler) plan(e *entry, now time.Time) {
+	if first, next := e.job.First, e.next(now); !first.IsZero() && (first.Before(next) || !next.After(now)) {
+		e.nextFire = first
+		return
+	}
+	s.advance(e, now)
 }
 
 // advance moves e to its first firing after from. A schedule that has none is
