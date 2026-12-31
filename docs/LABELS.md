@@ -80,8 +80,11 @@ A container that stops is still backed up on its schedule, until it is removed. 
 files are saved as they are. A dump needs a running container, so its run fails and
 sends an Error. With `ballast.stop` the backup is made, and a Warning says that the
 container is not running. The log has `daemon: container stopped, its backups go on`
-when it stops. A service is dropped when its container is removed, and there are two
-ways to tell:
+when it stops. The same holds for a container that is made anew and does not start.
+Ballast lists the containers ten seconds after one that it backs up is gone, and once
+an hour, and takes in a stopped one when no other container has its service name.
+
+A service is dropped when its container is removed, and there are two ways to tell:
 
 - The daemon logs `daemon: service unregistered` with the name of the service.
 - `ballast snapshots <service>` shows when it was last backed up.
@@ -95,14 +98,19 @@ schedule that is used.
 When Ballast or the container was not there at the scheduled time, one backup runs ten
 minutes after it is back. It does not matter how many were missed. If the next regular
 one comes sooner, that one does the work. The log says
-`daemon: a backup was missed, it runs now`, and the run then reports itself as any
-other does, with the trigger `schedule`.
+`daemon: a backup was missed, it is made up for`, with the time as `runs_at`. The run
+then reports itself as any other does, with the trigger `schedule`.
 
 - Ballast tells that a backup was missed from the newest run record of the service
-  under `state_dir`, good or failed. A run that failed is not a missed one, since it
-  sent its Error. A service without a record, and a Ballast without a `state_dir`,
-  wait for the next scheduled time. Records of another host and records with a time
+  under `state_dir`, good or failed. Records of another host and records with a time
   in the future do not count.
+- For a service without a record, it counts from when Ballast first saw it. So a new
+  service on a machine that is off each night is backed up too. Ballast keeps that time
+  in `first-seen/<service>` under `state_dir`.
+- A run that failed is not a missed one, since it sent its Error. A backup that was
+  running when Ballast was stopped has failed too. One that was cut off by a kill or a
+  power cut left no record, so it is made up for.
+- Without a `state_dir`, nothing is made up for.
 - After a change of the schedule, a slot of the new one can lie between the last run
   and now. That gives one extra backup.
 - A service with `ballast.stop` is not made up for, since that would stop its
@@ -290,9 +298,9 @@ off, without an alert, and the next one is at the next scheduled time.
   no `host_roots` entry covers the target, or it is not there, the run fails and
   names the link and the target. The other mounts are still saved, and no old
   snapshots are deleted. If the link leads to a place that is Ballast's own (its
-  image, its secrets, state or config folder, or a local destination), the mount is
-  not saved at all. The run still fails and names the link, and says that nothing of
-  it was saved. The image we ship tells Ballast that it runs in a container, with
+  image, its secrets or state folder, its config file, or a local destination), the
+  mount is not saved at all. The run still fails and names the link, and says that
+  nothing of it was saved. The image we ship tells Ballast that it runs in a container, with
   `BALLAST_IN_CONTAINER=true`, and only then does the image itself, `/proc`, `/sys`
   and `/dev` count as Ballast's own. Set it in an image of your own too.
 - **Streams and hooks are gated globally.** `enable_exec: true` (or

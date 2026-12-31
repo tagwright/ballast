@@ -5,7 +5,7 @@
 This release ends some habits of Ballast that surprise the person who runs it. It
 dropped a container that stopped, said nothing about a backup that came due while it
 was off, and sent the same alert at every start of a crashing container. No label and
-no key of `ballast.yml` changes. But three things now happen without a changed
+no key of `ballast.yml` changes. But some things now happen without a changed
 config, so read the next part before you upgrade.
 
 ### Before you upgrade
@@ -24,23 +24,31 @@ config, so read the next part before you upgrade.
   so a service that is down on purpose and has a dump sends an Error at each run. It
   goes on until the container is removed or `ballast.enable` is false. Before, a stop
   dropped the service, and a restart of Ballast took it back, so what you saw
-  depended on when Ballast last started.
+  depended on when Ballast last started. The first of these Errors can come by day. A
+  service that is down, has a dump and was backed up before has missed backups by now,
+  so one is tried ten minutes after the new version starts.
 - **A missed backup runs at an hour nobody scheduled.** When Ballast or the container
   was not there at a scheduled time, one backup runs ten minutes after it is back,
   however many were missed. If the next regular one comes sooner, that one does the
   work. So a deploy of Ballast at night can start a backup the next morning. This
-  reads the run records under `state_dir`, so a service without one, or a Ballast
-  without `state_dir`, behaves as before. A service with `ballast.stop` is not made
-  up for, since that would stop its container outside its schedule. It gets a
-  Warning that names the backup that was missed and the next one. Prune, the checks
-  and the restore test are not made up for.
+  reads the run records under `state_dir`. For a service that has none, it counts from
+  when Ballast first saw the service, so its first backup is made up for too. Without a
+  `state_dir` nothing is made up for. A service with `ballast.stop` is not made up for
+  either, since that would stop its container outside its schedule. It gets a Warning
+  that names the backup that was missed and the next one. Prune, the checks and the
+  restore test are not made up for.
+- **A backup that Ballast stops in the middle of is not made up for.** Such a run has
+  failed. It sends an Error, and the service is backed up again at its next scheduled
+  time. This is what a normal stop, restart or update of Ballast does. After a kill or
+  a power cut there is no record of the run, so it counts as missed and is made up for.
 
 ### New
 
 - **The log says what happened to a service.** The line `daemon: service registered`
   has the container and the schedule that is used, once for each registration. The
-  line `daemon: container stopped, its backups go on` comes when a container stops,
-  and `daemon: a backup was missed, it runs now` comes with a made-up backup.
+  line `daemon: container stopped, its backups go on` comes when a container stops.
+  The line `daemon: a backup was missed, it is made up for` has the time at which the
+  made-up backup runs, as `runs_at`.
 - **A running container that takes the name of a stopped one says so.** An Error alert
   names the stopped one as no longer backed up.
 - **The image sets `BALLAST_IN_CONTAINER=true`.** With it, a mount that is a symlink
@@ -50,6 +58,12 @@ config, so read the next part before you upgrade.
 
 ### Fixed
 
+- **A container that was made anew and does not start keeps its backup.** Before, a
+  failed start left the service out until Ballast was restarted. Ballast now lists the
+  containers ten seconds after one that it backs up is gone, and once an hour. A
+  stopped one that it finds is backed up when no other container has its service name.
+- **A backup that comes due while Ballast starts is no longer lost.** It runs as soon
+  as Ballast has registered all services.
 - **A backup no longer fails because a prune ran at the same time.** With
   `concurrency` above 1, a prune, a check or a restore test that took more than two
   minutes made a backup of the same repository fail. Ballast's own jobs now wait for

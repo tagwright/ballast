@@ -29,6 +29,12 @@ the stable `host_id` (see `ballast identity`), which is generated once and
 persisted in the state directory. If that identity cannot be resolved,
 recording is skipped rather than writing a record with no valid host.
 
+Beside the record folders, `<state_dir>/first-seen/<service>` holds one line with the
+time at which the daemon first saw a service that had no run on record. It is not a
+record. Ballast uses it to tell whether the first backup was missed, and never deletes
+it. You can delete it. Ballast then counts from the next time it registers the service,
+if there is still no run on record.
+
 ## The host identity
 
 `host_id` is the string `h_` followed by 4 to 64 lowercase hex characters,
@@ -68,8 +74,8 @@ Field by field (see the schema for exact types and the null rules):
   RFC 3339 UTC with a literal `Z`; durations are integer milliseconds. Ballast reads
   `started_at` of the newest run record of a service, good or failed and whatever its
   `repo_id`, to tell whether a backup was missed. Records of another host and
-  records with a time in the future do not count. A service without records waits
-  for its next scheduled time.
+  records with a time in the future do not count. A service without records counts
+  from when Ballast first saw it, see [Where records go](#where-records-go).
 - `paths` are the host-visible filesystem paths backed up (empty for a
   stream-only service). For a mount that is a symlink, that is the path of the
   data behind it. `bytes_added` and `files_new` are the engine's own

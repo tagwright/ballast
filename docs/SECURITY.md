@@ -77,9 +77,10 @@ and the config and secrets it reads are otherwise mounted read-only.
 A symlink in a mounted folder can no longer make Ballast save its own files. When a
 link cannot be followed through `host_roots` and it leads to Ballast's secrets, state,
 config file or a local destination folder, that path is left out of the backup, and
-the run fails and says so. In the image we ship this also holds for the image itself,
-`/proc`, `/sys` and `/dev`. An image of your own needs `BALLAST_IN_CONTAINER=true` for
-the last part.
+the run fails and says so. This holds for a relative `secrets_dir` or `state_dir` too.
+Another file that you keep beside the config file is not covered. In the image we ship,
+the image itself, `/proc`, `/sys` and `/dev` are left out as well. An image of your own
+needs `BALLAST_IN_CONTAINER=true` for that part.
 
 ## What Ballast never stores, and what it does write
 

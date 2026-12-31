@@ -65,7 +65,9 @@ check_schedule: "@monthly"
 # contract), and the backup-time manifests for services that have verify
 # configured. A manifest is deleted when its snapshot is gone from the
 # repository. Ballast also reads its run records from here to see whether a
-# backup was missed. Without a state_dir a missed backup is not made up for.
+# backup was missed, and keeps when it first saw a service that has none
+# (state_dir/first-seen/<service>). Without a state_dir a missed backup is not
+# made up for.
 # Unlike secrets_dir this must outlive a container recreation, so
 # it lives under /var/lib, not /run. Overridable by BALLAST_STATE_DIR.
 state_dir: /var/lib/ballast
@@ -102,8 +104,8 @@ state_dir: /var/lib/ballast
 # for /var/lib/docker/volumes itself is used in place of the default. To cover
 # the whole host with one mount, map "/". If a mount's source is a symlink, the
 # folder it points at needs an entry too. When it points at a place that is
-# Ballast's own, such as its secrets, state or config folder, the mount is left
-# out of the backup, and the run fails and names the link.
+# Ballast's own, such as its secrets or state folder or its config file, the
+# mount is left out of the backup, and the run fails and names the link.
 #
 # BALLAST_IN_CONTAINER is set to true by the image, and is not a setting for this
 # file. Ballast reads it to tell its own files from your data, so that a link it
