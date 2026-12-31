@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -100,6 +101,14 @@ func (d *commonDeps) withNotifier() error {
 	}
 	d.Notifier = notifier
 	return nil
+}
+
+// inContainer reports whether ballast runs in a container. The image we ship says
+// so itself, with this variable in its Dockerfile. A container that was made from
+// another image and does not set it counts as a host.
+func inContainer() bool {
+	yes, _ := strconv.ParseBool(os.Getenv("BALLAST_IN_CONTAINER"))
+	return yes
 }
 
 // buildRuntime constructs the Runtime adapter cfg.Runtime selects, the same

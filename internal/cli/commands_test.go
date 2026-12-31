@@ -757,3 +757,79 @@ func TestConfigFromAPipe(t *testing.T) {
 		})
 	}
 }
+
+// imageEnv is what the ENV lines of the image we ship set, read from the last
+// stage of the Dockerfile.
+func imageEnv(t *testing.T) []string {
+	t.Helper()
+	b, err := os.ReadFile("../../Dockerfile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stages := strings.Split(string(b), "\nFROM ")
+	var env []string
+	for _, line := range strings.Split(stages[len(stages)-1], "\n") {
+		if pairs, ok := strings.CutPrefix(line, "ENV "); ok {
+			env = append(env, strings.Fields(pairs)...)
+		}
+	}
+	return env
+}
+
+// A link that leads to a path of ballast's image is left out of the backup, by
+// every command that makes one. The image itself tells ballast that it is one, so
+// the name in the Dockerfile has to be the one ballast reads. Without it, as on a
+// host, the path is the real data. /etc is on the root file system in both.
+func TestImageSaysThatBallastRunsInAContainer(t *testing.T) {
+	for _, command := range [][]string{{"backup", "app"}, {"daemon"}} {
+		for _, tc := range []struct {
+			name string
+			env  []string
+			left bool
+		}{
+			{"in the image", imageEnv(t), true},
+			{"on a host", nil, false},
+		} {
+			t.Run(command[0]+" "+tc.name, func(t *testing.T) {
+				app := ctr("app-1", "app", "running", map[string]string{"ballast.schedule": "@every 1s"})
+				app["Mounts"] = []map[string]any{{"Type": "bind", "Source": "/srv/app", "Destination": "/data", "RW": true}}
+				h := newHost(t, app)
+				link := filepath.Join(h.dir, "srv/app")
+				h.write("srv/x", "", 0o644)
+				if err := os.Symlink("/etc", link); err != nil {
+					t.Fatal(err)
+				}
+				h.write("ballast.yml", "destinations:\n  local: {url: /repos}\ndefault_destination: local\nhost_roots: {/srv: "+h.dir+"/srv}\n"+
+					"secrets_dir: "+h.dir+"/secrets\nstate_dir: "+h.dir+"/state\n", 0o644)
+
+				var out lockedBuffer
+				cmd := exec.Command(filepath.Join(h.dir, "ballast"), command...)
+				cmd.Env = append(append(os.Environ(), "PATH="+filepath.Join(h.dir, "bin")+":"+os.Getenv("PATH"),
+					"BALLAST_SOCKET="+h.sock, "BALLAST_CONFIG="+filepath.Join(h.dir, "ballast.yml")), tc.env...)
+				cmd.Stdout, cmd.Stderr = &out, &out
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				if command[0] == "daemon" { // it runs until it is told to stop
+					for deadline := time.Now().Add(20 * time.Second); !strings.Contains(out.String(), "/srv/app") && time.Now().Before(deadline); {
+						time.Sleep(20 * time.Millisecond)
+					}
+					_ = cmd.Process.Signal(os.Interrupt)
+				}
+				_ = cmd.Wait()
+
+				says(t, "the output", out.String(), "/srv/app", "host_roots")
+				if got := strings.Contains(out.String(), "Nothing of it was saved"); got != tc.left {
+					t.Errorf("says that nothing was saved: %v, want %v\n%s", got, tc.left, out.String())
+				}
+				calls, err := os.ReadFile(filepath.Join(h.dir, "restic.log"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := !strings.Contains(string(calls), link); got != tc.left {
+					t.Errorf("left out of the backup: %v, want %v\nrestic: %s", got, tc.left, calls)
+				}
+			})
+		}
+	}
+}

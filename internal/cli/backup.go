@@ -75,6 +75,8 @@ as always, to the state directory).`,
 				Trigger:  "manual",
 				JSON:     jsonOut,
 				Stdout:   cmd.OutOrStdout(),
+
+				InContainer: inContainer(),
 			}
 
 			if err := orchestrator.RunBackup(ctx, c.spec, deps); err != nil {

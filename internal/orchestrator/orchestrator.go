@@ -110,9 +110,7 @@ type Deps struct {
 	Stdout io.Writer
 
 	// InContainer says that ballast runs in a container, so that a link that
-	// leads to a path of its image is left out of the backup, see
-	// discovery.Own. Nothing in ballast or in core can tell, so nothing sets it
-	// yet, and the rule that needs it is off.
+	// leads to a path of its image is left out of the backup, see discovery.Own.
 	InContainer bool
 
 	// MountInfo is the file the mount table is read from when InContainer is

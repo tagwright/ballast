@@ -42,7 +42,7 @@ This is the container's default command.`,
 			// cleanup is the grace period of whoever is stopping it.
 			signal.Notify(make(chan os.Signal, 1), syscall.SIGINT, syscall.SIGTERM)
 
-			return daemon.Run(cmd.Context(), cfg, version, logger)
+			return daemon.Run(cmd.Context(), cfg, version, inContainer(), logger)
 		},
 	}
 }

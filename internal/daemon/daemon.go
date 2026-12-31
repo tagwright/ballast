@@ -59,6 +59,8 @@ type Deps struct {
 	Resolver secret.Resolver
 	HostID   string
 	StateDir string
+
+	InContainer bool // see orchestrator.Deps
 }
 
 // Run wires up every collaborator that cfg asks for, and hands off to run,
@@ -66,7 +68,7 @@ type Deps struct {
 // cancelled. Signal handling belongs to the caller: Run and run only ever
 // react to ctx. Run is the production entry point; run is the seam a wiring
 // test drives with fakes.
-func Run(ctx context.Context, cfg *config.Config, version string, logger *slog.Logger) error {
+func Run(ctx context.Context, cfg *config.Config, version string, inContainer bool, logger *slog.Logger) error {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -124,6 +126,8 @@ func Run(ctx context.Context, cfg *config.Config, version string, logger *slog.L
 		Resolver: resolver,
 		HostID:   hostID,
 		StateDir: recordStateDir,
+
+		InContainer: inContainer,
 	})
 }
 
@@ -181,6 +185,8 @@ func run(ctx context.Context, d Deps) error {
 		HostID:   d.HostID,
 		Version:  d.Version,
 		Trigger:  "schedule",
+
+		InContainer: d.InContainer,
 	}
 
 	if d.HostID == "" {

@@ -71,5 +71,9 @@ RUN apk add --no-cache ca-certificates tzdata openssh-client
 COPY --from=licenses /out/bin/ /usr/local/bin/
 COPY --from=licenses /out/doc/ /usr/share/doc/ballast/
 
+# How ballast knows that it runs in this image, and that what lies outside a mount
+# is its own and no data of the host's.
+ENV BALLAST_IN_CONTAINER=true
+
 ENTRYPOINT ["ballast"]
 CMD ["daemon"]
