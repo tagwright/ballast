@@ -41,7 +41,8 @@ type registry struct {
 	// stopped it (ballast.stop). No other container takes its name meanwhile.
 	held map[string]int
 
-	// saving holds the services whose backup runs now.
+	// saving holds the services whose backup runs now or waits for its turn at the
+	// repository, each with that repository.
 	saving map[string]bool
 
 	// released gets a value when the containers have to be listed: when the last
@@ -66,7 +67,7 @@ func newRegistry() *registry {
 		saving:      make(map[string]bool),
 		released:    make(chan struct{}, 1),
 		down:        make(map[string]bool),
-		turns:       turns{jobs: make(map[string][]string), changed: make(chan struct{})},
+		turns:       turns{jobs: make(map[string][]string), busy: make(map[string]string), changed: make(chan struct{})},
 	}
 }
 
@@ -223,20 +224,23 @@ func (r *registry) current(spec *discovery.BackupSpec) *discovery.BackupSpec {
 	return spec
 }
 
-// begin marks service as being backed up until end is called. ok is false when it
-// is already: the job of a container that was made anew can run beside the one that
-// waited, and the first of them to end would start the container under the other.
-func (r *registry) begin(service string) (end func(), ok bool) {
+// begin marks the service of spec as being backed up to its repository until end is
+// called. ok is false when it is already: the job of a container that was made anew
+// can come while the one of the old container waits. That one saves the new
+// container then, see current, so a second backup right after it adds nothing. A new
+// container in another repository is not saved by the old job, so it does not count.
+func (r *registry) begin(spec *discovery.BackupSpec) (end func(), ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.saving[service] {
+	key := spec.Service + "\x00" + repoKey(spec)
+	if r.saving[key] {
 		return nil, false
 	}
-	r.saving[service] = true
+	r.saving[key] = true
 	return func() {
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		delete(r.saving, service)
+		delete(r.saving, key)
 	}, true
 }
 
@@ -297,22 +301,26 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 		Schedule: spec.Schedule,
 		Before:   r.before(spec.Service, repoKey(spec), log, unlessMuted(spec, notifier)),
 		Run: func(ctx context.Context) {
-			spec := r.current(spec)
-			end, ok := r.begin(spec.Service)
+			end, ok := r.begin(spec)
 			if !ok {
-				log.Warn("daemon: a backup is left out, because another one of the service runs now", "service", spec.Service)
+				log.Warn("daemon: a backup is left out, because another one of the service runs now or waits for its turn", "service", spec.Service)
 				return
 			}
 			defer end()
-			if spec.Stop {
-				defer r.hold(spec.ContainerID)()
-			}
-			if r.isDown(spec.ContainerID) {
-				defer r.look()
-			}
-			if err := orchestrator.RunBackup(ctx, spec, deps); err != nil {
-				log.Error("daemon: backup run failed", "service", spec.Service, "error", err)
-			}
+			r.turns.alone(ctx, spec.Service, repoKey(spec), log, unlessMuted(spec, notifier), func() {
+				// All that depends on the container comes after the wait, in which
+				// it can change.
+				spec := r.current(spec)
+				if spec.Stop {
+					defer r.hold(spec.ContainerID)()
+				}
+				if r.isDown(spec.ContainerID) {
+					defer r.look()
+				}
+				if err := orchestrator.RunBackup(ctx, spec, deps); err != nil {
+					log.Error("daemon: backup run failed", "service", spec.Service, "error", err)
+				}
+			})
 		},
 	}
 	if job.Schedule == "" {

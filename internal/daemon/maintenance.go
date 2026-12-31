@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -81,23 +82,32 @@ func workingSchedules(cfg *config.Config, sched *schedule.Scheduler, log *slog.L
 	return &working
 }
 
-// turns keeps the check that reads a repository and the daemon's other jobs on
-// it apart. restic lets nothing else use a repository during a check, so a job
-// that ran into one would give up after two minutes, and reading can take hours.
-// The other jobs do not wait for each other here. No two repositories are read at
-// once.
+// turns has the daemon's own jobs use a repository one at a time. restic lets
+// nothing else use one during a prune or a check, so a job that ran into one would
+// give up after two minutes.
+//
+// There are two waits. The check that reads the data can take hours, so the other
+// jobs wait for it, and it for them, before they take a worker slot, see use and
+// read. No two repositories are read at once. The other jobs wait for each other
+// when they have a slot, see alone. If they did so before, one with the repository
+// could wait for the slot of one that waits for the repository. As it is, a job
+// that has a repository waits for nothing here, so its turn always ends.
 type turns struct {
 	mu      sync.Mutex
 	reading string              // the repository that is read now, "" for none
 	jobs    map[string][]string // the other jobs, by their repository
-	changed chan struct{}       // closed when one of the two has ended
+	busy    map[string]string   // the one of them that works at each repository now
+	changed chan struct{}       // closed when one of these has ended
 }
 
 // everyRepo stands for all repositories, for a job that goes through them.
 const everyRepo = "*"
 
-// repoKey names the repository of spec among those of the daemon.
-func repoKey(spec *discovery.BackupSpec) string { return spec.Destination + "\x00" + spec.RepoPath }
+// repoKey names the repository of spec among those of the daemon. The path can be
+// written in more than one way.
+func repoKey(spec *discovery.BackupSpec) string {
+	return spec.Destination + "\x00" + strings.TrimPrefix(path.Clean("/"+spec.RepoPath), "/")
+}
 
 // use waits until repo is not being read, and keeps it from being read until done
 // is called. job is the one that uses it.
@@ -108,7 +118,9 @@ func (t *turns) use(ctx context.Context, job, repo string, log *slog.Logger, not
 		t.jobs[repo] = append(t.jobs[repo], job)
 		return func() {
 			i := slices.Index(t.jobs[repo], job)
-			t.jobs[repo] = slices.Delete(t.jobs[repo], i, i+1)
+			if t.jobs[repo] = slices.Delete(t.jobs[repo], i, i+1); len(t.jobs[repo]) == 0 {
+				delete(t.jobs, repo)
+			}
 		}
 	}, func() func() bool { return waiting(job, t.reader, log, notifier) })
 	return done
@@ -125,6 +137,34 @@ func (t *turns) read(ctx context.Context, repo string, log *slog.Logger, notifie
 	}, func() func() bool {
 		return waiting(checkReadDataJob, func() string { return t.users(repo) }, log, notifier)
 	})
+}
+
+// alone does work once no other job works at repo, and keeps them away meanwhile.
+// job is the one that does it, and it has its worker slot. When ctx has ended,
+// work is not done.
+func (t *turns) alone(ctx context.Context, job, repo string, log *slog.Logger, notifier sender, work func()) {
+	done, _ := t.wait(ctx, func() bool {
+		return t.busy[repo] == ""
+	}, func() func() {
+		t.busy[repo] = job
+		return func() { delete(t.busy, repo) }
+	}, func() func() bool {
+		return waiting(job, func() string { return t.worker(repo) }, log, notifier)
+	})
+	defer done()
+	if ctx.Err() == nil { // the turn can come with the stop
+		work()
+	}
+}
+
+// worker says for an alert which job works at repo.
+func (t *turns) worker(repo string) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.busy[repo] == "" {
+		return "another job" // it has just ended
+	}
+	return inSentence(t.busy[repo])
 }
 
 // reader says for an alert what a job that uses a repository waits for.
@@ -198,7 +238,7 @@ func waiting(job string, blocker func() string, log *slog.Logger, notifier sende
 		what := blocker()
 		log.Error("daemon: a job has waited for a day", "job", job, "for", what)
 		notify(log, notifier, courier.LevelError, "Ballast: a job has waited for a day",
-			fmt.Sprintf("%s has waited for a day for %s. It starts when that has ended, and no other run of it starts before. If that hangs, as when a storage does not answer, restart ballast. The jobs then run at their next scheduled time.",
+			fmt.Sprintf("%s has waited for a day for %s. It goes on when that has ended, and no other run of it starts before. If that hangs, as when a storage does not answer, restart ballast. The jobs then run at their next scheduled time.",
 				describeJob(job), what))
 	}).Stop
 }
@@ -217,8 +257,8 @@ func (r *registry) before(job, repo string, log *slog.Logger, notifier sender) f
 // destination+repo path, since several services can never share a repo path
 // within one destination, but the same distination/path pair should still only be
 // pruned or checked once per tick) and runs the corresponding engine operation on
-// each. Once ctx ends they start on no further repository, and what ctx itself cut
-// short is no alert.
+// each, when no other job of the daemon works at it. Once ctx ends they start on no
+// further repository, and what ctx itself cut short is no alert.
 //
 // The check that reads the data covers the other one. It takes no worker slot,
 // because it can take hours, and the backups of all other services go on
@@ -266,8 +306,8 @@ func scheduleMaintenance(sched *schedule.Scheduler, reg *registry, deps orchestr
 // (destination, repo path) pair among reg's currently known services, one after
 // the other, and writes a ballast.check.v1 record for each. readData selects the
 // method, which the record names: the cheap structural check, or the one that
-// reads all of the data. Neither is a restore test. The one that reads waits for
-// its turn at each repository, see turns. The check itself always runs; only the
+// reads all of the data. Neither is a restore test. Each waits for its turn at a
+// repository, see turns. The check itself always runs; only the
 // evidence write is gated on a state dir and a stable host identity being
 // available.
 func runCheckMaintenance(ctx context.Context, reg *registry, deps orchestrator.Deps, log *slog.Logger, notifier sender, readData bool) {
@@ -283,7 +323,9 @@ func runCheckMaintenance(ctx context.Context, reg *registry, deps orchestrator.D
 		}
 		seen[key] = true
 		if !readData {
-			runCheckOne(ctx, spec, deps, log, notifier, false)
+			reg.turns.alone(ctx, checkJob, key, log, notifier, func() {
+				runCheckOne(ctx, spec, deps, log, notifier, false)
+			})
 			continue
 		}
 		done, ok := reg.turns.read(ctx, key, log, notifier)
@@ -364,16 +406,18 @@ func runMaintenance(ctx context.Context, action string, reg *registry, deps orch
 		}
 		seen[key] = true
 
-		if err := runMaintenanceOne(ctx, action, spec, deps, log, do); err != nil {
-			log.Error("daemon: maintenance failed", "action", action, "service", spec.Service, "error", err)
-			if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
-				return
+		reg.turns.alone(ctx, pruneJob, key, log, notifier, func() {
+			if err := runMaintenanceOne(ctx, action, spec, deps, log, do); err != nil {
+				log.Error("daemon: maintenance failed", "action", action, "service", spec.Service, "error", err)
+				if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+					return
+				}
+				notify(log, notifier, courier.LevelError, "Ballast: maintenance failed",
+					fmt.Sprintf("scheduled %s for %s failed: %v", action, spec.Service, err))
+			} else {
+				log.Info("daemon: maintenance completed", "action", action, "service", spec.Service)
 			}
-			notify(log, notifier, courier.LevelError, "Ballast: maintenance failed",
-				fmt.Sprintf("scheduled %s for %s failed: %v", action, spec.Service, err))
-		} else {
-			log.Info("daemon: maintenance completed", "action", action, "service", spec.Service)
-		}
+		})
 	}
 }
 

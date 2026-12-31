@@ -43,7 +43,9 @@ func (r *registry) scheduleVerify(sched *schedule.Scheduler, deps orchestrator.D
 		Schedule: spec.Verify.Schedule,
 		Before:   r.before(verifyJobName(spec.Service), repoKey(spec), log, unlessMuted(spec, notifier)),
 		Run: func(ctx context.Context) {
-			runScheduledVerify(ctx, deps, r.current(spec), log, notifier)
+			r.turns.alone(ctx, verifyJobName(spec.Service), repoKey(spec), log, unlessMuted(spec, notifier), func() {
+				runScheduledVerify(ctx, deps, r.current(spec), log, notifier)
+			})
 		},
 	})
 	if err != nil {

@@ -13,6 +13,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -442,7 +443,7 @@ func TestRun_BackupsDuringALongCheck(t *testing.T) {
 func TestRun_AWaitThatDoesNotEnd(t *testing.T) {
 	const check, backup = "he scheduled check that reads the backed-up data", "he scheduled backup of app"
 	for _, tc := range []struct {
-		name, backup, read string
+		name, backup, read string // with "prune" for read, a prune is the other job
 		muted              bool
 		reading, saving    time.Duration // how long the two take, 0 for a moment
 		want               []string      // the text of the alert
@@ -455,6 +456,8 @@ func TestRun_AWaitThatDoesNotEnd(t *testing.T) {
 			[]string{"T" + check + " has waited for a day for t" + backup + ".", "restart ballast"}, 27 * time.Hour},
 		{"the backup hangs, and the service is muted", "0 2 * * *", "0 3 * * *", true, 0, 1000 * time.Hour,
 			[]string{"T" + check}, 27 * time.Hour},
+		{"the prune hangs", "0 2 * * *", "prune", false, 1000 * time.Hour, 0,
+			[]string{"T" + backup + " has waited for a day for the scheduled prune.", "restart ballast"}, 26 * time.Hour},
 		{"the check takes 23 hours", "0 2 * * *", "0 1 1 * *", false, 23 * time.Hour, 0, nil, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -463,6 +466,9 @@ func TestRun_AWaitThatDoesNotEnd(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				cfg := volumeConfig(stateDir, tc.backup)
 				cfg.CheckReadDataSchedule, cfg.CheckSchedule, cfg.PruneSchedule = tc.read, "@every 900h", "@every 900h"
+				if tc.read == "prune" {
+					cfg.CheckReadDataSchedule, cfg.PruneSchedule, cfg.Concurrency = "", "0 1 1 * *", 2
+				}
 				end := make(chan struct{})
 				take := func(d time.Duration) {
 					select {
@@ -472,6 +478,7 @@ func TestRun_AWaitThatDoesNotEnd(t *testing.T) {
 				}
 				eng := &backupEngine{during: func(string) { take(tc.saving) },
 					reading: func(context.Context, string) error { take(tc.reading); return nil }}
+				eng.maintain = eng.reading
 				labels := map[string]string{"ballast.enable": "true", "ballast.notify.suppress": fmt.Sprint(tc.muted)}
 				stop := startDeps(Deps{Runtime: newScriptedRuntime(volumeContainer("app", labels)),
 					Engine: eng, Notifier: notifier, Logger: discardLog(), Config: cfg})
@@ -580,6 +587,338 @@ func TestRun_TheReadWaitsToo(t *testing.T) {
 				if read != 5*time.Hour {
 					t.Errorf("the read began after %v, want 5h, when the %s had ended", read, name)
 				}
+				checkAlerts(t, sent)
+			})
+		})
+	}
+}
+
+// span is one piece of work at a repository, in hours since midnight.
+type span struct {
+	what, repo string
+	from, to   float64
+}
+
+// spans notes the work that an engine does, each piece for as long as took says.
+type spans struct {
+	mu    sync.Mutex
+	start time.Time
+	took  func(what, repo string) time.Duration
+	all   []span
+}
+
+func (s *spans) work(ctx context.Context, what, repo string) error {
+	from := time.Since(s.start)
+	select {
+	case <-time.After(s.took(what, repo)):
+	case <-ctx.Done():
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.all = append(s.all, span{what, repo, from.Hours(), time.Since(s.start).Hours()})
+	return ctx.Err()
+}
+
+func (s *spans) engine() *backupEngine {
+	return &backupEngine{
+		during:   func(repo string) { _ = s.work(context.Background(), "backup", repo) },
+		maintain: func(ctx context.Context, repo string) error { return s.work(ctx, "maintenance", repo) },
+		restore:  func(ctx context.Context) error { return s.work(ctx, "verify", "app") },
+	}
+}
+
+// check compares when each piece of work began with want, by "what repo", and
+// has no two of them at one repository at the same time.
+func (s *spans) check(t *testing.T, want map[string][]float64) {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	got := map[string][]float64{}
+	for i, a := range s.all {
+		if a.what+" "+a.repo == "maintenance web" {
+			continue // before or after the one at app, as it comes
+		}
+		got[a.what+" "+a.repo] = append(got[a.what+" "+a.repo], a.from)
+		for _, b := range s.all[:i] {
+			if a.repo == b.repo && a.from < b.to && b.from < a.to {
+				t.Errorf("two jobs are at the repository %s at once: %+v and %+v", a.repo, a, b)
+			}
+		}
+	}
+	for _, at := range got {
+		slices.Sort(at)
+	}
+	if !maps.EqualFunc(got, want, slices.Equal) {
+		t.Errorf("the work began at %v, want %v", got, want)
+	}
+}
+
+// restic lets nothing else use a repository while it prunes or checks it. So of the
+// daemon's own jobs one at a time is at a repository, and the next one waits for it,
+// with as many workers as there are. A job at another repository does not wait.
+func TestRun_OneJobAtATimeAtARepository(t *testing.T) {
+	const never = "@every 900h"
+	labels := func(schedule string, more ...string) map[string]string {
+		l := map[string]string{"ballast.enable": "true", "ballast.schedule": schedule}
+		for i := 0; i < len(more); i += 2 {
+			l[more[i]] = more[i+1]
+		}
+		return l
+	}
+	for _, tc := range []struct {
+		name         string
+		workers      int
+		services     map[string]map[string]string
+		prune, check string
+		long         string // the work that takes 3 hours, and the rest takes none, or "" for an hour of each
+		want         map[string][]float64
+		waits        []string // jobs that wait, and for what
+	}{
+		{name: "a backup during a prune, and one of another repository", workers: 2, prune: "0 1 * * *", check: never, long: "maintenance app",
+			services: map[string]map[string]string{"app": labels("0 2 * * *", "ballast.stop", "true"), "web": labels("30 1 * * *")},
+			want:     map[string][]float64{"maintenance app": {1}, "backup app": {4}, "backup web": {1.5}},
+			waits:    []string{"app", "the scheduled prune"}},
+		{name: "a backup during a check", workers: 2, prune: never, check: "0 1 * * *", long: "maintenance app",
+			services: map[string]map[string]string{"app": labels("0 2 * * *")},
+			want:     map[string][]float64{"maintenance app": {1}, "backup app": {4}},
+			waits:    []string{"app", "the scheduled integrity check"}},
+		{name: "a backup during a verify", workers: 2, prune: never, check: never, long: "verify app",
+			services: map[string]map[string]string{"app": labels("0 2 * * *", "ballast.verify.probe", "true", "ballast.verify.timeout", "4h", "ballast.verify.schedule", "0 1 * * *")},
+			want:     map[string][]float64{"verify app": {1}, "backup app": {4}},
+			waits:    []string{"app", "the scheduled verify of app"}},
+		{name: "a prune, a check and a verify during a backup", workers: 5, prune: "0 2 * * *", check: "0 2 * * *", long: "backup app",
+			services: map[string]map[string]string{"app": labels("0 1 * * *", "ballast.verify.probe", "true", "ballast.verify.timeout", "4h", "ballast.verify.schedule", "0 2 * * *")},
+			want:     map[string][]float64{"backup app": {1}, "maintenance app": {4, 4}, "verify app": {4}},
+			waits:    []string{"ballast:prune", "the scheduled backup of app"}},
+		{name: "two spellings of one repository", workers: 2, prune: "0 9 * * *", check: never,
+			services: map[string]map[string]string{"one": labels("0 1 * * *", "ballast.repo.path", "shared"), "two": labels("0 1 * * *", "ballast.repo.path", "/./shared")},
+			want:     map[string][]float64{"backup shared": {1, 2}, "maintenance shared": {9}}},
+		{name: "all at one moment with one worker", workers: 1, prune: "0 1 * * *", check: "0 1 * * *",
+			services: map[string]map[string]string{"app": labels("0 1 * * *", "ballast.stop", "true", "ballast.repo.path", "app"), "web": labels("0 1 * * *", "ballast.repo.path", "app")},
+			want:     map[string][]float64{"backup app": {1, 2, 3, 4}, "maintenance app": {}}},
+		{name: "all at one moment with five workers", workers: 5, prune: "0 1 * * *", check: "0 1 * * *",
+			services: map[string]map[string]string{"app": labels("0 1 * * *", "ballast.stop", "true", "ballast.repo.path", "app"), "web": labels("0 1 * * *", "ballast.repo.path", "app")},
+			want:     map[string][]float64{"backup app": {1, 2, 3, 4}, "maintenance app": {}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			var logs syncBuffer
+			synctest.Test(t, func(t *testing.T) {
+				cfg := volumeConfig(stateDir, never)
+				cfg.PruneSchedule, cfg.CheckSchedule, cfg.Concurrency = tc.prune, tc.check, tc.workers
+				var containers []runtime.Container
+				for name, l := range tc.services {
+					containers = append(containers, volumeContainer(name, l))
+				}
+				work := &spans{start: time.Now(), took: func(what, repo string) time.Duration {
+					switch tc.long {
+					case "":
+						return time.Hour
+					case what + " " + repo:
+						return 3 * time.Hour
+					}
+					return 0
+				}}
+				rt := newScriptedRuntime(containers...)
+				stop := startDeps(Deps{Runtime: rt, Engine: work.engine(), Notifier: notifier,
+					Logger: slog.New(slog.NewTextHandler(&logs, nil)), Config: cfg})
+				if strings.HasPrefix(tc.name, "a backup during a prune") {
+					time.Sleep(3 * time.Hour)
+					if stops, _ := rt.stopsAndStarts(); stops != 0 {
+						t.Error("the container is down while its backup waits")
+					}
+				}
+				time.Sleep(23*time.Hour - time.Since(work.start))
+				if err := stop(); err != nil {
+					t.Error(err)
+				}
+				if strings.HasPrefix(tc.name, "all at one moment") { // in any order, so what counts is that each one ran
+					for i := range work.all {
+						if work.all[i].what = "backup"; work.all[i].repo != "app" {
+							t.Errorf("%+v is at another repository", work.all[i])
+						}
+					}
+					delete(tc.want, "maintenance app")
+				}
+				work.check(t, tc.want)
+				checkAlerts(t, sent)
+				for _, n := range sent.notifications() {
+					if n.Level == courier.LevelError {
+						t.Errorf("%s: %s", n.Title, n.Body)
+					}
+				}
+			})
+			if tc.waits != nil && !strings.Contains(logs.String(), fmt.Sprintf(`a job waits for its turn at a repository" job=%s for=%q`, tc.waits[0], tc.waits[1])) {
+				t.Errorf("the log does not say that %s waits for %s:\n%s", tc.waits[0], tc.waits[1], logs.String())
+			}
+			if tc.workers == 1 && strings.Contains(logs.String(), "waits for its turn") {
+				t.Errorf("a job waited with one worker:\n%s", logs.String())
+			}
+		})
+	}
+}
+
+// However the work at a repository ends, the next job gets its turn, and nothing is
+// kept about a repository at which no job is.
+func TestTurns_NothingIsLeftBehind(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := seedReg(&discovery.BackupSpec{Service: "one", Destination: "local", RepoPath: "shared"},
+			&discovery.BackupSpec{Service: "two", Destination: "local", RepoPath: "shared/"},
+			&discovery.BackupSpec{Service: "web", Destination: "local", RepoPath: "web"})
+		deps := orchestrator.Deps{Config: baseConfig("")}
+		empty := func(after string) {
+			t.Helper()
+			if len(reg.turns.busy)+len(reg.turns.jobs)+len(reg.saving) > 0 {
+				t.Errorf("%s: left are %q, %q and %v", after, reg.turns.busy, reg.turns.jobs, reg.saving)
+			}
+		}
+		for name, tc := range map[string]struct {
+			do    func() error
+			times int
+		}{
+			"a prune":               {func() error { return nil }, 2},
+			"a prune that fails":    {func() error { return errors.New("no space left on device") }, 2},
+			"a prune that panics":   {func() error { panic("out of range") }, 1},
+			"a prune that is ended": {func() error { goruntime.Goexit(); return nil }, 1},
+		} {
+			times, done := 0, make(chan struct{})
+			go func() {
+				defer close(done)
+				defer func() { _ = recover() }()
+				defer reg.before(pruneJob, everyRepo, discardLog(), nil)(t.Context())()
+				runMaintenance(t.Context(), "prune", reg, deps, discardLog(), nil, func(context.Context, engine.Repo) error { times++; return tc.do() })
+			}()
+			<-done
+			if times != tc.times {
+				t.Errorf("%s: at %d repositories, want %d", name, times, tc.times)
+			}
+			empty(name)
+		}
+
+		// Many jobs at three repositories. The race detector sees two at one.
+		n := make([]int, 3)
+		var all sync.WaitGroup
+		for i := range 300 {
+			all.Go(func() {
+				reg.turns.alone(t.Context(), fmt.Sprint(i), fmt.Sprint(i%3), discardLog(), nil, func() {
+					n[i%3]++
+					time.Sleep(time.Second)
+				})
+			})
+		}
+		all.Wait()
+		if !slices.Equal(n, []int{100, 100, 100}) {
+			t.Errorf("%v pieces of work were done, want 100 at each repository", n)
+		}
+		empty("many jobs")
+
+		// A wait that a stop ends does no work and leaves the turn with its holder.
+		ctx, stop := context.WithCancel(t.Context())
+		all.Go(func() {
+			reg.turns.alone(t.Context(), "one", "shared", discardLog(), nil, func() { time.Sleep(time.Hour) })
+		})
+		synctest.Wait()
+		all.Go(func() {
+			reg.turns.alone(ctx, "two", "shared", discardLog(), nil, func() { t.Error("work was done after the stop") })
+		})
+		synctest.Wait()
+		stop()
+		synctest.Wait()
+		if with := reg.turns.worker("shared"); with != inSentence("one") {
+			t.Errorf("the turn is with %q, want one", with)
+		}
+		all.Wait()
+		reg.turns.alone(ctx, "two", "shared", discardLog(), nil, func() { t.Error("work was done after the stop, with the turn free") })
+		empty("a stop")
+	})
+}
+
+// What can happen to a container while its backup waits for a prune that takes 30
+// hours. Its service is saved once when the prune ends, and from the container that
+// is there then. One that is made anew in another repository does not wait. A
+// container that is gone cannot be stopped, so with ballast.stop its backup fails.
+func TestRun_ChangesWhileTheBackupWaits(t *testing.T) {
+	for _, stop := range []string{"false", "true"} {
+		next := func(repo string) runtime.Container {
+			return volumeContainer("next", map[string]string{"ballast.enable": "true", "ballast.name": "app", "ballast.repo.path": repo, "ballast.stop": stop})
+		}
+		for _, tc := range []struct {
+			name  string
+			drive func(rt *scriptedRuntime)
+			gone  bool    // the container that the waiting backup is of
+			other float64 // when a backup to the other repository began
+			reads string
+		}{
+			{"nothing", func(*scriptedRuntime) {}, false, 0, "app"},
+			{"it is gone", func(rt *scriptedRuntime) { rt.remove("c-app") }, true, 0, "app"},
+			{"it is made anew", func(rt *scriptedRuntime) { rt.remove("c-app"); rt.start(next("app")) }, false, 0, "next"},
+			{"another one takes its name", func(rt *scriptedRuntime) { rt.start(next("app")); after(time.Minute); rt.die("c-app") }, false, 0, "next"},
+			{"it is made anew in another repository", func(rt *scriptedRuntime) { rt.remove("c-app"); rt.start(next("other")) }, true, 26, "app"},
+		} {
+			t.Run(tc.name+", ballast.stop "+stop, func(t *testing.T) {
+				stateDir := t.TempDir()
+				notifier, sent := captureNotifier(t)
+				synctest.Test(t, func(t *testing.T) {
+					cfg := volumeConfig(stateDir, "0 2 * * *")
+					cfg.PruneSchedule, cfg.CheckSchedule, cfg.Concurrency = "0 1 1 * *", "@every 900h", 4
+					work := &spans{start: time.Now(), took: func(what, _ string) time.Duration {
+						if what == "maintenance" {
+							return 30 * time.Hour
+						}
+						return 0
+					}}
+					rt := newScriptedRuntime(volumeContainer("app", map[string]string{"ballast.enable": "true", "ballast.stop": stop}))
+					eng := work.engine()
+					halt := startDeps(Deps{Runtime: rt, Engine: eng, Notifier: notifier, Logger: discardLog(), Config: cfg})
+					after(3 * time.Hour)
+					tc.drive(rt)
+					after(45*time.Hour - time.Since(work.start))
+					if err := halt(); err != nil {
+						t.Error(err)
+					}
+					want, fails := map[string][]float64{"maintenance app": {1}, "backup app": {31}}, tc.gone && stop == "true"
+					if fails {
+						delete(want, "backup app")
+					}
+					if tc.other != 0 {
+						want["backup other"] = []float64{tc.other}
+					}
+					work.check(t, want)
+					if got, want := eng.read("app"), "/var/lib/docker/volumes/"+tc.reads+"-data/_data"; !fails && !slices.Equal(got, []string{want}) {
+						t.Errorf("the backup read %v, want %s", got, want)
+					}
+					failed := slices.ContainsFunc(sent.notifications(), func(n courier.Notification) bool { return n.Title == "Backup FAILED: app" })
+					if failed != fails {
+						t.Errorf("a failed backup is told of: %v, want %v: %+v", failed, fails, sent.notifications())
+					}
+				})
+			})
+		}
+	}
+}
+
+// A stop of the daemon ends the wait of a backup for a prune, and of a prune for a
+// backup. What waited does not start any more.
+func TestRun_StopEndsAWaitForARepository(t *testing.T) {
+	for _, first := range []string{"maintenance", "backup"} {
+		t.Run(first, func(t *testing.T) {
+			stateDir := t.TempDir()
+			notifier, sent := captureNotifier(t)
+			synctest.Test(t, func(t *testing.T) {
+				cfg := volumeConfig(stateDir, "0 2 * * *")
+				cfg.PruneSchedule, cfg.CheckSchedule, cfg.Concurrency = "0 1 * * *", "@every 900h", 2
+				if first == "backup" {
+					cfg.Schedule, cfg.PruneSchedule = cfg.PruneSchedule, cfg.Schedule
+				}
+				work := &spans{start: time.Now(), took: func(string, string) time.Duration { return 3 * time.Hour }}
+				stop := startDeps(Deps{Runtime: newScriptedRuntime(volumeContainer("app", optedIn)), Engine: work.engine(),
+					Notifier: notifier, Logger: discardLog(), Config: cfg})
+				after(3 * time.Hour)
+				if err := stop(); err != nil {
+					t.Error(err)
+				}
+				work.check(t, map[string][]float64{first + " app": {1}})
 				checkAlerts(t, sent)
 			})
 		})
