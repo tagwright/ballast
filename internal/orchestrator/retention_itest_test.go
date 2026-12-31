@@ -1086,6 +1086,96 @@ func (r *realRepo) verifyVolumes(host string) (*record.Verify, map[string]string
 	return v, files
 }
 
+// wantManifests compares the host's manifests with those wanted, each named by the
+// snapshot its run record has.
+func (r *realRepo) wantManifests(host, when string, want ...string) {
+	r.t.Helper()
+	files, err := os.ReadDir(r.path("own/" + host + "/manifests/app"))
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	var got []string
+	for _, f := range files {
+		run, err := record.Read(r.path("own/"+host), "app", strings.TrimSuffix(f.Name(), ".json"))
+		if err != nil {
+			r.t.Fatal(err)
+		}
+		got = append(got, *run.SnapshotID)
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		r.t.Errorf("%s: the manifests are of the snapshots\n%s\nwant\n%s", when, strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// A month of nights with a policy of seven days. After each one there is a manifest
+// for every snapshot that is left, and no other, and the restore test finds the one
+// it needs.
+func TestRealResticManifestsGoWithTheirSnapshot(t *testing.T) {
+	r := newRealRepo(t)
+	r.labels = map[string]string{"ballast.retention.daily": "7"}
+	for n := 1; n <= 30; n++ {
+		r.file("srv/app/f", fmt.Sprint("night ", n))
+		if rec, err := r.backupAt("a", night(n, 3*time.Hour)); ended(rec, err) != "f" {
+			t.Fatalf("night %d: %v", n, err)
+		}
+		snaps := r.snapshots()
+		if len(snaps) != min(n, 7) {
+			t.Fatalf("night %d: %d snapshots, want %d", n, len(snaps), min(n, 7))
+		}
+		ids := make([]string, len(snaps))
+		for i, s := range snaps {
+			ids[i] = s.ID
+		}
+		r.wantManifests("a", fmt.Sprint("night ", n), ids...)
+	}
+	if v := r.verify("a", ""); verdict(v) != "pass" {
+		t.Errorf("the restore test says %s, want pass", verdict(v))
+	}
+	if runs, unread := record.RunsOf(r.path("own/a"), "app", "h_aaaaaaaa"); len(runs) != 30 || unread != 0 {
+		t.Errorf("%d run records and %d unreadable, want 30 and 0", len(runs), unread)
+	}
+}
+
+// "restic tag" and "restic rewrite" give a snapshot a new id. It is still the one its
+// run saved, so its manifest stays until the snapshot goes.
+func TestRealResticManifestOfARewrittenSnapshot(t *testing.T) {
+	r := newRealRepo(t)
+	r.labels = map[string]string{"ballast.retention.last": "1", "ballast.retention.keep-tags": "keep"}
+	r.file("srv/app/g", "second")
+	newest := func() string { snaps := r.snapshots(); return snaps[len(snaps)-1].ID }
+	run := func() string {
+		id := *r.passes("a", true, nil).SnapshotID
+		time.Sleep(time.Second) // a record has whole seconds, and the next run is not in the same one
+		return id
+	}
+
+	tagged := run()
+	r.restic("tag", "--add", "keep", tagged)
+	tagID := newest()
+	taggedTwice := run()
+	r.restic("tag", "--add", "keep", taggedTwice)
+	r.restic("tag", "--add", "more", newest())
+	rewritten := run()
+	r.restic("tag", "--add", "keep", rewritten)
+	r.restic("rewrite", "--forget", "--exclude", "g", newest())
+	plain := run()
+	last := run()
+	for _, s := range r.snapshots() {
+		if slices.Contains([]string{tagged, taggedTwice, rewritten, plain}, s.ID) {
+			t.Fatalf("snapshot %s still has the id its run gave it, or was kept", s.ID)
+		}
+	}
+	r.wantSnapshots(4, "after five runs")
+	r.wantManifests("a", "after five runs", tagged, taggedTwice, rewritten, last)
+
+	r.restic("tag", "--remove", "keep", tagID)
+	latest := run()
+	r.wantSnapshots(3, "after six runs")
+	r.wantManifests("a", "after six runs", taggedTwice, rewritten, latest)
+}
+
 // verdict is the result of a verify and its reason code, if there is one.
 func verdict(v *record.Verify) string {
 	if v.ReasonCode == nil {

@@ -16,10 +16,12 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1863,4 +1865,411 @@ func TestNoHostIdentity(t *testing.T) {
 			t.Errorf("the snapshot has the tag %q", tag)
 		}
 	}
+}
+
+// manifestWorld is a host whose service has backed up before, and a neighbour that
+// shares its repository and state folder. Of the runs of the service, "gone" saved a
+// snapshot that was deleted a while ago, "old" one that the next run deletes, and
+// "kept" one that the policy keeps.
+type manifestWorld struct {
+	*testing.T
+	spec *discovery.BackupSpec
+	d    Deps
+	eng  *repoEngine
+	logs bytes.Buffer
+	runs map[string][2]string // the service and the id of a run, by the name of the run
+}
+
+// ran is when the run i nights before the next one began.
+func ran(i int) time.Time { return time.Date(2026, 1, 1, 3, 0, 0, 0, time.UTC).AddDate(0, 0, -i) }
+
+func newManifestWorld(t *testing.T, service string) *manifestWorld {
+	t.Helper()
+	w := &manifestWorld{T: t, eng: &repoEngine{last: 2, deletes: true, step: time.Second}, runs: map[string][2]string{}}
+	w.spec, w.d = labeledRun(t, w.eng, map[string]string{"ballast.name": service})
+	w.d.StateDir, w.d.Logger = t.TempDir(), slog.New(slog.NewTextHandler(&w.logs, nil))
+	w.ran("gone", 9, strings.Repeat("f", 64))
+	w.ran("old", 2, w.saved(2, w.d.HostID, "fs", nil))
+	w.ran("kept", 1, w.saved(1, w.d.HostID, "fs", nil))
+	for _, neighbour := range []string{service + "2", service + "*", service[:len(service)-1]} {
+		w.ran("of "+neighbour, 9, strings.Repeat("f", 64), func(run *record.Run) { run.Service, run.RepoID = neighbour, w.spec.Destination+":"+neighbour })
+	}
+	w.eng.next = ran(0)
+	return w
+}
+
+// saved puts a snapshot of the service into the repository. One with paths of its own
+// is alone in its series, so the policy keeps it.
+func (w *manifestWorld) saved(night int, hostID, kind string, paths []string) string {
+	w.eng.next = ran(night).Add(time.Second)
+	if paths == nil {
+		paths = w.spec.Paths
+	}
+	tags := []string{"ballast", "service=" + w.spec.Service, kind}
+	if hostID != "" {
+		tags = append(tags, "host_id="+hostID)
+	}
+	return w.eng.add(w.spec.Service, tags, paths)
+}
+
+// ran leaves the manifest and the record of a run that saved the snapshot id.
+func (w *manifestWorld) ran(name string, night int, id string, edit ...func(*record.Run)) {
+	w.Helper()
+	recorded(w.T, w.d.StateDir, w.d.HostID, id, ran(night), append([]func(*record.Run){func(run *record.Run) {
+		run.Service, run.RepoID, run.BallastVersion = w.spec.Service, w.spec.Destination+":"+w.spec.Service, "00.08.00"
+		run.Manifest = &record.Manifest{Entries: 1, Bytes: 1, Digest: "sha256:0"}
+	}}, append(edit, func(run *record.Run) {
+		if run.Manifest != nil && run.Manifest.Location == "" {
+			run.Manifest.Location = filepath.Join(w.d.StateDir, "manifests", run.Service, run.RunID+".json")
+		}
+		w.runs[name] = [2]string{run.Service, run.RunID}
+	})...)...)
+	w.file(w.manifest(name), "{}")
+}
+
+func (w *manifestWorld) manifest(name string) string {
+	return filepath.Join(w.d.StateDir, "manifests", w.runs[name][0], w.runs[name][1]+".json")
+}
+
+func (w *manifestWorld) record(name string) string {
+	return filepath.Join(w.d.StateDir, "runs", w.runs[name][0], w.runs[name][1]+".json")
+}
+
+func (w *manifestWorld) file(path, text string) {
+	w.Helper()
+	if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), os.WriteFile(path, []byte(text), 0o644)); err != nil {
+		w.Fatal(err)
+	}
+}
+
+// left names the runs of the service whose manifest is there, and fails the test
+// when one of a neighbour or a run record is gone.
+func (w *manifestWorld) left() []string {
+	w.Helper()
+	left := []string{}
+	for name, run := range w.runs {
+		_, err := os.Lstat(w.manifest(name))
+		switch neighbour := run[0] != w.spec.Service; {
+		case neighbour && err != nil:
+			w.Errorf("the manifest of the neighbour %q: %v", name, err)
+		case !neighbour && err == nil:
+			left = append(left, name)
+		}
+		if _, err := os.Stat(w.record(name)); err != nil && name != "x" {
+			w.Errorf("the record of %q: %v", name, err)
+		}
+	}
+	slices.Sort(left)
+	return left
+}
+
+// A run deletes the manifests of the snapshots it deletes, and of those that were
+// deleted before, and no others. x is one more run, whose snapshot is not in the
+// repository unless the case puts it there. Its manifest stays when there is any
+// doubt about that.
+func TestManifestsGoWithTheirSnapshot(t *testing.T) {
+	gone := strings.Repeat("e", 64)
+	edited := func(edit func(*record.Run)) func(w *manifestWorld) {
+		return func(w *manifestWorld) { w.ran("x", 5, gone, edit) }
+	}
+	// beside is x with a snapshot of its own time that has another id.
+	beside := func(hostID, kind string, edit func(s *engine.Snapshot)) func(w *manifestWorld) {
+		return func(w *manifestWorld) {
+			w.saved(5, hostID, kind, []string{"/x"})
+			edit(&w.eng.snaps[len(w.eng.snaps)-1])
+			w.ran("x", 5, gone)
+		}
+	}
+	const host, other = "h_0123456789ab", "h_ba9876543210"
+	as := func(*engine.Snapshot) {}
+	for _, tc := range []struct {
+		name string
+		x    func(w *manifestWorld)
+		kept bool
+	}{
+		{name: "nothing special about it", x: edited(func(*record.Run) {})},
+		{name: "a run that failed after its files were saved", x: edited(func(run *record.Run) { run.Exit = 1 })},
+		{name: "a destination of a kind nobody knew", x: edited(func(run *record.Run) { run.RepoProperties.Backend = nil })},
+		{name: "a state folder that lay elsewhere", x: edited(func(run *record.Run) { run.Manifest.Location = "/old/state/manifests/app/" + run.RunID + ".json" })},
+
+		// The rule for the repository.
+		{name: "another destination", kept: true, x: edited(func(run *record.Run) { run.RepoID = "offsite:" + run.Service })},
+		{name: "another path", kept: true, x: edited(func(run *record.Run) { run.RepoID += "-2" })},
+		{name: "no repository", kept: true, x: edited(func(run *record.Run) { run.RepoID = "" })},
+		{name: "a destination that became another kind of server", kept: true, x: edited(func(run *record.Run) { s3 := "s3"; run.RepoProperties.Backend = &s3 })},
+
+		// A record that does not say enough.
+		{name: "no record", kept: true, x: func(w *manifestWorld) { w.ran("x", 5, gone); _ = os.Remove(w.record("x")) }},
+		{name: "a record that is cut short", kept: true, x: func(w *manifestWorld) {
+			w.ran("x", 5, gone)
+			b, err := os.ReadFile(w.record("x"))
+			if err != nil {
+				w.Fatal(err)
+			}
+			w.file(w.record("x"), string(b[:len(b)-2]))
+		}},
+		{name: "an empty record", kept: true, x: func(w *manifestWorld) { w.ran("x", 5, gone); w.file(w.record("x"), "") }},
+		{name: "a record of nothing", kept: true, x: func(w *manifestWorld) { w.ran("x", 5, gone); w.file(w.record("x"), "{}") }},
+		{name: "a folder for a record", kept: true, x: func(w *manifestWorld) {
+			w.ran("x", 5, gone)
+			if err := errors.Join(os.Remove(w.record("x")), os.Mkdir(w.record("x"), 0o755)); err != nil {
+				w.Fatal(err)
+			}
+		}},
+		{name: "a record of another run", kept: true, x: func(w *manifestWorld) {
+			w.ran("x", 5, gone)
+			b, err := os.ReadFile(w.record("gone"))
+			if err != nil {
+				w.Fatal(err)
+			}
+			w.file(w.record("x"), string(b))
+		}},
+		{name: "a record without a manifest", kept: true, x: edited(func(run *record.Run) { run.Manifest = nil })},
+		{name: "a record of another manifest", kept: true, x: edited(func(run *record.Run) { run.Manifest.Location = "../../../etc/passwd" })},
+		{name: "a record without a snapshot", kept: true, x: edited(func(run *record.Run) { run.SnapshotID = nil })},
+		{name: "a record with an empty snapshot", kept: true, x: edited(func(run *record.Run) { empty := ""; run.SnapshotID = &empty })},
+		{name: "a record without a time", kept: true, x: edited(func(run *record.Run) { run.FinishedAt = "" })},
+		{name: "a record of another host", kept: true, x: edited(func(run *record.Run) { run.HostID = other })},
+
+		// The snapshot is there under another id, or only seems to be.
+		{name: "the short form of an id", kept: true, x: func(w *manifestWorld) {
+			w.saved(5, host, "fs", []string{"/x"})
+			w.eng.snaps[len(w.eng.snaps)-1].ID, w.eng.snaps[len(w.eng.snaps)-1].Time = strings.Repeat("c", 64), ran(4)
+			w.ran("x", 5, "cccccccc")
+		}},
+		{name: "a snapshot that got a tag, and a new id with it", kept: true, x: beside(host, "fs", as)},
+		{name: "a snapshot that lost its tags", kept: true, x: beside(host, "fs", func(s *engine.Snapshot) { s.Tags = nil })},
+		{name: "a dump of the run is left", x: beside(host, "stream=db", as)},
+		{name: "a snapshot another host saved at the same time", x: beside(other, "fs", as)},
+		{name: "a snapshot of another service from the same time", x: beside(host, "fs", func(s *engine.Snapshot) { s.Host = "other" })},
+		{name: "a snapshot from the night before", x: beside(host, "fs", func(s *engine.Snapshot) { s.Time = ran(6) })},
+		{name: "a snapshot from the night after", x: beside(host, "fs", func(s *engine.Snapshot) { s.Time = ran(4) })},
+
+		// What is not a manifest.
+		{name: "a link", kept: true, x: func(w *manifestWorld) {
+			w.ran("x", 5, gone)
+			file := w.manifest("x")
+			if err := errors.Join(os.Remove(file), os.Symlink(w.record("x"), file)); err != nil {
+				w.Fatal(err)
+			}
+		}},
+		{name: "an empty folder", kept: true, x: func(w *manifestWorld) {
+			w.ran("x", 5, gone)
+			file := w.manifest("x")
+			if err := errors.Join(os.Remove(file), os.Mkdir(file, 0o755)); err != nil {
+				w.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newManifestWorld(t, "app")
+			tc.x(w)
+			w.eng.next = ran(0)
+			if err := RunBackup(context.Background(), w.spec, w.d); err != nil {
+				t.Fatalf("RunBackup: %v\n%s", err, w.logs.String())
+			}
+			want := []string{"kept"}
+			if tc.kept {
+				want = append(want, "x")
+			}
+			if got := w.left(); !slices.Equal(got, want) {
+				t.Errorf("manifests left of %v, want %v\n%s", got, want, w.logs.String())
+			}
+		})
+	}
+}
+
+// lossyEngine fails to delete, or answers with a list of nothing.
+type lossyEngine struct {
+	*repoEngine
+	deleteErr error
+	forgets   bool
+}
+
+func (e lossyEngine) PlanForget(ctx context.Context, repo engine.Repo, p engine.RetentionPolicy) (engine.ForgetPlan, error) {
+	plan, err := e.repoEngine.PlanForget(ctx, repo, p)
+	if e.forgets {
+		plan = engine.ForgetPlan{}
+	}
+	return plan, err
+}
+
+func (e lossyEngine) DeleteSnapshots(ctx context.Context, repo engine.Repo, ids ...string) error {
+	if e.deleteErr != nil {
+		return e.deleteErr
+	}
+	return e.repoEngine.DeleteSnapshots(ctx, repo, ids...)
+}
+
+// A run that did not delete snapshots by a list it can trust deletes no manifest,
+// and the next good run catches up.
+func TestManifestsStayWithoutAListToGoBy(t *testing.T) {
+	everything := []string{"gone", "kept", "old"}
+	for _, tc := range []struct {
+		name  string
+		set   func(w *manifestWorld)
+		fails bool
+		want  []string
+	}{
+		{name: "a good run", set: func(*manifestWorld) {}, want: []string{"kept"}},
+		{name: "retention is held", set: func(w *manifestWorld) { w.spec.RetentionHeld = []string{"A label is wrong."} }, want: everything},
+		{name: "no list", set: func(w *manifestWorld) { w.eng.planErr = errors.New("no answer") }, fails: true, want: everything},
+		{name: "an empty list", set: func(w *manifestWorld) { w.d.Engine = lossyEngine{repoEngine: w.eng, forgets: true} }, fails: true, want: everything},
+		{name: "a list without the new snapshot", set: func(w *manifestWorld) { w.eng.hide = fmt.Sprintf("%064x", w.eng.made+1) }, fails: true, want: everything},
+		{name: "a forget that fails", set: func(w *manifestWorld) {
+			w.d.Engine = lossyEngine{repoEngine: w.eng, deleteErr: errors.New("locked")}
+		}, fails: true, want: everything},
+		{name: "a backup that fails", set: func(w *manifestWorld) {
+			w.spec.Streams = []discovery.StreamSpec{{ID: "db", Filename: "db", Command: "dump"}}
+			w.d.Runtime.(*runtimetest.Runtime).ExecResults = []runtimetest.ExecResult{{Match: "dump", Exit: 1}}
+		}, fails: true, want: everything},
+		{name: "a retention that cannot be read", set: func(w *manifestWorld) { w.d.Config.Retention = "daily=x" }, fails: true, want: everything},
+		{name: "no identity", set: func(w *manifestWorld) { w.d.HostID = "" }, want: everything},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newManifestWorld(t, "app")
+			good, cfg := *w.spec, *w.d.Config
+			d := w.d
+			tc.set(w)
+			err := RunBackup(context.Background(), w.spec, w.d)
+			if (err != nil) != tc.fails {
+				t.Fatalf("RunBackup = %v, want a failure: %v", err, tc.fails)
+			}
+			if got := w.left(); !slices.Equal(got, tc.want) {
+				t.Errorf("manifests left of %v, want %v\n%s", got, tc.want, w.logs.String())
+			}
+
+			w.eng.planErr, w.eng.hide, w.eng.last = nil, "", len(w.eng.snaps)+1 // it deletes no snapshot
+			w.eng.next, d.Config = ran(-1), &cfg
+			if err := RunBackup(context.Background(), &good, d); err != nil {
+				t.Fatal(err)
+			}
+			if got := w.left(); slices.Contains(got, "gone") || !slices.Contains(got, "kept") {
+				t.Errorf("manifests left of %v after the next good run, want no gone and kept\n%s", got, w.logs.String())
+			}
+		})
+	}
+}
+
+// Another ballast on the same state folder saves a snapshot after this run had its
+// list. The list does not have it, and its manifest stays all the same. So does the
+// one of a run that is not over and has no record yet.
+func TestManifestOfARunInTheMiddleStays(t *testing.T) {
+	w := newManifestWorld(t, "app")
+	w.eng.planned = func() {
+		w.eng.planned = nil
+		w.ran("x", -1, w.saved(-1, w.d.HostID, "fs", nil))
+	}
+	w.file(filepath.Join(w.d.StateDir, "manifests", "app", "01UNDERWAY.json"), "{}")
+	if err := RunBackup(context.Background(), w.spec, w.d); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := w.left(), []string{"kept", "x"}; !slices.Equal(got, want) {
+		t.Errorf("manifests left of %v, want %v", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(w.d.StateDir, "manifests", "app", "01UNDERWAY.json")); err != nil {
+		t.Errorf("the manifest of a run that is not over: %v", err)
+	}
+}
+
+// The name of a service is a name and no pattern.
+func TestManifestsOfAnOddlyNamedService(t *testing.T) {
+	for _, service := range []string{"we*rd é [a-z]?", "-rf", "..ab", "x.json"} {
+		w := newManifestWorld(t, service)
+		if err := RunBackup(context.Background(), w.spec, w.d); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := w.left(), []string{"kept"}; !slices.Equal(got, want) {
+			t.Errorf("%s: manifests left of %v, want %v\n%s", service, got, want, w.logs.String())
+		}
+	}
+}
+
+// A state folder that cannot be written to costs a line in the log and not the run.
+// It is one line, however many manifests there are.
+func TestManifestsThatCannotBeDeleted(t *testing.T) {
+	w := newManifestWorld(t, "app")
+	dir := filepath.Join(w.d.StateDir, "manifests", "app")
+	if err := errors.Join(os.Chmod(filepath.Dir(w.d.StateDir), 0o755), os.Chmod(dir, 0o555)); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(dir, 0o755) }()
+	asNobody(t)
+	if err := RunBackup(context.Background(), w.spec, w.d); err != nil {
+		t.Errorf("RunBackup = %v, want a good run", err)
+	}
+	if got, want := w.left(), []string{"gone", "kept", "old"}; !slices.Equal(got, want) {
+		t.Errorf("manifests left of %v, want %v", got, want)
+	}
+	if got := strings.Count(w.logs.String(), "level=WARN msg=\"orchestrator: manifests of deleted snapshots could not be deleted\" service=app manifests=2"); got != 1 {
+		t.Errorf("%d warnings, want 1:\n%s", got, w.logs.String())
+	}
+}
+
+// A ballast that is stopped while it deletes leaves the rest to the next run.
+func TestManifestsAfterAStopInTheMiddle(t *testing.T) {
+	w := newManifestWorld(t, "app")
+	ctx, stop := context.WithCancel(context.Background())
+	w.d.Engine = stoppingEngine{w.eng, stop}
+	if err := RunBackup(ctx, w.spec, w.d); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := w.left(), []string{"gone", "kept", "old"}; !slices.Equal(got, want) {
+		t.Errorf("manifests left of %v, want %v", got, want)
+	}
+	w.d.Engine, w.eng.last = w.eng, 3
+	if err := RunBackup(context.Background(), w.spec, w.d); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := w.left(), []string{"kept"}; !slices.Equal(got, want) {
+		t.Errorf("manifests left of %v after the next run, want %v", got, want)
+	}
+}
+
+// stoppingEngine is ballast being told to stop as soon as the snapshots are deleted.
+type stoppingEngine struct {
+	*repoEngine
+	stop func()
+}
+
+func (e stoppingEngine) DeleteSnapshots(ctx context.Context, repo engine.Repo, ids ...string) error {
+	defer e.stop()
+	return e.repoEngine.DeleteSnapshots(ctx, repo, ids...)
+}
+
+// The first run after the update has the manifests of years to go through.
+func TestManifestsOfTenThousandRuns(t *testing.T) {
+	w := newManifestWorld(t, "app")
+	const nights = 10_000
+	for i := range nights {
+		w.ran("gone", 10+i, strings.Repeat("d", 64))
+	}
+	var before, after goruntime.MemStats
+	goruntime.ReadMemStats(&before)
+	start := time.Now()
+	if err := RunBackup(context.Background(), w.spec, w.d); err != nil {
+		t.Fatal(err)
+	}
+	took := time.Since(start)
+	goruntime.ReadMemStats(&after)
+	t.Logf("%d manifests in %v, %d MiB allocated in all", nights, took, (after.TotalAlloc-before.TotalAlloc)>>20)
+	files, err := os.ReadDir(filepath.Join(w.d.StateDir, "manifests", "app"))
+	if err != nil || len(files) != 1 || took > time.Minute {
+		t.Errorf("%d manifests left after %v, %v, want 1 within a minute", len(files), took, err)
+	}
+}
+
+// asNobody has the rest of the test meet file permissions as any user does. Root,
+// which the tests run as in a container, does not. Only the thread of this test is
+// changed.
+func asNobody(t *testing.T) {
+	t.Helper()
+	if os.Getuid() != 0 {
+		return
+	}
+	goruntime.LockOSThread() // and never unlocked, so that no other test gets the thread
+	if err := syscall.Setfsuid(65534); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = syscall.Setfsuid(0) })
 }

@@ -190,7 +190,7 @@ func recordManifest(ctx context.Context, spec *discovery.BackupSpec, repo engine
 		return
 	}
 
-	location := filepath.Join(d.StateDir, "manifests", spec.Service, out.runID+".json")
+	location := filepath.Join(d.manifestDir(spec.Service), out.runID+".json")
 	h, err := manifest.Build(ctx, manifest.Backup{
 		Roots:         spec.Paths,
 		Links:         spec.Links,

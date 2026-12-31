@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/hostid"
 	"github.com/tagwright/ballast/internal/record"
+	"github.com/tagwright/ballast/internal/safename"
 )
 
 // defaultRetentionSpec is the sane global default applied when a service's
@@ -90,6 +93,7 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 	if err != nil {
 		return fmt.Errorf("parse retention: %w", err)
 	}
+	manifests := manifestRuns(d, spec.Service, log) // before the snapshots are listed, see deleteManifests
 	plan, err := d.Engine.PlanForget(ctx, repo, policy)
 	if err != nil {
 		return fmt.Errorf("no old snapshots deleted, because ballast could not find out which ones the retention policy keeps: %w", err)
@@ -168,7 +172,100 @@ func applyRetention(ctx context.Context, spec *discovery.BackupSpec, repo engine
 	if err != nil {
 		return fmt.Errorf("forget: %w", err)
 	}
+	left := slices.DeleteFunc(listed, func(s engine.Snapshot) bool { return slices.Contains(ids, s.ID) })
+	deleteManifests(ctx, spec, d, log, manifests, left)
 	return nil
+}
+
+// manifestDir is the folder of the backup-time manifests of service. Each has the id
+// of its run for a name.
+func (d Deps) manifestDir(service string) string {
+	return filepath.Join(d.StateDir, "manifests", service)
+}
+
+// manifestRuns lists the runs of service that have a manifest. What is not a plain
+// file is none of ballast's.
+func manifestRuns(d Deps, service string, log *slog.Logger) (runIDs []string) {
+	if d.StateDir == "" || safename.Name(service) != nil {
+		return nil
+	}
+	files, err := os.ReadDir(d.manifestDir(service))
+	if err != nil && !os.IsNotExist(err) {
+		log.Warn("orchestrator: the folder of the manifests cannot be read, so the ones of deleted snapshots may stay", "service", service, "error", err)
+	}
+	for _, f := range files {
+		if id, ok := strings.CutSuffix(f.Name(), ".json"); ok && f.Type().IsRegular() {
+			runIDs = append(runIDs, id)
+		}
+	}
+	return runIDs
+}
+
+// deleteManifests deletes the manifests of the runs whose snapshot is no longer in
+// the repository. left is every snapshot that is.
+//
+// Nothing can use a manifest without its snapshot, but nothing brings one back
+// either, so any doubt keeps it. The run record keeps its count, bytes and digest.
+//
+// The runs were read from the folder before restic listed the snapshots. A manifest
+// is written after its snapshot was saved, so the list has the snapshot of each of
+// them that is still there, also when another ballast on this state folder is in the
+// middle of a run.
+//
+// A failure is no reason to fail a run whose backup is good. The next one tries
+// again.
+func deleteManifests(ctx context.Context, spec *discovery.BackupSpec, d Deps, log *slog.Logger, runIDs []string, left []engine.Snapshot) {
+	deleted, failed := 0, 0
+	var failure error
+	for _, id := range runIDs {
+		if ctx.Err() != nil {
+			break
+		}
+		run, err := record.Read(d.StateDir, spec.Service, id)
+		if err != nil || run.RunID != id || !snapshotIsGone(run, spec, d, left) {
+			continue
+		}
+		switch err := os.Remove(filepath.Join(d.manifestDir(spec.Service), id+".json")); {
+		case err == nil:
+			deleted++
+		case !os.IsNotExist(err):
+			failed, failure = failed+1, err
+		}
+	}
+	if deleted > 0 {
+		log.Info("orchestrator: manifests deleted, because their snapshots are no longer in the repository", "service", spec.Service, "manifests", deleted)
+	}
+	if failed > 0 {
+		log.Warn("orchestrator: manifests of deleted snapshots could not be deleted", "service", spec.Service, "manifests", failed, "error", failure)
+	}
+}
+
+// snapshotIsGone reports whether the snapshot of a run that has a manifest is no
+// longer in the repository. That can be told only when the run is this host's and
+// saved into the repository of spec, of which left is every snapshot.
+//
+// A destination can be pointed at another server under its old name. When the kind
+// of server changed with it, the record shows it.
+func snapshotIsGone(run *record.Run, spec *discovery.BackupSpec, d Deps, left []engine.Snapshot) bool {
+	backend, now := run.RepoProperties.Backend, repoProperties(d.Config, spec.Destination).Backend
+	start, end, ok := runTime(run)
+	if !ok || run.HostID != d.HostID || run.RepoID != repoID(spec) ||
+		backend != nil && now != nil && *backend != *now ||
+		run.Manifest == nil || filepath.Base(run.Manifest.Location) != run.RunID+".json" ||
+		run.SnapshotID == nil || *run.SnapshotID == "" {
+		return false
+	}
+	return !slices.ContainsFunc(left, func(s engine.Snapshot) bool {
+		if isSnapshot(s.ID, *run.SnapshotID) {
+			return true
+		}
+		// "restic tag", "restic rewrite" and "restic copy" give a snapshot a new id
+		// and leave its time. So this run's files are also what this host saved for
+		// the service while the run went on.
+		host := SnapshotHost(s)
+		return s.Host == spec.Service && (host == "" || host == run.HostID) && !strings.HasPrefix(s.Kind(), "stream=") &&
+			!s.Time.Before(start) && s.Time.Before(end)
+	})
 }
 
 // hostTag starts the tag that says which host a snapshot is from.
@@ -229,12 +326,10 @@ func savedBy(run record.Run, untagged []engine.Snapshot) []string {
 	if len(run.Paths) == 0 && len(dumps) > 0 {
 		dumps = dumps[:len(dumps)-1] // the one with the id
 	}
-	start, startErr := time.Parse(time.RFC3339, run.StartedAt)
-	end, endErr := time.Parse(time.RFC3339, run.FinishedAt)
-	if startErr != nil || endErr != nil {
+	start, end, ok := runTime(&run)
+	if !ok {
 		return ids
 	}
-	end = end.Add(time.Second) // a record leaves out the fraction
 	for _, dump := range dumps {
 		var fits []string
 		for _, s := range untagged {
@@ -247,6 +342,13 @@ func savedBy(run record.Run, untagged []engine.Snapshot) []string {
 		}
 	}
 	return ids
+}
+
+// runTime is when a run began, and a time it was over by, when its record says.
+func runTime(run *record.Run) (start, end time.Time, ok bool) {
+	start, startErr := time.Parse(time.RFC3339, run.StartedAt)
+	end, endErr := time.Parse(time.RFC3339, run.FinishedAt)
+	return start, end.Add(time.Second), startErr == nil && endErr == nil // a record leaves out the fraction
 }
 
 // history is what the snapshots of one host in the repository say about when it

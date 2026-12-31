@@ -215,6 +215,24 @@ func RunsOf(stateDir, service, hostID string) (runs []Run, unread int) {
 	return runs, unread
 }
 
+// Read returns the record of one run of service, as Write left it.
+func Read(stateDir, service, runID string) (*Run, error) {
+	for _, name := range []string{service, runID} {
+		if err := safename.Name(name); err != nil {
+			return nil, fmt.Errorf("record: %w", err)
+		}
+	}
+	data, err := os.ReadFile(filepath.Join(stateDir, "runs", service, runID+".json"))
+	if err != nil {
+		return nil, fmt.Errorf("record: read: %w", err)
+	}
+	var run Run
+	if err := json.Unmarshal(data, &run); err != nil {
+		return nil, fmt.Errorf("record: parse run %s of %s: %w", runID, service, err)
+	}
+	return &run, nil
+}
+
 // Write persists r under stateDir/runs/<service>/<run_id>.json and returns the
 // path it wrote. Parent directories are created as needed.
 func Write(stateDir string, r *Run) (string, error) {
