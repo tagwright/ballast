@@ -295,26 +295,34 @@ func slotSince(sched *schedule.Scheduler, job schedule.Job, last, now time.Time)
 }
 
 // catchUp looks for a slot of job that has passed since the last run of spec's
-// service, because ballast or the container was not there. It returns when the job
-// runs first, and whether that run makes up for a missed one. It does not when nothing
-// was missed, nothing is on record, the next regular slot comes no later, or the
-// service has ballast.stop. That one would be stopped at an hour nobody chose, so an
-// alert says what was missed.
+// service, because ballast or the container was not there. A service without a run on
+// record counts from when ballast first saw it, so that one on a machine that is off at
+// each slot gets a first backup too. catchUp returns when the job runs first, and the
+// slot that this run makes up for. That is the zero time when nothing was missed, the
+// next regular slot comes no later, or the service has ballast.stop. That one would be
+// stopped at an hour nobody chose, so an alert says what was missed.
 //
 // The next regular slot counts from before the records are read, which can take a
 // while on a slow disk. One that passes meanwhile is then overdue and not lost.
 //
 // A backup that has come due and waits, or runs, is not a missed one. It saves the
 // container that is registered now, see current.
-func (r *registry) catchUp(sched *schedule.Scheduler, deps orchestrator.Deps, spec *discovery.BackupSpec, job schedule.Job, log *slog.Logger, notifier sender) (first time.Time, makesUp bool) {
+func (r *registry) catchUp(sched *schedule.Scheduler, deps orchestrator.Deps, spec *discovery.BackupSpec, job schedule.Job, log *slog.Logger, notifier sender) (first, makesUpFor time.Time) {
 	now := sched.Now()
 	next, _ := sched.Next(job, now) // Add returns the error
 	last, useless := lastRun(deps, spec, now)
 	if last.IsZero() {
-		if useless > 0 {
-			log.Warn("daemon: no run record says when the service was last backed up, so a missed backup is not seen", "service", spec.Service, "records", useless)
+		if deps.StateDir == "" {
+			return next, time.Time{}
 		}
-		return next, false
+		if useless > 0 {
+			log.Warn("daemon: no run record says when the service was last backed up, so a missed backup counts from when ballast first noticed that", "service", spec.Service, "records", useless)
+		}
+		var err error
+		if last, err = record.FirstSeen(deps.StateDir, spec.Service, now); err != nil {
+			log.Warn("daemon: ballast cannot keep when it first saw the service, so a backup missed before the first one is not seen", "service", spec.Service, "error", err)
+			return next, time.Time{}
+		}
 	}
 	r.mu.Lock()
 	coming := r.coming[backupKey(spec)] > 0
@@ -324,11 +332,11 @@ func (r *registry) catchUp(sched *schedule.Scheduler, deps orchestrator.Deps, sp
 	r.mu.Unlock()
 	missed := slotSince(sched, job, last, now)
 	if coming || missed.IsZero() {
-		return next, false
+		return next, time.Time{}
 	}
 	if spec.Stop {
 		r.tellMissed(sched, spec, job, missed, log, notifier)
-		return next, false
+		return next, time.Time{}
 	}
 	at := now.Add(catchUpAfter)
 	regular := !next.IsZero() && !next.After(at)
@@ -336,22 +344,22 @@ func (r *registry) catchUp(sched *schedule.Scheduler, deps orchestrator.Deps, sp
 		at = next
 	}
 	log.Warn("daemon: a backup was missed, it runs now", "service", spec.Service, "missed", missed, "runs_at", at)
-	return at, !regular
+	if regular {
+		return at, time.Time{}
+	}
+	return at, missed
 }
 
-// stillMissed looks at the records again when a backup that catchUp asked for starts,
+// stillMissed looks at the records again when a backup that makes up for missed starts,
 // and reports whether it has work to do. It can have waited for hours, in which
 // another run has saved the service, or its container was made anew with ballast.stop.
-func (r *registry) stillMissed(sched *schedule.Scheduler, deps orchestrator.Deps, spec *discovery.BackupSpec, job schedule.Job, log *slog.Logger, notifier sender) bool {
+func (r *registry) stillMissed(sched *schedule.Scheduler, deps orchestrator.Deps, spec *discovery.BackupSpec, job schedule.Job, missed time.Time, log *slog.Logger, notifier sender) bool {
 	now := sched.Now()
-	last, _ := lastRun(deps, spec, now)
-	if last.IsZero() {
-		return true // the records are gone, and a backup too many does no harm
-	}
-	missed := slotSince(sched, job, last, now)
-	if missed.IsZero() {
-		log.Info("daemon: the missed backup is not needed any more, the service has been backed up since", "service", spec.Service, "last", last)
-		return false
+	if last, _ := lastRun(deps, spec, now); !last.IsZero() {
+		if missed = slotSince(sched, job, last, now); missed.IsZero() {
+			log.Info("daemon: the missed backup is not needed any more, the service has been backed up since", "service", spec.Service, "last", last)
+			return false
+		}
 	}
 	if spec.Stop {
 		r.tellMissed(sched, spec, job, missed, log, notifier)
@@ -458,10 +466,10 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 		Schedule: cmp.Or(spec.Schedule, deps.Config.Schedule),
 		Before:   r.beforeBackup(spec, log, unlessMuted(spec, notifier)),
 	}
-	catchesUp := false // the next run makes up for a missed slot
+	var missed time.Time // the slot that the next run makes up for
 	job.Run = func(ctx context.Context) {
-		makesUp := catchesUp
-		catchesUp = false
+		makesUpFor := missed
+		missed = time.Time{}
 		end, ok := r.begin(spec)
 		if !ok {
 			log.Warn("daemon: a backup is left out, because another one of the service runs now or waits for its turn", "service", spec.Service)
@@ -472,7 +480,7 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 			// All that depends on the container comes after the wait, in which
 			// it can change.
 			spec := r.current(spec)
-			if makesUp && !r.stillMissed(sched, deps, spec, job, log, notifier) {
+			if !makesUpFor.IsZero() && !r.stillMissed(sched, deps, spec, job, makesUpFor, log, notifier) {
 				return
 			}
 			if spec.Stop {
@@ -487,7 +495,7 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 		})
 	}
 	add := func() error {
-		job.First, catchesUp = r.catchUp(sched, deps, spec, job, log, notifier)
+		job.First, missed = r.catchUp(sched, deps, spec, job, log, notifier)
 		return sched.Add(job)
 	}
 	err := add()

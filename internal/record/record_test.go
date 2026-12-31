@@ -6,7 +6,9 @@ package record
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 // writeRun persists a minimal run record for service with the given run id and
@@ -113,5 +115,40 @@ func TestWriteRejectsTraversingService(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, "escape")); err == nil {
 		t.Error("Write created a directory outside the state dir")
+	}
+}
+
+// TestFirstSeenIsOutsideTheRecords notes services with odd names. Each keeps its first
+// time, and no reader of records finds anything.
+func TestFirstSeenIsOutsideTheRecords(t *testing.T) {
+	dir := t.TempDir()
+	first := time.Date(2026, 1, 2, 9, 0, 0, 123, time.UTC)
+	names := []string{"photos", "runs", "app.json", "..x", "-rf", "a b", "Zürich ✓", "new\nline", strings.Repeat("x", 255)}
+	for _, name := range names {
+		if at, err := FirstSeen(dir, name, first); err != nil || !at.Equal(first) {
+			t.Errorf("first sight of %q: %v, %v", name, at, err)
+		}
+		at, err := FirstSeen(dir, name, first.Add(48*time.Hour))
+		if err != nil || !at.Equal(first.Truncate(time.Second)) {
+			t.Errorf("second sight of %q: %v, %v, want the time of the first", name, at, err)
+		}
+		if runs, unread := RunsOf(dir, name, "h_0000000000000000"); len(runs)+unread != 0 {
+			t.Errorf("%q has %d runs and %d records that cannot be read", name, len(runs), unread)
+		}
+		if n, err := CountSuccessfulRuns(dir, name); n != 0 || err != nil {
+			t.Errorf("%q has %d good runs, %v", name, n, err)
+		}
+	}
+	top, err := os.ReadDir(dir)
+	if err != nil || len(top) != 1 || top[0].Name() != "first-seen" {
+		t.Errorf("the state folder has %v (%v), want only first-seen", top, err)
+	}
+	if notes, _ := os.ReadDir(filepath.Join(dir, "first-seen")); len(notes) != len(names) {
+		t.Errorf("%d notes, want %d", len(notes), len(names))
+	}
+	for _, name := range []string{"", "..", "a/b", "../runs", strings.Repeat("x", 256)} {
+		if _, err := FirstSeen(dir, name, first); err == nil {
+			t.Errorf("%q was noted, want an error", name)
+		}
 	}
 }

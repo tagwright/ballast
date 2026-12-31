@@ -17,10 +17,12 @@ package record
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/tagwright/ballast/internal/safename"
 )
@@ -231,6 +233,54 @@ func Read(stateDir, service, runID string) (*Run, error) {
 		return nil, fmt.Errorf("record: parse run %s of %s: %w", runID, service, err)
 	}
 	return &run, nil
+}
+
+// FirstSeen returns when the daemon first saw service, for one that has no run on
+// record. The first call notes now, and later ones read that. A note that does not say,
+// or that is still to come, from a clock that was wrong, is made anew.
+//
+// The note is one line with the time in stateDir/first-seen/<service>, outside the
+// folders of the records, so nothing that reads those meets it. It is small, and is
+// never deleted: ballast cannot tell a service that is gone from one that is away.
+func FirstSeen(stateDir, service string, now time.Time) (time.Time, error) {
+	if err := safename.Name(service); err != nil {
+		return time.Time{}, fmt.Errorf("record: invalid service name: %w", err)
+	}
+	dir := filepath.Join(stateDir, "first-seen")
+	path := filepath.Join(dir, service)
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return time.Time{}, fmt.Errorf("record: read first sight: %w", err)
+	}
+	if at, err := time.Parse(time.RFC3339, strings.TrimSpace(string(data))); err == nil && !at.After(now) {
+		return at, nil
+	}
+
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return time.Time{}, fmt.Errorf("record: create dir %q: %w", dir, err)
+	}
+	f, err := os.CreateTemp(dir, ".new-*")
+	if err != nil {
+		return time.Time{}, fmt.Errorf("record: write first sight: %w", err)
+	}
+	_, err = f.WriteString(now.UTC().Format(time.RFC3339) + "\n")
+	if err == nil {
+		err = f.Chmod(0o644)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return time.Time{}, fmt.Errorf("record: write first sight: %w", err)
+	}
+	return now, nil
 }
 
 // Write persists r under stateDir/runs/<service>/<run_id>.json and returns the

@@ -1231,6 +1231,173 @@ func TestRun_MissedBackupOfAContainerToStop(t *testing.T) {
 	}
 }
 
+// TestRun_FirstBackupIsMissed starts and stops the daemon around the slots of a service
+// that was never backed up. Its first backup is made up for like any other, counted from
+// when ballast first saw the service. A new service waits for its slot.
+func TestRun_FirstBackupIsMissed(t *testing.T) {
+	const cannot = `"level":"WARN","msg":"daemon: ballast cannot keep when it first saw the service`
+	const unknown = "daemon: no run record says when the service was last backed up"
+	// away has the daemon stopped from 23:00 on the day to 09:00 on the next one.
+	away := func(t *testing.T, o *outage, day int) {
+		o.until(t, fmt.Sprintf("%02d 23:00", day))
+		o.stop(t)
+		o.until(t, fmt.Sprintf("%02d 09:00", day+1))
+	}
+	note := func(o *outage) string { return filepath.Join(o.cfg.StateDir, "first-seen", "app") }
+	put := func(t *testing.T, path, text string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	container := func(id string, labels map[string]string) runtime.Container {
+		c := volumeContainer("app", labels)
+		c.ID = id
+		return c
+	}
+	stop := map[string]string{"ballast.enable": "true", "ballast.stop": "true"}
+	for _, tc := range []struct {
+		name  string
+		drive func(t *testing.T, o *outage)
+		want  []string // the backups until 12:00 on January 4
+		note  string   // what the note has in the end, "" for none
+		lines map[string]int
+		told  []alert
+	}{
+		{"off each night", func(t *testing.T, o *outage) {
+			o.start()
+			away(t, o, 2)
+			o.start()
+			away(t, o, 3)
+			o.start()
+		}, []string{"03 09:10", "04 09:10"}, "2000-01-02T09:00:00Z\n", map[string]int{missedLine: 2}, nil},
+		{"on at the slot", func(t *testing.T, o *outage) { o.start() },
+			[]string{"03 03:00", "04 03:00"}, "2000-01-02T09:00:00Z\n", map[string]int{missedLine: 0}, nil},
+		{"started often before the slot", func(t *testing.T, o *outage) {
+			for hour := 9; hour < 23; hour++ {
+				o.until(t, fmt.Sprintf("02 %02d:00", hour))
+				o.start()
+				o.until(t, fmt.Sprintf("02 %02d:30", hour))
+				o.stop(t)
+			}
+			o.start()
+		}, []string{"03 03:00", "04 03:00"}, "2000-01-02T09:00:00Z\n", map[string]int{missedLine: 0}, nil},
+		{"elapsed time that is never over", func(t *testing.T, o *outage) {
+			o.cfg.Schedule = "@every 20h"
+			o.start()
+			away(t, o, 2)
+			o.start()
+			away(t, o, 3)
+			o.start()
+		}, []string{"03 09:10", "04 09:10"}, "2000-01-02T09:00:00Z\n", map[string]int{missedLine: 2}, nil},
+		{"the container is away over the slot, and made anew", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "02 20:00")
+			o.rt.remove("c-app")
+			o.until(t, "03 07:00")
+			o.rt.start(container("c-new", optedIn))
+		}, []string{"03 07:10", "04 03:00"}, "2000-01-02T09:00:00Z\n", map[string]int{missedLine: 1}, nil},
+		{"with ballast.stop", func(t *testing.T, o *outage) {
+			o.rt.containers[0] = container("c-app", stop)
+			o.start()
+			away(t, o, 2)
+			o.start()
+		}, []string{"04 03:00"}, "2000-01-02T09:00:00Z\n", map[string]int{missedLine: 0, stopLine: 1},
+			[]alert{{courier.LevelWarning, []string{"The backup of app due at 2000-01-03 03:00 UTC did not run", "The next one is at 2000-01-04 03:00 UTC."}}}},
+		{"ballast.stop comes while the backup waits for its turn", func(t *testing.T, o *outage) {
+			o.start()
+			away(t, o, 2)
+			o.eng.during = func(service string) {
+				if service == "other" {
+					time.Sleep(30 * time.Minute)
+				}
+			}
+			other := volumeContainer("other", map[string]string{"ballast.enable": "true", "ballast.schedule": "9 9 * * *"})
+			o.rt.containers = append(o.rt.containers, other)
+			o.start()
+			o.until(t, "03 09:20")
+			o.rt.remove("c-app")
+			o.rt.start(container("c-new", stop))
+		}, []string{"04 03:00"}, "2000-01-02T09:00:00Z\n", map[string]int{stopLine: 1},
+			[]alert{{courier.LevelWarning, []string{"The backup of app due at 2000-01-03 03:00 UTC did not run"}}}},
+		{"it has a run on record", func(t *testing.T, o *outage) {
+			o.ran(t, "app", "02 03:00", nil)
+			o.start()
+			away(t, o, 2)
+			o.start()
+		}, []string{"03 09:10", "04 03:00"}, "", map[string]int{missedLine: 1}, nil},
+		{"without ballast.enable", func(t *testing.T, o *outage) {
+			o.rt.containers[0] = container("c-app", map[string]string{})
+			o.start()
+			away(t, o, 2)
+			o.start()
+		}, nil, "", nil, nil},
+		{"without a state_dir", func(t *testing.T, o *outage) {
+			dir := o.cfg.StateDir
+			o.cfg.StateDir = ""
+			o.start()
+			away(t, o, 2)
+			o.start()
+			o.until(t, "04 11:00")
+			o.stop(t)
+			o.cfg.StateDir = dir
+		}, []string{"04 03:00"}, "", map[string]int{missedLine: 0, cannot: 0}, nil},
+		{"the note cannot be written", func(t *testing.T, o *outage) {
+			put(t, filepath.Join(o.cfg.StateDir, "first-seen"), "a file and not a folder")
+			o.start()
+			away(t, o, 2)
+			o.start()
+		}, []string{"04 03:00"}, "", map[string]int{missedLine: 0, cannot: 2}, nil}, // once for each start
+		{"the note says nothing", func(t *testing.T, o *outage) {
+			put(t, note(o), "")
+			o.start()
+			away(t, o, 2)
+			o.start()
+		}, []string{"03 09:10", "04 03:00"}, "2000-01-02T09:00:00Z\n", map[string]int{missedLine: 1, cannot: 0}, nil},
+		{"the clock was years ahead at first sight", func(t *testing.T, o *outage) {
+			put(t, note(o), "2031-01-01T00:00:00Z\n")
+			o.start()
+			away(t, o, 2)
+			o.start()
+		}, []string{"03 09:10", "04 03:00"}, "2000-01-02T09:00:00Z\n", map[string]int{missedLine: 1}, nil},
+		{"the clock was years behind at first sight", func(t *testing.T, o *outage) {
+			put(t, note(o), "1970-01-01T00:00:07Z\n")
+			o.start()
+		}, []string{"02 09:10", "03 03:00", "04 03:00"}, "1970-01-01T00:00:07Z\n", map[string]int{missedLine: 1}, nil},
+		{"only a record that cannot be read", func(t *testing.T, o *outage) {
+			damaged(t, o)
+			o.start()
+			away(t, o, 2)
+			o.start()
+		}, []string{"03 09:10", "04 03:00"}, "2000-01-02T09:00:00Z\n", map[string]int{missedLine: 1, unknown: 2}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			afterOutage(t, func(t *testing.T, o *outage) {
+				tc.drive(t, o)
+				o.until(t, "04 12:00")
+				o.backedUp(t, "app", tc.want...)
+				for text, n := range tc.lines {
+					o.logged(t, n, text)
+				}
+				checkAlerts(t, o.sent, tc.told...)
+				got, err := os.ReadFile(note(o))
+				if string(got) != tc.note || (err == nil) != (tc.note != "") {
+					t.Errorf("the note is %q (%v), want %q", got, err, tc.note)
+				}
+				if left, _ := filepath.Glob(filepath.Join(o.cfg.StateDir, "first-seen", ".*")); len(left) > 0 {
+					t.Errorf("left behind: %v", left)
+				}
+				if o.halt == nil {
+					o.start() // for afterOutage to stop
+				}
+			}, volumeContainer("app", optedIn))
+		})
+	}
+}
+
 // TestRun_ManyMissedBackups has 40 services miss their slot. With one worker they are
 // backed up one after the other, each once, and again at their next slot. The jobs
 // beside the backups are not made up for.

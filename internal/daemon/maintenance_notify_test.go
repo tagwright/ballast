@@ -1041,6 +1041,9 @@ func TestRun_ChangesWhileTheBackupWaits(t *testing.T) {
 					}
 					if tc.other != 0 {
 						want["backup other"] = []float64{tc.other}
+						if stop == "false" { // the slot at hour 2 went by without a backup there
+							want["backup other"] = []float64{3 + 1.0/6, tc.other}
+						}
 					}
 					work.check(t, want)
 					if got, want := eng.read("app"), "/var/lib/docker/volumes/"+tc.reads+"-data/_data"; !fails && !slices.Equal(got, []string{want}) {
