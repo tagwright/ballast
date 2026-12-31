@@ -209,7 +209,7 @@ func TestRealResticCatchUpOfABusyContainer(t *testing.T) {
 	}}
 	var step atomic.Int64 // the clock goes on by eleven minutes once the backup is known to be missed
 	logs := logHook(func(line string) {
-		if strings.Contains(line, "a backup was missed, it runs now") {
+		if strings.Contains(line, "a backup was missed, it is made up for") {
 			step.Store(int64(11 * time.Minute))
 		}
 	})
