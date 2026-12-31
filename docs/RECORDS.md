@@ -59,12 +59,17 @@ Field by field (see the schema for exact types and the null rules):
   `immutable` left `null` because Ballast will not infer them from a URL. A
   consumer treats `null` as not assessed, never as false.
 - `trigger` is what started the run (`schedule`, `manual`, `event`,
-  `remote`), and `requested_by` names a remote requester when there is one.
+  `remote`), and `requested_by` names a remote requester when there is one. A run
+  that makes up for a missed backup has the trigger `schedule`.
 - `snapshot_id` and `snapshot_time` describe the snapshot the run produced,
   and are both `null` when it produced none. `snapshot_time` is the RPO
   reference point.
 - `started_at`, `finished_at`, `duration_ms` time the run. Timestamps are
-  RFC 3339 UTC with a literal `Z`; durations are integer milliseconds.
+  RFC 3339 UTC with a literal `Z`; durations are integer milliseconds. Ballast reads
+  `started_at` of the newest run record of a service, good or failed and whatever its
+  `repo_id`, to tell whether a backup was missed. Records of another host and
+  records with a time in the future do not count. A service without records waits
+  for its next scheduled time.
 - `paths` are the host-visible filesystem paths backed up (empty for a
   stream-only service). For a mount that is a symlink, that is the path of the
   data behind it. `bytes_added` and `files_new` are the engine's own
@@ -115,6 +120,17 @@ never excluded, whatever a pattern or a cache tag beside it says. When
 the snapshot cannot be listed, no manifest is recorded. The same happens when
 two file names differ only in bytes that are not valid UTF-8 and the snapshot
 has just one of them.
+
+A manifest is kept as long as its snapshot. After a run has applied retention,
+Ballast deletes each manifest of the service whose snapshot is no longer in the
+repository. It keeps one when it cannot be sure: when no readable run record of this
+host and this repository names it, or when the snapshot got a new ID from `restic
+tag` or `restic rewrite`. A run that failed, or in which retention was held, deletes
+none. The run record is never deleted and keeps `entries`, `bytes` and `digest`, but
+its `location` may then name a file that is gone, and the file list of a backup that
+is itself gone cannot be opened any more. If you need the file list of a backup for
+longer than the backup, copy the manifest elsewhere. A manifest that cannot be
+deleted is one warning in the log, and the run stays good.
 
 The manifest file is Ballast's own format and can change between releases. An
 entry whose path is not valid UTF-8 has the exact path in `path_base64`. `links`
@@ -317,16 +333,6 @@ into `pass` or `fail`. Everything that stops the assertion from running at all,
 a missing snapshot, an unpullable image, a failed or timed-out restore, is
 `inconclusive`, never a silent pass.
 
-**Design guardrail (patent):** the container modes restore the actual backed-up
-artifact into a fresh throwaway container and probe it. Do not add a shared
-library or cache of common base images with automatic select-the-closest-match
-("most similar template") behavior as a verify-time speed optimization: that
-specific mechanism (recurrence counting, a popularity threshold, a persistent
-shared central repository of pre-built restore-container templates, and a
-closest-match substitute when the popular template is missing) is claim 1 of
-an active patent, US10678656B2 (Kyndryl, expires 2033-06-01). See the code
-comment at the top of `internal/verify/verify.go`.
-
 ## The check record: ballast.check.v1
 
 `ballast check <service>` runs an integrity check on the service's repository
@@ -425,7 +431,12 @@ The daemon sends an Error alert with the same `reason` for every scheduled check
 that is not a pass. Its title says "integrity check failed" for a `fail` and
 "integrity check did not finish" for an `inconclusive` one. A check that the
 daemon's own stop cut off sends no alert. Its record is `inconclusive` with
-`cancelled`.
+`cancelled`. Nor does a check of a repository that is not there send one, when no good
+run is on record for the service or, with the repository missing or empty, for any
+service that uses it. The record is written as for any check, with
+`repo_unreachable`, and the daemon's log says `daemon: there is no backup yet`. The
+same holds for a scheduled verify that finds no snapshot, and for prune. With one good
+run on record, or without a `state_dir`, it is an Error as before.
 
 The check result is reflected in the CLI exit status (0 for pass, non-zero for
 fail or inconclusive), the same as verify.

@@ -1,5 +1,83 @@
 # Changelog
 
+## v00.09.00
+
+This release ends some habits of Ballast that surprise the person who runs it. It
+dropped a container that stopped, said nothing about a backup that came due while it
+was off, and sent the same alert at every start of a crashing container. No label and
+no key of `ballast.yml` changes. But three things now happen without a changed
+config, so read the next part before you upgrade.
+
+### Before you upgrade
+
+- **Old manifests are deleted.** The backup-time manifest is the file list that a
+  restore test compares a snapshot with, and only a service with `verify` labels has
+  one. Ballast now deletes the manifest of a snapshot that is no longer in the
+  repository. The first good run of each service after the upgrade deletes those of
+  all the snapshots that went before, and they do not come back. If you want to keep
+  these file lists, copy the `manifests` folder out of the state folder first. Do the
+  same if you pointed a destination at another repository under its old name, since
+  Ballast takes both for the same one. Run records stay, with the count, the bytes and
+  the digest of each manifest. The `location` in one can now name a file that is gone.
+- **A container that stops is still backed up.** It stays on its schedule until it is
+  removed. Its files are saved as they are. A dump cannot run in a stopped container,
+  so a service that is down on purpose and has a dump sends an Error at each run. It
+  goes on until the container is removed or `ballast.enable` is false. Before, a stop
+  dropped the service, and a restart of Ballast took it back, so what you saw
+  depended on when Ballast last started.
+- **A missed backup runs at an hour nobody scheduled.** When Ballast or the container
+  was not there at a scheduled time, one backup runs ten minutes after it is back,
+  however many were missed. If the next regular one comes sooner, that one does the
+  work. So a deploy of Ballast at night can start a backup the next morning. This
+  reads the run records under `state_dir`, so a service without one, or a Ballast
+  without `state_dir`, behaves as before. A service with `ballast.stop` is not made
+  up for, since that would stop its container outside its schedule. It gets a
+  Warning that names the backup that was missed and the next one. Prune, the checks
+  and the restore test are not made up for.
+
+### New
+
+- **The log says what happened to a service.** The line `daemon: service registered`
+  has the container and the schedule that is used, once for each registration. The
+  line `daemon: container stopped, its backups go on` comes when a container stops,
+  and `daemon: a backup was missed, it runs now` comes with a made-up backup.
+- **A running container that takes the name of a stopped one says so.** An Error alert
+  names the stopped one as no longer backed up.
+- **The image sets `BALLAST_IN_CONTAINER=true`.** With it, a mount that is a symlink
+  Ballast cannot follow is also left out when it leads to a path of the image, `/proc`,
+  `/sys` or `/dev`. Set it in an image of your own too. Without it only Ballast's own
+  folders are left out. A Ballast that runs straight on a host keeps saving that path.
+
+### Fixed
+
+- **A backup no longer fails because a prune ran at the same time.** With
+  `concurrency` above 1, a prune, a check or a restore test that took more than two
+  minutes made a backup of the same repository fail. Ballast's own jobs now wait for
+  each other, one at a time at each repository. With the default of 1 nothing
+  changes. A job that waits keeps its worker, so with many jobs at one repository
+  others can wait too.
+- **A container with `ballast.stop` keeps running while its backup waits.**
+- **`ballast.repo.path` can be written in more than one way,** as `shared` and
+  `/shared/`, and counts as one repository.
+- **Prune, the integrity check and the restore test send no Error before the first
+  backup of a service.** The log says `daemon: there is no backup yet`, and the
+  records are written as before. Once a good run is on record, a missing repository
+  is an Error as before, and so it is without a `state_dir`.
+- **An alert about a container's labels, mounts or schedule comes once** for each
+  container and start of the daemon, and not at every start of a container that
+  crashes. An alert about a duplicate name comes once for each pair of containers.
+- **A mount whose source is a symlink Ballast cannot follow no longer saves
+  Ballast's own files.** When the path it leads to inside Ballast is Ballast's own,
+  that is its secrets, state, config file or a local destination folder, the mount is
+  left out. The run still fails and names the link, and says that nothing of it was
+  saved. Before, restic saved whatever lay at that path inside the Ballast
+  container. A service whose only mount is left out fails on the link and not on "no
+  snapshot". No old snapshots are deleted in such a run.
+- **restic's output is read line by line.** Ballast kept all of restic's error output
+  in memory, and the status lines of a backup too. 64 MB of error output grew its
+  memory by 336 MB and could get Ballast killed. Now it grows by under half a
+  megabyte. The messages and records are the same.
+
 ## v00.08.00
 
 Ballast can now check the backups of an app that is gone, and read all of the

@@ -43,6 +43,9 @@ schedule: "@daily"
 # daily=7,weekly=4,monthly=6.
 retention: "daily=7,weekly=4,monthly=6"
 secrets_dir: /run/ballast/secrets
+# How many jobs run at once. Only one at a time works at a repository. A job that
+# waits for its repository keeps its place, so with many jobs at one repository
+# others can wait too.
 concurrency: 1
 
 # When every repository is checked. check_schedule is the short check of the
@@ -60,7 +63,10 @@ check_schedule: "@monthly"
 # in docs/RECORDS.md), the verify records it writes per "ballast verify"
 # (state_dir/verifies/<service>/<verify_id>.json, the ballast.verify.v1
 # contract), and the backup-time manifests for services that have verify
-# configured. Unlike secrets_dir this must outlive a container recreation, so
+# configured. A manifest is deleted when its snapshot is gone from the
+# repository. Ballast also reads its run records from here to see whether a
+# backup was missed. Without a state_dir a missed backup is not made up for.
+# Unlike secrets_dir this must outlive a container recreation, so
 # it lives under /var/lib, not /run. Overridable by BALLAST_STATE_DIR.
 state_dir: /var/lib/ballast
 
@@ -95,7 +101,14 @@ state_dir: /var/lib/ballast
 # merged on top of the automatic default rather than replacing it. An entry
 # for /var/lib/docker/volumes itself is used in place of the default. To cover
 # the whole host with one mount, map "/". If a mount's source is a symlink, the
-# folder it points at needs an entry too.
+# folder it points at needs an entry too. When it points at a place that is
+# Ballast's own, such as its secrets, state or config folder, the mount is left
+# out of the backup, and the run fails and names the link.
+#
+# BALLAST_IN_CONTAINER is set to true by the image, and is not a setting for this
+# file. Ballast reads it to tell its own files from your data, so that a link it
+# cannot follow does not save a path of the image, /proc, /sys or /dev. Set it to
+# true in an image of your own.
 #
 # host_roots:
 #   /srv/binds: /srv/binds

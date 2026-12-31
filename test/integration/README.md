@@ -61,10 +61,11 @@ different path. `run-all.sh` lists and runs all of them:
 - **`run-watch.sh`** — the daemon's live socket-event watch path
   (`internal/daemon/watch.go`), never exercised before this: a real
   `ballast daemon` started before a labeled container even exists, a real
-  Docker "start" event discovering and backing it up, `docker rm -f`
-  driving a real die+destroy event pair, "daemon: service unregistered" in
-  the logs, and a full schedule interval afterward confirming no further
-  backup fires.
+  Docker "start" event discovering and backing it up, a `docker stop`
+  after which the log says that its backups go on and another backup runs while
+  the container is down, `docker rm -f` driving a real die+destroy event pair,
+  "daemon: service unregistered" in the logs, and a full schedule interval
+  afterward confirming no further backup fires.
 - **`run-splay.sh`** — three services on the same schedule alias, proving
   `Concurrency=1` (the grammar's default) actually serializes their backups:
   each writes whole-second start/end markers around an artificial
@@ -168,7 +169,7 @@ bash test/integration/run-retention.sh     # keep-last retention, prune, check
 bash test/integration/run-hooks.sh         # exec.pre/exec.post hooks + failure path
 bash test/integration/run-stop.sh          # ballast.stop stop-for-consistency + discovery rejection
 bash test/integration/run-notify.sh        # live ntfy delivery + suppress/on-success controls
-bash test/integration/run-watch.sh         # daemon socket-event watch: discover-and-add, remove-and-drop
+bash test/integration/run-watch.sh         # daemon socket-event watch: discover-and-add, stop-and-keep, remove-and-drop
 bash test/integration/run-splay.sh         # multiple services, same schedule, Concurrency=1 serialization
 bash test/integration/run-volumes.sh       # multi-volume backup, volumes narrowing, exclude/exclude-caches
 bash test/integration/run-dupe.sh          # duplicate service name rejection

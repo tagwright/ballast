@@ -31,8 +31,9 @@ services:
 That is the whole minimum. Ballast finds the `sb-data` volume, snapshots it on a
 sensible daily schedule, and keeps a sane retention window. Everything past that
 (where the repo lives, what to exclude, how to dump a database consistently, how
-long to keep snapshots) is optional and set through more `ballast.*` labels. Delete
-the service and its schedule goes with it.
+long to keep snapshots) is optional and set through more `ballast.*` labels. Remove
+the container and its schedule goes with it. A container that only stops is still
+backed up.
 
 The full label reference is in [docs/LABELS.md](docs/LABELS.md).
 
@@ -73,6 +74,7 @@ services:
       # State must OUTLIVE container recreation: the stable host identity, the
       # ballast.run.v1 / ballast.verify.v1 records, and backup-time manifests
       # all live here (state_dir, default /var/lib/ballast). Use a named volume.
+      # Without it, a backup that was missed is not made up for.
       - ballast-state:/var/lib/ballast
       # For a LOCAL destination only: mount the host path its repos live on to
       # match the `url:` of that destination in ballast.yml (e.g. url: /repos).
@@ -100,8 +102,8 @@ repository. Ballast then deletes no old snapshots, and the runs fail. See [docs/
 
 Images are published to `ghcr.io/tagwright/ballast` automatically when a
 `v*` tag is pushed. An image tag is the git tag without its `v`, so
-`ghcr.io/tagwright/ballast:00.08.00` is built from
-[v00.08.00](https://github.com/tagwright/ballast/tree/v00.08.00), and that is where
+`ghcr.io/tagwright/ballast:00.09.00` is built from
+[v00.09.00](https://github.com/tagwright/ballast/tree/v00.09.00), and that is where
 its source is. `latest` is the newest of them, and `ballast --version` says which.
 The restic in the image is restic's own release, unchanged. `restic version` names
 it, and its source is on [restic's release page](https://github.com/restic/restic/releases).

@@ -72,6 +72,15 @@ requires it. Treat the Ballast container and its socket access as sensitive
 accordingly. The state directory, the volumes root it reads to back things up,
 and the config and secrets it reads are otherwise mounted read-only.
 
+## A link in a mounted folder
+
+A symlink in a mounted folder can no longer make Ballast save its own files. When a
+link cannot be followed through `host_roots` and it leads to Ballast's secrets, state,
+config file or a local destination folder, that path is left out of the backup, and
+the run fails and says so. In the image we ship this also holds for the image itself,
+`/proc`, `/sys` and `/dev`. An image of your own needs `BALLAST_IN_CONTAINER=true` for
+the last part.
+
 ## What Ballast never stores, and what it does write
 
 Ballast writes JSON run, verify, and check records for every backup, plus
