@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,11 +12,13 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/tagwright/courier"
 
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/orchestrator"
+	"github.com/tagwright/ballast/internal/record"
 	"github.com/tagwright/ballast/internal/schedule"
 )
 
@@ -45,6 +48,15 @@ type registry struct {
 	// repository, each with that repository.
 	saving map[string]bool
 
+	// coming counts the backups that have come due and not ended, by service and
+	// repository like saving. It has those that wait for a worker slot too.
+	coming map[string]int
+
+	// told holds, for each service with ballast.stop, when an alert last said that a
+	// backup of it was missed. It goes by the service and not by the container, so a
+	// container that is made anew does not bring the same alert again.
+	told map[string]time.Time
+
 	// released gets a value when the containers have to be listed: when the last
 	// such backup of a container ends, since a die that came before was not acted
 	// on, and after a backup of a container that is down, which can be gone
@@ -65,6 +77,8 @@ func newRegistry() *registry {
 		wants:       make(map[string]string),
 		held:        make(map[string]int),
 		saving:      make(map[string]bool),
+		coming:      make(map[string]int),
+		told:        make(map[string]time.Time),
 		released:    make(chan struct{}, 1),
 		down:        make(map[string]bool),
 		turns:       turns{jobs: make(map[string][]string), busy: make(map[string]string), changed: make(chan struct{})},
@@ -224,6 +238,146 @@ func (r *registry) current(spec *discovery.BackupSpec) *discovery.BackupSpec {
 	return spec
 }
 
+// backupKey names the backups of spec's service to its repository.
+func backupKey(spec *discovery.BackupSpec) string { return spec.Service + "\x00" + repoKey(spec) }
+
+// beforeBackup is before for the backup of spec, and counts it as coming until it
+// has ended.
+func (r *registry) beforeBackup(spec *discovery.BackupSpec, log *slog.Logger, notifier sender) func(ctx context.Context) func() {
+	key, before := backupKey(spec), r.before(spec.Service, repoKey(spec), log, notifier)
+	count := func(n int) {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		if r.coming[key] += n; r.coming[key] == 0 {
+			delete(r.coming, key)
+		}
+	}
+	return func(ctx context.Context) func() {
+		count(1)
+		after := before(ctx)
+		return func() {
+			after()
+			count(-1)
+		}
+	}
+}
+
+// catchUpAfter is how long after its registration a service is backed up for a slot
+// that was missed. After a reboot a database has to be up before it is dumped, and
+// a ballast that is killed again and again in a backup does not try in a tight loop.
+const catchUpAfter = 10 * time.Minute
+
+// lastRun returns when the newest run on record of spec's service began, however it
+// ended and whatever repository it went to, or the zero time when none is known.
+// useless counts the records that do not say: one that cannot be read, and one with a
+// time that is still to come, from a clock that was wrong.
+func lastRun(deps orchestrator.Deps, spec *discovery.BackupSpec, now time.Time) (last time.Time, useless int) {
+	runs, useless := record.RunsOf(deps.StateDir, spec.Service, deps.HostID)
+	for _, run := range runs {
+		at, err := time.Parse(time.RFC3339, run.StartedAt)
+		if err != nil || at.After(now) {
+			useless++
+		} else if at.After(last) {
+			last = at
+		}
+	}
+	return last, useless
+}
+
+// slotSince returns the first slot of job after last, or the zero time when that has
+// not passed at now.
+func slotSince(sched *schedule.Scheduler, job schedule.Job, last, now time.Time) time.Time {
+	slot, err := sched.Next(job, last)
+	if err != nil || slot.After(now) {
+		return time.Time{}
+	}
+	return slot
+}
+
+// catchUp looks for a slot of job that has passed since the last run of spec's
+// service, because ballast or the container was not there. It returns when a backup
+// makes up for it, or the zero time when none does: nothing was missed, nothing is on
+// record, the next regular slot comes no later, or the service has ballast.stop. That
+// one would be stopped at an hour nobody chose, so an alert says what was missed.
+//
+// A backup that has come due and waits, or runs, is not a missed one. It saves the
+// container that is registered now, see current.
+func (r *registry) catchUp(sched *schedule.Scheduler, deps orchestrator.Deps, spec *discovery.BackupSpec, job schedule.Job, log *slog.Logger, notifier sender) time.Time {
+	now := sched.Now()
+	last, useless := lastRun(deps, spec, now)
+	if last.IsZero() {
+		if useless > 0 {
+			log.Warn("daemon: no run record says when the service was last backed up, so a missed backup is not seen", "service", spec.Service, "records", useless)
+		}
+		return time.Time{}
+	}
+	r.mu.Lock()
+	coming := r.coming[backupKey(spec)] > 0
+	if spec.Stop && r.told[spec.Service].After(last) {
+		last = r.told[spec.Service]
+	}
+	r.mu.Unlock()
+	missed := slotSince(sched, job, last, now)
+	if coming || missed.IsZero() {
+		return time.Time{}
+	}
+	if spec.Stop {
+		r.tellMissed(sched, spec, job, missed, log, notifier)
+		return time.Time{}
+	}
+	next, _ := sched.Next(job, now) // it has answered for the slot
+	at := now.Add(catchUpAfter)
+	regular := !next.IsZero() && !next.After(at)
+	if regular {
+		at = next
+	}
+	log.Warn("daemon: a backup was missed, it runs now", "service", spec.Service, "missed", missed, "runs_at", at)
+	if regular {
+		return time.Time{}
+	}
+	return at
+}
+
+// stillMissed looks at the records again when a backup that catchUp asked for starts,
+// and reports whether it has work to do. It can have waited for hours, in which
+// another run has saved the service, or its container was made anew with ballast.stop.
+func (r *registry) stillMissed(sched *schedule.Scheduler, deps orchestrator.Deps, spec *discovery.BackupSpec, job schedule.Job, log *slog.Logger, notifier sender) bool {
+	now := sched.Now()
+	last, _ := lastRun(deps, spec, now)
+	if last.IsZero() {
+		return true // the records are gone, and a backup too many does no harm
+	}
+	missed := slotSince(sched, job, last, now)
+	if missed.IsZero() {
+		log.Info("daemon: the missed backup is not needed any more, the service has been backed up since", "service", spec.Service, "last", last)
+		return false
+	}
+	if spec.Stop {
+		r.tellMissed(sched, spec, job, missed, log, notifier)
+		return false
+	}
+	return true
+}
+
+// tellMissed says that the backup due at missed did not run and is not made up for.
+func (r *registry) tellMissed(sched *schedule.Scheduler, spec *discovery.BackupSpec, job schedule.Job, missed time.Time, log *slog.Logger, notifier sender) {
+	now := sched.Now()
+	next, _ := sched.Next(job, now)
+	r.mu.Lock()
+	r.told[spec.Service] = now
+	r.mu.Unlock()
+	log.Warn("daemon: a backup was missed, and ballast.stop keeps it from being made up for", "service", spec.Service, "missed", missed, "next", next)
+	body := fmt.Sprintf("The backup of %s due at %s did not run, because ballast or the container was not there. It is not made up for, because it would stop the container outside its schedule.",
+		spec.Service, missed.Format(alertTime))
+	if !next.IsZero() {
+		body += fmt.Sprintf(" The next one is at %s.", next.Format(alertTime))
+	}
+	notify(log, unlessMuted(spec, notifier), courier.LevelWarning, "Ballast: a backup was missed", body)
+}
+
+// alertTime is how an alert writes a time.
+const alertTime = "2006-01-02 15:04 MST"
+
 // begin marks the service of spec as being backed up to its repository until end is
 // called. ok is false when it is already: the job of a container that was made anew
 // can come while the one of the old container waits. That one saves the new
@@ -232,7 +386,7 @@ func (r *registry) current(spec *discovery.BackupSpec) *discovery.BackupSpec {
 func (r *registry) begin(spec *discovery.BackupSpec) (end func(), ok bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	key := spec.Service + "\x00" + repoKey(spec)
+	key := backupKey(spec)
 	if r.saving[key] {
 		return nil, false
 	}
@@ -262,7 +416,8 @@ func unlessMuted(spec *discovery.BackupSpec, to sender) sender {
 // name.
 //
 // A schedule label that does not work never costs the service its backup: it
-// runs on the global schedule instead, and an alert says so.
+// runs on the global schedule instead, and an alert says so. A slot that has passed
+// without a backup is made up for, see catchUp.
 func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, spec *discovery.BackupSpec, log *slog.Logger, notifier sender) {
 	r.mu.Lock()
 	if existing, ok := r.byService[spec.Service]; ok && existing.ContainerID != spec.ContainerID && r.down[existing.ContainerID] && !r.down[spec.ContainerID] {
@@ -298,35 +453,43 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 
 	job := schedule.Job{
 		Name:     spec.Service,
-		Schedule: spec.Schedule,
-		Before:   r.before(spec.Service, repoKey(spec), log, unlessMuted(spec, notifier)),
-		Run: func(ctx context.Context) {
-			end, ok := r.begin(spec)
-			if !ok {
-				log.Warn("daemon: a backup is left out, because another one of the service runs now or waits for its turn", "service", spec.Service)
+		Schedule: cmp.Or(spec.Schedule, deps.Config.Schedule),
+		Before:   r.beforeBackup(spec, log, unlessMuted(spec, notifier)),
+	}
+	catchesUp := false // the next run makes up for a missed slot
+	job.Run = func(ctx context.Context) {
+		makesUp := catchesUp
+		catchesUp = false
+		end, ok := r.begin(spec)
+		if !ok {
+			log.Warn("daemon: a backup is left out, because another one of the service runs now or waits for its turn", "service", spec.Service)
+			return
+		}
+		defer end()
+		r.turns.alone(ctx, spec.Service, repoKey(spec), log, unlessMuted(spec, notifier), func() {
+			// All that depends on the container comes after the wait, in which
+			// it can change.
+			spec := r.current(spec)
+			if makesUp && !r.stillMissed(sched, deps, spec, job, log, notifier) {
 				return
 			}
-			defer end()
-			r.turns.alone(ctx, spec.Service, repoKey(spec), log, unlessMuted(spec, notifier), func() {
-				// All that depends on the container comes after the wait, in which
-				// it can change.
-				spec := r.current(spec)
-				if spec.Stop {
-					defer r.hold(spec.ContainerID)()
-				}
-				if r.isDown(spec.ContainerID) {
-					defer r.look()
-				}
-				if err := orchestrator.RunBackup(ctx, spec, deps); err != nil {
-					log.Error("daemon: backup run failed", "service", spec.Service, "error", err)
-				}
-			})
-		},
+			if spec.Stop {
+				defer r.hold(spec.ContainerID)()
+			}
+			if r.isDown(spec.ContainerID) {
+				defer r.look()
+			}
+			if err := orchestrator.RunBackup(ctx, spec, deps); err != nil {
+				log.Error("daemon: backup run failed", "service", spec.Service, "error", err)
+			}
+		})
 	}
-	if job.Schedule == "" {
-		job.Schedule = deps.Config.Schedule
+	add := func() error {
+		job.First = r.catchUp(sched, deps, spec, job, log, notifier)
+		catchesUp = !job.First.IsZero()
+		return sched.Add(job)
 	}
-	err := sched.Add(job)
+	err := add()
 	if err != nil && spec.Schedule != "" {
 		log.Error("daemon: the service's schedule does not work, using the global one",
 			"service", spec.Service, "schedule", spec.Schedule, "using", deps.Config.Schedule, "error", err)
@@ -336,7 +499,7 @@ func (r *registry) register(sched *schedule.Scheduler, deps orchestrator.Deps, s
 					spec.Service, spec.Schedule, scheduleProblem(err), deps.Config.Schedule))
 		}
 		job.Schedule = deps.Config.Schedule
-		err = sched.Add(job)
+		err = add()
 	}
 	if err != nil {
 		log.Error("daemon: schedule job failed", "service", spec.Service, "error", err)

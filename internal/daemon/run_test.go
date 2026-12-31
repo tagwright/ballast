@@ -8,9 +8,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
@@ -28,6 +30,7 @@ import (
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/orchestrator"
+	"github.com/tagwright/ballast/internal/record"
 	"github.com/tagwright/core/runtime"
 	"github.com/tagwright/core/runtime/runtimetest"
 )
@@ -751,4 +754,562 @@ func waitForRunRecord(t *testing.T, dir string, timeout time.Duration) string {
 	}
 	t.Fatalf("no run record appeared under %s within %v", dir, timeout)
 	return ""
+}
+
+// outage is a daemon that comes back at 09:00 on January 2, 2000, the time of a
+// synctest bubble, after some time in which it was off.
+type outage struct {
+	rt   *scriptedRuntime
+	eng  *backupEngine
+	cfg  *config.Config
+	sent *maintCapture
+	zone *time.Location
+	logs syncBuffer
+
+	notifier *courier.Beacon
+	halt     func() error
+}
+
+// afterOutage runs f in a bubble at 09:00 on January 2, over containers on the global
+// schedule 0 3 * * *. f starts the daemon, which is stopped after it.
+func afterOutage(t *testing.T, f func(t *testing.T, o *outage), containers ...runtime.Container) {
+	t.Helper()
+	o := &outage{cfg: volumeConfig(t.TempDir(), "0 3 * * *"), rt: newScriptedRuntime(containers...), eng: &backupEngine{}, zone: time.UTC}
+	o.cfg.PruneSchedule, o.cfg.CheckSchedule = "@every 900h", "@every 900h"
+	o.notifier, o.sent = captureNotifier(t)
+	synctest.Test(t, func(t *testing.T) {
+		time.Sleep(33 * time.Hour)
+		f(t, o)
+		if o.halt != nil {
+			o.stop(t)
+		}
+	})
+}
+
+func (o *outage) start() {
+	o.halt = startDeps(Deps{Runtime: o.rt, Engine: o.eng, Notifier: o.notifier, Config: o.cfg,
+		Clock: func() time.Time { return time.Now().In(o.zone) }, Logger: slog.New(slog.NewJSONHandler(&o.logs, nil))})
+}
+
+func (o *outage) stop(t *testing.T) {
+	t.Helper()
+	if err := o.halt(); err != nil {
+		t.Error(err)
+	}
+	o.halt = nil
+}
+
+// on is the time that "02 09:10" stands for.
+func on(t *testing.T, when string) time.Time {
+	t.Helper()
+	at, err := time.Parse("2006-01-02 15:04", "2000-01-"+when)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return at
+}
+
+// until waits for a time and for the daemon to have dealt with what is due then.
+func (o *outage) until(t *testing.T, when string) {
+	t.Helper()
+	after(time.Until(on(t, when)))
+}
+
+// ran puts a run of service that began at when on record. change may be nil.
+func (o *outage) ran(t *testing.T, service, when string, change func(*record.Run)) {
+	t.Helper()
+	at := on(t, when)
+	run := &record.Run{RunID: "run-" + at.Format("0102150405"), HostID: "h_0000000000000000", Service: service, RepoID: "local:" + service,
+		StartedAt: at.Format(time.RFC3339)}
+	if change != nil {
+		change(run)
+	}
+	if _, err := record.Write(o.cfg.StateDir, run); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// backedUp compares when the backups of service began with want.
+func (o *outage) backedUp(t *testing.T, service string, want ...string) {
+	t.Helper()
+	o.eng.mu.Lock()
+	defer o.eng.mu.Unlock()
+	var got []string
+	for _, at := range o.eng.began[service] {
+		got = append(got, at.Format("02 15:04"))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("%s was backed up at %v, want %v", service, got, want)
+	}
+}
+
+// logged compares how often the log has text with want.
+func (o *outage) logged(t *testing.T, want int, text string) {
+	t.Helper()
+	if n := strings.Count(o.logs.String(), text); n != want {
+		t.Errorf("the log has %q %d times, want %d:\n%s", text, n, want, o.logs.String())
+	}
+}
+
+const (
+	missedLine = `"level":"WARN","msg":"daemon: a backup was missed, it runs now"`
+	stopLine   = `"level":"WARN","msg":"daemon: a backup was missed, and ballast.stop keeps it from being made up for"`
+)
+
+// TestRun_MissedBackup starts the daemon after an outage, with different schedules
+// and runs on record, and looks at the backups of the next day.
+func TestRun_MissedBackup(t *testing.T) {
+	labels := func(more ...string) map[string]string {
+		all := map[string]string{"ballast.enable": "true"}
+		for i := 0; i < len(more); i += 2 {
+			all[more[i]] = more[i+1]
+		}
+		return all
+	}
+	schedule := func(expr string) map[string]string { return labels("ballast.schedule", expr) }
+	tokyo, err := time.LoadLocation("Asia/Tokyo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ran := func(whens ...string) func(*testing.T, *outage) {
+		return func(t *testing.T, o *outage) {
+			for _, when := range whens {
+				o.ran(t, "app", when, nil)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		labels map[string]string
+		before func(t *testing.T, o *outage)
+		want   []string // the backups until 12:00 on January 3
+		log    string   // a line that the log has once, "" for none about a missed backup
+	}{
+		{"one slot", labels(), ran("01 03:00"), []string{"02 09:10", "03 03:00"}, missedLine + `,"service":"app","missed":"2000-01-02T03:00:00Z","runs_at":"2000-01-02T09:10:00Z"`},
+		{"many slots", schedule("0 * * * *"), ran("01 03:00"), nil, `"missed":"2000-01-01T04:00:00Z","runs_at":"2000-01-02T09:10:00Z"`},
+		{"none", labels(), ran("01 03:00", "02 03:00"), []string{"03 03:00"}, ""},
+		{"nothing on record", labels(), ran(), []string{"03 03:00"}, ""},
+		{"no state_dir", labels(), func(t *testing.T, o *outage) { ran("01 03:00")(t, o); o.cfg.StateDir = "" }, []string{"03 03:00"}, ""},
+
+		{"the last run failed", labels(), func(t *testing.T, o *outage) {
+			ran("01 03:00")(t, o)
+			o.ran(t, "app", "02 03:00", func(r *record.Run) { r.Exit = 1 })
+		}, []string{"03 03:00"}, ""},
+		{"missed after a failed run", labels(), func(t *testing.T, o *outage) {
+			o.ran(t, "app", "01 03:00", func(r *record.Run) { r.Exit = 1 })
+		}, []string{"02 09:10", "03 03:00"}, missedLine},
+		{"a run to another repository", labels(), func(t *testing.T, o *outage) {
+			o.ran(t, "app", "02 03:00", func(r *record.Run) { r.RepoID = "local:elsewhere" })
+		}, []string{"03 03:00"}, ""},
+		{"missed after a run to another destination", labels(), func(t *testing.T, o *outage) {
+			o.ran(t, "app", "01 03:00", func(r *record.Run) { r.RepoID = "attic:app" })
+		}, []string{"02 09:10", "03 03:00"}, missedLine},
+		{"a run of another host", labels(), func(t *testing.T, o *outage) {
+			ran("01 03:00")(t, o)
+			o.ran(t, "app", "02 03:00", func(r *record.Run) { r.HostID = "h_1111111111111111" })
+		}, []string{"02 09:10", "03 03:00"}, missedLine},
+		{"a run that is still to come", labels(), ran("01 03:00", "09 03:00"), []string{"02 09:10", "03 03:00"}, missedLine},
+		{"only runs that are still to come", labels(), ran("09 03:00"), []string{"03 03:00"}, "daemon: no run record says when the service was last backed up"},
+		{"a record that cannot be read", labels(), func(t *testing.T, o *outage) {
+			ran("01 03:00")(t, o)
+			damaged(t, o)
+		}, []string{"02 09:10", "03 03:00"}, missedLine},
+		{"only one that cannot be read", labels(), damaged, []string{"03 03:00"}, "daemon: no run record says when the service was last backed up"},
+
+		{"the regular slot is sooner", schedule("5 9 * * *"), ran("01 09:05"), nil, ""},
+		{"the regular slot is sooner, and one was missed", schedule("5 8,9 * * *"), ran("01 09:05"), []string{"02 09:05", "03 08:05", "03 09:05"}, `"missed":"2000-01-02T08:05:00Z","runs_at":"2000-01-02T09:05:00Z"`},
+		{"the regular slot is at the same moment", schedule("10 8,9 * * *"), ran("01 09:10"), []string{"02 09:10", "03 08:10", "03 09:10"}, missedLine},
+		{"the regular slot is a minute after", schedule("11 8,9 * * *"), ran("01 09:11"), []string{"02 09:10", "02 09:11", "03 08:11", "03 09:11"}, missedLine},
+		{"elapsed time", schedule("@every 12h"), ran("01 15:00"), []string{"02 09:10", "02 21:10", "03 09:10"}, `"missed":"2000-01-02T03:00:00Z"`},
+		{"elapsed time that is not over", schedule("@every 20h"), ran("01 15:00"), []string{"03 05:00"}, ""},
+		{"a schedule that does not work", schedule("@dialy"), ran("01 03:00"), []string{"02 09:10", "03 03:00"}, missedLine},
+		{"a period alias", schedule("@daily"), func(t *testing.T, o *outage) {
+			splay := true
+			o.cfg.Splay = &splay // app is at 03:04:29
+			ran("01 03:04")(t, o)
+		}, nil, missedLine},
+		{"a clock that is ahead of UTC", labels(), func(t *testing.T, o *outage) {
+			o.zone = tokyo
+			ran("01 18:00")(t, o) // 03:00 there, and the slot after it is still to come
+		}, []string{"02 18:00"}, ""},
+		{"a schedule with a time zone", schedule("CRON_TZ=Asia/Tokyo 0 3 * * *"), ran("01 17:59"), []string{"02 09:10", "02 18:00"}, `"missed":"2000-01-01T18:00:00Z"`},
+		{"a container that is down", labels(), func(t *testing.T, o *outage) {
+			ran("01 03:00")(t, o)
+			o.rt.containers[0].State = "exited"
+		}, []string{"02 09:10", "03 03:00"}, missedLine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			afterOutage(t, func(t *testing.T, o *outage) {
+				tc.before(t, o)
+				o.start()
+				o.until(t, "03 12:00")
+				switch tc.name {
+				case "many slots": // the one at 09:10, and then each hour
+					tc.want = []string{"02 09:10"}
+					for at := on(t, "02 10:00"); !at.After(time.Now()); at = at.Add(time.Hour) {
+						tc.want = append(tc.want, at.Format("02 15:04"))
+					}
+				case "a period alias":
+					tc.want = []string{"02 09:10", o.regular(t)}
+				case "the regular slot is sooner":
+					tc.want = []string{"02 09:05", "03 09:05"}
+				}
+				o.backedUp(t, "app", tc.want...)
+				if tc.log == "" {
+					o.logged(t, 0, "a backup was missed")
+					o.logged(t, 0, "no run record says")
+				} else {
+					o.logged(t, 1, tc.log)
+				}
+				if tc.name != "a schedule that does not work" {
+					checkAlerts(t, o.sent)
+				}
+			}, volumeContainer("app", tc.labels))
+		})
+	}
+}
+
+// damaged puts a run record that is cut short under app.
+func damaged(t *testing.T, o *outage) {
+	t.Helper()
+	dir := filepath.Join(o.cfg.StateDir, "runs", "app")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cut.json"), []byte(`{"record": "ballast.run.v1", "started_at": "2000-01-02T0`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// regular is when the last backup of app began, which has to be in the window that
+// the period aliases use.
+func (o *outage) regular(t *testing.T) string {
+	t.Helper()
+	o.eng.mu.Lock()
+	defer o.eng.mu.Unlock()
+	all := o.eng.began["app"]
+	if len(all) == 0 || all[len(all)-1].Hour() < 1 || all[len(all)-1].Hour() > 4 {
+		t.Fatalf("no backup in the window: %v", all)
+	}
+	return all[len(all)-1].Format("02 15:04")
+}
+
+// TestRun_CatchUpAndWhatComesBetween has something happen in the ten minutes before a
+// missed backup is made up for, or while it waits. There is one backup in all, of the
+// container that has the name then, and no slot is lost.
+func TestRun_CatchUpAndWhatComesBetween(t *testing.T) {
+	made := func(id, name string, more map[string]string) runtime.Container {
+		c := volumeContainer(name, maps.Clone(optedIn))
+		maps.Copy(c.Labels, more)
+		c.ID, c.Mounts[0].Source = id, "/var/lib/docker/volumes/"+id+"/_data"
+		return c
+	}
+	stop := map[string]string{"ballast.stop": "true"}
+	// busy has a prune of an hour come at 09:05, so the catch-up waits from 09:10 to
+	// 10:05. The regular slot is at 09:30.
+	busy := func(o *outage) {
+		o.cfg.Schedule, o.cfg.PruneSchedule, o.cfg.Concurrency = "30 9 * * *", "5 9 2 * *", 2
+		o.eng.maintain = func(context.Context, string) error { time.Sleep(time.Hour); return nil }
+	}
+	for _, tc := range []struct {
+		name   string
+		drive  func(t *testing.T, o *outage) // starts the daemon
+		want   []string                      // the backups of app until 12:00 on January 3
+		reads  string                        // the folder of the last one
+		missed int                           // lines that say one was missed
+		alerts []alert
+	}{
+		{"another run saves the service", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "02 09:08")
+			o.ran(t, "app", "02 09:07", nil)
+		}, []string{"03 03:00"}, "old", 1, nil},
+		{"another run saves the service, and fails", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "02 09:08")
+			o.ran(t, "app", "02 09:07", func(r *record.Run) { r.Exit = 1 })
+		}, []string{"03 03:00"}, "old", 1, nil},
+		{"the container is made anew", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "02 09:05")
+			o.rt.remove("old")
+			o.rt.start(made("new", "app", nil))
+		}, []string{"02 09:15", "03 03:00"}, "new", 2, nil},
+		{"the container is made anew after it was made up for", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "02 09:20")
+			o.rt.remove("old")
+			o.rt.start(made("new", "app", nil))
+		}, []string{"02 09:10", "03 03:00"}, "new", 1, nil},
+		{"the container is removed", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "02 09:05")
+			o.rt.remove("old")
+		}, nil, "", 1, nil},
+		{"the container is back after a slot", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "03 02:00")
+			o.rt.remove("old")
+			o.until(t, "03 04:00")
+			o.rt.start(made("new", "app", nil))
+		}, []string{"02 09:10", "03 04:10"}, "new", 2, nil},
+		{"a running container takes the name", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "02 09:05")
+			o.rt.start(made("new", "rival", map[string]string{"ballast.name": "app"}))
+			o.until(t, "02 09:06")
+			o.rt.die("old")
+		}, []string{"02 09:16", "03 03:00"}, "new", 2, []alert{
+			{courier.LevelError, []string{"rival is not backed up"}}, {courier.LevelError, []string{"rival, is backed up now"}}}},
+		{"a container that has the name loses it", func(t *testing.T, o *outage) {
+			o.rt.containers = append(o.rt.containers, made("new", "rival", map[string]string{"ballast.name": "app"}))
+			o.start()
+			o.until(t, "02 09:05")
+			o.rt.remove("old")
+		}, []string{"02 09:15", "03 03:00"}, "new", 2, []alert{{courier.LevelError, []string{"rival is not backed up"}}}},
+		{"the container is renamed", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "02 09:05")
+			o.rt.rename("old", "shop")
+			o.rt.start(made("old", "shop", nil))
+			o.until(t, "03 12:00")
+			o.backedUp(t, "shop", "03 03:00")
+		}, nil, "", 1, nil},
+		{"ballast starts again and again", func(t *testing.T, o *outage) {
+			for _, when := range []string{"02 09:05", "02 09:14", "02 09:20", "02 09:29"} {
+				o.start()
+				o.until(t, when)
+				o.stop(t)
+			}
+			o.start()
+		}, []string{"02 09:39", "03 03:00"}, "old", 5, nil},
+		{"ballast starts again when it was made up for", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "02 09:11")
+			o.stop(t)
+			o.start()
+		}, []string{"02 09:10", "03 03:00"}, "old", 1, nil},
+		{"it runs still at the regular slot", func(t *testing.T, o *outage) {
+			o.cfg.Schedule = "30 9 * * *"
+			o.eng.during = func(string) { time.Sleep(time.Hour) }
+			o.start()
+		}, []string{"02 09:10", "03 09:30"}, "old", 1, nil},
+		{"it waits still at the regular slot", func(t *testing.T, o *outage) {
+			busy(o)
+			o.start()
+		}, []string{"02 10:05", "03 09:30"}, "old", 1, nil},
+		{"it waits, and another run saves the service", func(t *testing.T, o *outage) {
+			busy(o)
+			o.start()
+			o.until(t, "02 09:50")
+			o.ran(t, "app", "02 09:45", nil)
+		}, []string{"03 09:30"}, "old", 1, nil},
+		// The regular slot that passed after that run is made up for all the same.
+		{"it waits, and another run saves the service before the regular slot", func(t *testing.T, o *outage) {
+			busy(o)
+			o.start()
+			o.until(t, "02 09:25")
+			o.ran(t, "app", "02 09:20", nil)
+		}, []string{"02 10:05", "03 09:30"}, "old", 1, nil},
+		{"it waits, and the records are gone", func(t *testing.T, o *outage) {
+			busy(o)
+			o.start()
+			o.until(t, "02 09:25")
+			if err := os.RemoveAll(filepath.Join(o.cfg.StateDir, "runs")); err != nil {
+				t.Error(err)
+			}
+		}, []string{"02 10:05", "03 09:30"}, "old", 1, nil},
+		{"it waits, and the container is made anew", func(t *testing.T, o *outage) {
+			busy(o)
+			o.start()
+			o.until(t, "02 09:15")
+			o.rt.remove("old")
+			o.rt.start(made("new", "app", nil))
+		}, []string{"02 10:05", "03 09:30"}, "new", 1, nil},
+		{"it waits, and the container is made anew with ballast.stop", func(t *testing.T, o *outage) {
+			busy(o)
+			o.cfg.Schedule = "30 8 * * *"
+			o.start()
+			o.until(t, "02 09:15")
+			o.rt.remove("old")
+			o.rt.start(made("new", "app", stop))
+		}, []string{"03 08:30"}, "new", 1, []alert{{courier.LevelWarning, []string{"a backup was missed", "2000-01-01 08:30 UTC", "2000-01-03 08:30 UTC"}}}},
+		// The backup of the slot is late, not missed.
+		{"the regular backup waits, and the container is made anew", func(t *testing.T, o *outage) {
+			busy(o)
+			o.ran(t, "app", "01 09:30", nil)
+			o.start()
+			o.until(t, "02 09:40")
+			o.rt.remove("old")
+			o.rt.start(made("new", "app", stop))
+		}, []string{"02 10:05", "03 09:30"}, "new", 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			afterOutage(t, func(t *testing.T, o *outage) {
+				o.ran(t, "app", "01 03:00", nil)
+				tc.drive(t, o)
+				o.until(t, "03 12:00")
+				o.backedUp(t, "app", tc.want...)
+				if got := o.eng.read("app"); tc.want != nil && !slices.Equal(got, []string{"/var/lib/docker/volumes/" + tc.reads + "/_data"}) {
+					t.Errorf("the last backup read %v, want the folder %s", got, tc.reads)
+				}
+				o.logged(t, tc.missed, missedLine)
+				checkAlerts(t, o.sent, tc.alerts...)
+			}, made("old", "app", nil))
+		})
+	}
+}
+
+// TestRun_MissedBackupOfAContainerToStop has ballast.stop. The container is not
+// stopped outside its schedule. One Warning tells of each time that a backup was
+// missed, and a container that is made anew does not bring it again.
+func TestRun_MissedBackupOfAContainerToStop(t *testing.T) {
+	app := volumeContainer("app", map[string]string{"ballast.enable": "true", "ballast.stop": "true"})
+	anew := app
+	anew.ID = "c-new"
+	told := func(due, next string) alert {
+		return alert{courier.LevelWarning, []string{"The backup of app due at " + due + " UTC did not run, because ballast or the container was not there. It is not made up for, because it would stop the container outside its schedule. The next one is at " + next + " UTC."}}
+	}
+	first := told("2000-01-02 03:00", "2000-01-03 03:00")
+	for _, tc := range []struct {
+		name  string
+		drive func(t *testing.T, o *outage)
+		want  []string // the backups until 12:00 on January 3
+		lines int
+		told  []alert
+	}{
+		{"one slot", func(t *testing.T, o *outage) { o.start() }, []string{"03 03:00"}, 1, []alert{first}},
+		{"it is made anew", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "02 09:05")
+			o.rt.remove(app.ID)
+			o.rt.start(anew)
+		}, []string{"03 03:00"}, 1, []alert{first}},
+		{"it is away over the next slot too", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "03 02:00")
+			o.rt.remove(app.ID)
+			o.until(t, "03 04:00")
+			o.rt.start(anew)
+		}, nil, 2, []alert{first, told("2000-01-03 03:00", "2000-01-04 03:00")}},
+		{"it is made anew without ballast.stop", func(t *testing.T, o *outage) {
+			o.start()
+			o.until(t, "02 09:05")
+			o.rt.remove(app.ID)
+			plain := volumeContainer("app", optedIn)
+			plain.ID = anew.ID
+			o.rt.start(plain)
+		}, []string{"02 09:15", "03 03:00"}, 1, []alert{first}},
+		{"the regular slot is sooner than ten minutes", func(t *testing.T, o *outage) {
+			o.cfg.Schedule = "5 9 * * *"
+			o.ran(t, "app", "01 09:04", nil)
+			o.start()
+		}, []string{"02 09:05", "03 09:05"}, 1, []alert{told("2000-01-01 09:05", "2000-01-02 09:05")}},
+		{"the alerts are muted", func(t *testing.T, o *outage) {
+			o.rt.containers[0].Labels = maps.Clone(app.Labels)
+			o.rt.containers[0].Labels["ballast.notify.suppress"] = "true"
+			o.start()
+		}, []string{"03 03:00"}, 1, nil},
+		{"none was missed", func(t *testing.T, o *outage) {
+			o.ran(t, "app", "02 03:00", nil)
+			o.start()
+		}, []string{"03 03:00"}, 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			afterOutage(t, func(t *testing.T, o *outage) {
+				o.ran(t, "app", "01 03:00", nil)
+				tc.drive(t, o)
+				o.until(t, "03 12:00")
+				o.backedUp(t, "app", tc.want...)
+				if stops, _ := o.rt.stopsAndStarts(); tc.name != "it is made anew without ballast.stop" && stops != len(tc.want) {
+					t.Errorf("the container was stopped %d times, want %d", stops, len(tc.want))
+				}
+				o.logged(t, tc.lines, stopLine)
+				checkAlerts(t, o.sent, tc.told...)
+			}, app)
+		})
+	}
+}
+
+// TestRun_ManyMissedBackups has 40 services miss their slot. With one worker they are
+// backed up one after the other, each once, and again at their next slot. The jobs
+// beside the backups are not made up for.
+func TestRun_ManyMissedBackups(t *testing.T) {
+	var all []runtime.Container
+	for i := range 40 {
+		all = append(all, volumeContainer(fmt.Sprintf("app-%02d", i), map[string]string{"ballast.enable": "true",
+			"ballast.verify.probe": "true", "ballast.verify.schedule": "0 4 * * *"}))
+	}
+	afterOutage(t, func(t *testing.T, o *outage) {
+		o.cfg.PruneSchedule, o.cfg.CheckSchedule = "0 5 * * *", "0 6 * * *"
+		o.eng.during = func(string) { time.Sleep(2 * time.Minute) }
+		for _, c := range all {
+			o.ran(t, c.Name, "01 03:00", nil)
+		}
+		o.start()
+		o.until(t, "03 02:59")
+		var want []string
+		var got []string
+		for i, c := range all {
+			want = append(want, on(t, "02 09:10").Add(time.Duration(i)*2*time.Minute).Format("02 15:04"))
+			for _, at := range o.eng.began[c.Name] {
+				got = append(got, at.Format("02 15:04"))
+			}
+			if n := o.eng.count(c.Name); n != 1 {
+				t.Errorf("%s was backed up %d times, want 1", c.Name, n)
+			}
+		}
+		if slices.Sort(got); !slices.Equal(got, want) {
+			t.Errorf("backups began at %v, want %v", got, want)
+		}
+		verifies, _ := filepath.Glob(filepath.Join(o.cfg.StateDir, "verifies", "*", "*.json"))
+		if _, prunes, checks := o.eng.totals(); prunes+checks+len(verifies) != 0 {
+			t.Errorf("%d prunes, %d checks and %d restore tests before their slot, want none", prunes, checks, len(verifies))
+		}
+		o.until(t, "03 04:59")
+		for _, c := range all {
+			if n := o.eng.count(c.Name); n != 2 {
+				t.Errorf("%s was backed up %d times by the next day, want 2", c.Name, n)
+			}
+		}
+		o.logged(t, 40, missedLine)
+		o.logged(t, 0, "skipping overlapping run")
+	}, all...)
+}
+
+// TestRun_CatchUpThatFails has the container of a dump down when a missed backup is
+// made up for. The run fails with the usual Error, and that is not a missed backup, so
+// another start of the daemon does not try again before the next slot.
+func TestRun_CatchUpThatFails(t *testing.T) {
+	db := volumeContainer("db", map[string]string{"ballast.enable": "true", "ballast.volumes": "none", "ballast.stream.dump.command": "pg_dumpall"})
+	db.State = "exited"
+	afterOutage(t, func(t *testing.T, o *outage) {
+		o.cfg.EnableExec = true
+		o.rt.Faults.Exec = errors.New("container c-db is not running")
+		o.ran(t, "db", "01 03:00", nil)
+		failures := func() (n int) {
+			for _, sent := range o.sent.notifications() {
+				if sent.Title == "Backup FAILED: db" && sent.Level == courier.LevelError && strings.Contains(sent.Body, "is not running") {
+					n++
+				}
+			}
+			return n
+		}
+		o.start()
+		o.until(t, "02 09:11")
+		if n := failures(); n != 1 {
+			t.Errorf("%d alerts about the failed backup, want 1: %+v", n, o.sent.notifications())
+		}
+		o.stop(t)
+		o.start()
+		o.until(t, "03 02:59")
+		if n := failures(); n != 1 {
+			t.Errorf("%d alerts after another start, want 1", n)
+		}
+		o.until(t, "03 03:01")
+		if n := failures(); n != 2 {
+			t.Errorf("%d alerts after the next slot, want 2", n)
+		}
+		o.logged(t, 1, missedLine)
+	}, db)
 }
