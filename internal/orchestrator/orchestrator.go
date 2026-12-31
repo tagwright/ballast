@@ -11,11 +11,14 @@
 package orchestrator
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -105,6 +108,69 @@ type Deps struct {
 	// Stdout is where the JSON run record is emitted when JSON is true. A nil
 	// Stdout falls back to os.Stdout.
 	Stdout io.Writer
+
+	// InContainer says that ballast runs in a container, so that a link that
+	// leads to a path of its image is left out of the backup, see
+	// discovery.Own. Nothing in ballast or in core can tell, so nothing sets it
+	// yet, and the rule that needs it is off.
+	InContainer bool
+
+	// MountInfo is the file the mount table is read from when InContainer is
+	// set. Empty is /proc/self/mountinfo.
+	MountInfo string
+}
+
+// ownPaths is what ballast holds as its own, for a link that did not lead to its
+// data: the folders of its secrets and state, of its config file, and the local
+// destinations. The mount table is read only when ballast runs in a container,
+// and one that cannot be read leaves only the folders.
+func (d Deps) ownPaths(log *slog.Logger) discovery.Own {
+	own := discovery.Own{InContainer: d.InContainer}
+	own.Dirs = append(own.Dirs, d.StateDir)
+	if cfg := d.Config; cfg != nil {
+		own.Dirs = append(own.Dirs, cfg.SecretsDir, cfg.StateDir)
+		if cfg.File != "" {
+			if file, err := filepath.Abs(cfg.File); err == nil {
+				// A config file at the top has the whole file system for a folder,
+				// and all of it is not ballast's own.
+				if dir := filepath.Dir(file); dir != "/" {
+					own.Dirs = append(own.Dirs, dir)
+				} else {
+					own.Dirs = append(own.Dirs, file)
+				}
+			}
+		}
+		for _, dest := range cfg.Destinations {
+			if p, ok := localPath(dest.URL); ok {
+				own.Dirs = append(own.Dirs, p)
+			}
+		}
+	}
+	if d.InContainer {
+		file := cmp.Or(d.MountInfo, "/proc/self/mountinfo")
+		table, err := os.ReadFile(file)
+		if err != nil {
+			log.Warn("orchestrator: the mount table cannot be read, so a link to a path of ballast's image is not told from the data",
+				"file", file, "error", err)
+		}
+		own.MountInfo = string(table)
+	}
+	return own
+}
+
+// localPath is the absolute path of a destination url that is a folder on the
+// machine ballast runs on, as restic reads it: a path, or one after "local:".
+// Any other scheme, such as "s3:" or "sftp:", is not.
+func localPath(url string) (string, bool) {
+	url = strings.TrimPrefix(url, "local:")
+	if url == "" {
+		return "", false
+	}
+	if i := strings.IndexAny(url, ":/"); i >= 0 && url[i] == ':' {
+		return "", false
+	}
+	p, err := filepath.Abs(url)
+	return p, err == nil
 }
 
 // logger returns d.Logger, falling back to slog.Default() if unset.
@@ -176,7 +242,7 @@ func RunBackup(ctx context.Context, spec *discovery.BackupSpec, d Deps) error {
 
 	if runErr == nil {
 		// From here on spec has the paths that are backed up.
-		spec, out.linkErr = discovery.ResolveLinks(spec, d.Config.HostRoots)
+		spec, out.linkErr = discovery.ResolveLinks(spec, d.Config.HostRoots, d.ownPaths(log))
 		runErr = runBackupSteps(ctx, spec, repo, d, log, out)
 	}
 

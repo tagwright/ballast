@@ -307,7 +307,7 @@ func (r *run) linkedManifest(snapshotID string) *manifest.Manifest {
 // only when the snapshot has what it leads to, or does not say what it has.
 func (r *run) specAsSaved(snap engine.Snapshot, m *manifest.Manifest) *discovery.BackupSpec {
 	links := map[string]string{}
-	now, _ := discovery.ResolveLinks(r.spec, r.d.HostRoots)
+	now, _ := discovery.ResolveLinks(r.spec, r.d.HostRoots, discovery.Own{})
 	for i, p := range r.spec.Paths {
 		if m != nil && m.Links[p] != "" {
 			links[p] = m.Links[p]

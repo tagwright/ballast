@@ -107,8 +107,10 @@ func runBackupSteps(ctx context.Context, spec *discovery.BackupSpec, repo engine
 				// the snapshot captured.
 				recordManifest(ctx, spec, repo, d, log, out)
 			}
-			err = combine(err, out.linkErr)
 		}
+		// Also when every path was left out, so that the run fails on the link
+		// and not on the snapshot there is none of.
+		err = combine(err, out.linkErr)
 		for _, stream := range spec.Streams {
 			so, serr := runStreamBackup(ctx, spec, stream, repo, d)
 			out.streams = append(out.streams, so)

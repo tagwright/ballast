@@ -250,3 +250,26 @@ func TestLoadCheckReadDataSchedule(t *testing.T) {
 	t.Setenv("BALLAST_CHECK_READ_DATA_SCHEDULE", "0 8 1 * *")
 	load(path, "0 8 1 * *")
 }
+
+// Config.File is the path the config came from, as it was given, and nothing for
+// a config of no file. A file that is not there is still the one that was asked
+// for.
+func TestLoadKeepsTheConfigFilePath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ballast.yml")
+	if err := os.WriteFile(path, []byte("splay: false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, path string }{
+		{"a file", path},
+		{"a file that is not there", path + ".gone"},
+		{"none", ""},
+	} {
+		cfg, err := Load(tc.path)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", tc.name, err)
+		}
+		if cfg.File != tc.path {
+			t.Errorf("%s: File = %q, want %q", tc.name, cfg.File, tc.path)
+		}
+	}
+}

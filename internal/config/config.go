@@ -202,6 +202,10 @@ type Config struct {
 	// without: a key it does not know, or a named file that does not exist. None
 	// of them stops ballast, so whoever loads the config has to report them.
 	Warnings []string `yaml:"-"`
+
+	// File is the path Load was given for the config file, as it was given. It is
+	// empty for a config that came from no file.
+	File string `yaml:"-"`
 }
 
 // Default values applied to any Config that leaves the corresponding field
@@ -238,7 +242,7 @@ const defaultDockerVolumesRoot = "/var/lib/docker/volumes"
 // (no config file at all) works. A path that does not exist, and a key in the
 // file that ballast does not know, are in Config.Warnings.
 func Load(path string) (*Config, error) {
-	cfg := &Config{}
+	cfg := &Config{File: path}
 
 	if path != "" {
 		data, err := os.ReadFile(path)

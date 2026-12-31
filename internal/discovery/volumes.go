@@ -194,14 +194,25 @@ const maxLinks = 40
 // one step at a time through hostRoots and never as it stands, since inside
 // ballast the same path can be a folder of ballast's own, its secrets included.
 // A path that cannot be followed stays what it was, and the error names the link
-// and the host_roots entry it needs. A path that needs no change keeps its exact
-// spelling, because restic counts another path as another series of snapshots.
-func ResolveLinks(spec *BackupSpec, hostRoots map[string]string) (*BackupSpec, error) {
+// and the host_roots entry it needs, unless what it leads to inside ballast is
+// ballast's own, see Own. Then it is left out of the paths, and the error says so.
+// A path that needs no change keeps its exact spelling, because restic counts
+// another path as another series of snapshots.
+//
+// The zero Own leaves nothing out, which is what a caller that only wants to know
+// where the links lead asks for. The paths are then as many as before, in the same
+// order.
+func ResolveLinks(spec *BackupSpec, hostRoots map[string]string, own Own) (*BackupSpec, error) {
 	links := map[string]string{}
 	var problems []error
+	var left []int
 	for i, source := range spec.Sources {
 		data, err := followLinks(source, spec.Paths[i], hostRoots)
 		if err != nil {
+			if own.holds(spec.Paths[i]) {
+				err = fmt.Errorf("%w. %s", err, nothingSaved)
+				left = append(left, i)
+			}
 			problems = append(problems, err)
 			continue
 		}
@@ -209,8 +220,135 @@ func ResolveLinks(spec *BackupSpec, hostRoots map[string]string) (*BackupSpec, e
 			links[spec.Paths[i]] = data
 		}
 	}
-	return FollowLinks(spec, links), errors.Join(problems...)
+	out := FollowLinks(spec, links)
+	if len(left) > 0 {
+		out.Paths = dropIndexes(out.Paths, left)
+		out.Sources = dropIndexes(spec.Sources, left)
+	}
+	return out, errors.Join(problems...)
 }
+
+// nothingSaved ends the error of a link whose path was left out.
+const nothingSaved = "Nothing of it was saved, because that path is ballast's own inside its container."
+
+// dropIndexes returns s without the elements at the indexes, which are in order.
+func dropIndexes(s []string, indexes []int) []string {
+	out := make([]string, 0, len(s)-len(indexes))
+	for i, v := range s {
+		if !slices.Contains(indexes, i) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// Own says what is ballast's own, for a path that a link failed to lead to the
+// data. restic would save what lies at that path inside ballast, and that is
+// ballast's own when:
+//
+//  1. ballast runs in a container, and the mount that covers the path is the
+//     container's root, so the path is part of its image, or is at /proc, /sys or
+//     /dev, or
+//  2. the path is, lies in, or contains one of Dirs.
+//
+// A folder that ballast mounts at the same path as the host has it is a mount of
+// its own and is none of this, so its real data is saved.
+type Own struct {
+	// Dirs are the folders of ballast's own: its secrets, its state, the folder of
+	// its config file and the local destinations.
+	Dirs []string
+
+	// InContainer is whether ballast runs in a container. Only then does 1 hold,
+	// since a ballast on a host has everything under /, and there the path is the
+	// real data.
+	InContainer bool
+
+	// MountInfo is the mount table in the form of /proc/self/mountinfo. Without
+	// it, which is what an unreadable one gives, only 2 holds.
+	MountInfo string
+}
+
+// holds reports whether what path leads to inside ballast is ballast's own. A
+// path that leads nowhere has nothing in it to save.
+func (o Own) holds(path string) bool {
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	if o.InContainer && o.inImage(real) {
+		return true
+	}
+	for _, dir := range o.Dirs {
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		forms := []string{filepath.Clean(dir)}
+		if r, err := filepath.EvalSymlinks(dir); err == nil && r != forms[0] {
+			forms = append(forms, r)
+		}
+		for _, f := range forms {
+			if inside(real, f) || inside(f, real) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// inside reports whether p is dir or lies in it. A name that only starts like dir
+// does not, /database is no part of /data.
+func inside(p, dir string) bool {
+	return p == dir || dir == "/" || strings.HasPrefix(p, dir+"/")
+}
+
+// inImage reports whether the mount that covers p is the root of the container,
+// or lies at /proc, /sys or /dev. With no mount that covers it, which a table
+// that is empty or not in the form has none of, it is not.
+func (o Own) inImage(p string) bool {
+	covering, found := "", false
+	for _, line := range strings.Split(o.MountInfo, "\n") {
+		// Field 5 is the mount point. A space or another odd byte in it is written as
+		// an octal escape, so the fields can be split at spaces.
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		point := unescapeMount(fields[4])
+		// The longest one wins. Mounts stacked on one point all have the same text,
+		// so which of them is on top makes no difference here.
+		if point != "" && inside(p, point) && (!found || len(point) > len(covering)) {
+			covering, found = point, true
+		}
+	}
+	if !found {
+		return false
+	}
+	for _, own := range []string{"/", "/proc", "/sys", "/dev"} {
+		if covering == own || own != "/" && inside(covering, own) {
+			return true
+		}
+	}
+	return false
+}
+
+// unescapeMount reads the \040 style escapes of a mount point in mountinfo.
+func unescapeMount(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) && isOctal(s[i+1]) && isOctal(s[i+2]) && isOctal(s[i+3]) {
+			b.WriteByte((s[i+1]-'0')<<6 | (s[i+2]-'0')<<3 | (s[i+3] - '0'))
+			i += 3
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func isOctal(c byte) bool { return c >= '0' && c <= '7' }
 
 // FollowLinks returns spec with links in place: each of its paths that links has
 // is replaced by what links has for it. The path verify is to include moves

@@ -9,11 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/tagwright/core/runtime"
 
+	"github.com/tagwright/ballast/internal/config"
 	"github.com/tagwright/ballast/internal/discovery"
 	"github.com/tagwright/ballast/internal/engine"
 	"github.com/tagwright/ballast/internal/manifest"
@@ -39,7 +41,8 @@ func newLinkedHost(t *testing.T) *linkedHost {
 
 func (h *linkedHost) path(p string) string { return filepath.Join(h.dir, p) }
 
-func (h *linkedHost) file(p, body string) {
+// file makes the file at p, and gives its path.
+func (h *linkedHost) file(p, body string) string {
 	h.t.Helper()
 	if err := os.MkdirAll(filepath.Dir(h.path(p)), 0o755); err != nil {
 		h.t.Fatal(err)
@@ -47,6 +50,7 @@ func (h *linkedHost) file(p, body string) {
 	if err := os.WriteFile(h.path(p), []byte(body), 0o644); err != nil {
 		h.t.Fatal(err)
 	}
+	return h.path(p)
 }
 
 // link puts a symlink at p that says target, as the host reads it.
@@ -63,6 +67,7 @@ func (h *linkedHost) run(eng engine.Engine, source string) (*discovery.BackupSpe
 	h.t.Helper()
 	_, d := labeledRun(h.t, eng, nil)
 	d.StateDir = h.path("own/state")
+	d.Config.SecretsDir = h.path("own/secrets")
 	d.Config.HostRoots = map[string]string{"/srv": h.path("srv"), "/mnt/disk": h.path("disk")}
 	return h.discover(d, source)
 }
@@ -90,6 +95,7 @@ func TestSymlinkedMount(t *testing.T) {
 		set    func(h *linkedHost)
 		want   string   // what is backed up, on ballast's side
 		failed []string // what the run's error says, nothing for a run that passes
+		left   bool     // the path of the mount is left out of the backup, as it is ballast's own
 	}{
 		{name: "no link", source: "/srv/app", want: "srv/app",
 			set: func(h *linkedHost) { h.file("srv/app/f", "x") }},
@@ -163,8 +169,8 @@ func TestSymlinkedMount(t *testing.T) {
 				h.link("host/var/lib", "/data/lib")
 			}},
 		{name: "the same, and the link names a path of ballast's own", source: "/var/lib/secrets", want: "host/var/lib/secrets",
-			roots:  map[string]string{"/": "host", "/var/lib": "host/var/lib"},
-			failed: []string{"/var/lib/secrets", "host_roots"},
+			roots: map[string]string{"/": "host", "/var/lib": "host/var/lib"},
+			left:  true, failed: []string{"/var/lib/secrets", "host_roots"},
 			set: func(h *linkedHost) {
 				h.file(own+"/key", "ballast's own")
 				h.file("host/var/f", "x")
@@ -181,14 +187,14 @@ func TestSymlinkedMount(t *testing.T) {
 			set: func(h *linkedHost) { h.file("disk2/photos/f", "x"); h.link("srv/app", "/mnt/disk2/photos") }},
 		{name: "to nothing", source: "/srv/app", want: "srv/app", failed: []string{"/srv/app", "/mnt/disk/gone", "host_roots"},
 			set: func(h *linkedHost) { h.link("srv/app", "/mnt/disk/gone") }},
-		{name: "a path of ballast's own", source: "/srv/app", want: "srv/app", failed: []string{"/srv/app", "host_roots"},
+		{name: "a path of ballast's own", source: "/srv/app", want: "srv/app", left: true, failed: []string{"/srv/app", "host_roots"},
 			set: func(h *linkedHost) { h.file(own+"/key", "ballast's own"); h.link("srv/app", h.path(own)) }},
-		{name: "ballast's own state folder", source: "/srv/app", want: "srv/app", failed: []string{"/srv/app", "host_roots"},
+		{name: "ballast's own state folder", source: "/srv/app", want: "srv/app", left: true, failed: []string{"/srv/app", "host_roots"},
 			set: func(h *linkedHost) {
 				h.file("own/state/host_id", "ballast's own")
 				h.link("srv/app", h.path("own/state"))
 			}},
-		{name: "a climb out of the root to a path of ballast's own", source: "/srv/app", want: "srv/app", failed: []string{"/srv/app", "host_roots"},
+		{name: "a climb out of the root to a path of ballast's own", source: "/srv/app", want: "srv/app", left: true, failed: []string{"/srv/app", "host_roots"},
 			set: func(h *linkedHost) { h.file(own+"/key", "ballast's own"); h.link("srv/app", "../"+own) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -215,6 +221,12 @@ func TestSymlinkedMount(t *testing.T) {
 			}
 
 			paths := []string{h.path(tc.want), h.path("srv/other")}
+			if tc.left {
+				paths = paths[1:]
+				if !strings.Contains(err.Error(), "Nothing of it was saved, because that path is ballast's own inside its container.") {
+					t.Errorf("the error %q does not say that nothing of it was saved", err)
+				}
+			}
 			if len(eng.backups) != 1 || !reflect.DeepEqual(eng.backups[0].Paths, paths) {
 				t.Errorf("backed up %+v, want %v", eng.backups, paths)
 			}
@@ -243,7 +255,7 @@ func TestSymlinkedMount(t *testing.T) {
 				t.Errorf("manifest = %+v, want %d files", entries, want)
 			}
 			for _, e := range entries {
-				if strings.Contains(e.Path, "/own/") || !strings.HasPrefix(e.Path, paths[0]) && !strings.HasPrefix(e.Path, paths[1]) {
+				if strings.Contains(e.Path, "/own/") || !slices.ContainsFunc(paths, func(p string) bool { return strings.HasPrefix(e.Path, p) }) {
 					t.Errorf("the manifest holds %s, which is not of the service", e.Path)
 				}
 			}
@@ -279,5 +291,156 @@ func TestSymlinkedMountUnderTheWholeHost(t *testing.T) {
 	}
 	if want := []string{h.path("host/opt/photos")}; !reflect.DeepEqual(eng.backups[0].Paths, want) {
 		t.Errorf("backed up %v, want %v", eng.backups[0].Paths, want)
+	}
+}
+
+// A service whose only mount is a link to a path of ballast's own has nothing
+// left to save. The run fails on the link, which is what the operator can fix,
+// and not on a missing snapshot. The old snapshots stay.
+func TestLeftOutPathAloneFailsOnTheLink(t *testing.T) {
+	h := newLinkedHost(t)
+	h.file("own/secrets/key", "ballast's own")
+	h.link("srv/app", h.path("own/secrets"))
+	eng := leftRepo()
+	_, d := h.run(eng, "/srv/app")
+	spec, _, err := discovery.Discover(runtime.Container{ID: "c1", Name: "app", State: "running",
+		Labels: map[string]string{"ballast.enable": "true", "ballast.password-secret": "pw"},
+		Mounts: []runtime.Mount{{Type: runtime.MountBind, Source: "/srv/app", Destination: "/data"}}}, d.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = RunBackup(context.Background(), spec, d)
+	if err == nil || strings.Contains(err.Error(), errNoSnapshot.Error()) {
+		t.Fatalf("RunBackup = %v, want the link as the reason", err)
+	}
+	for _, text := range []string{"/srv/app", "host_roots", "Nothing of it was saved"} {
+		if !strings.Contains(err.Error(), text) {
+			t.Errorf("the error %q does not say %q", err, text)
+		}
+	}
+	if len(eng.backups) != 0 || len(eng.deleted) != 0 {
+		t.Errorf("backed up %+v and deleted %v, want neither", eng.backups, eng.deleted)
+	}
+	rec := readRunRecord(t, d.StateDir, "app")
+	if rec.Error == nil || strings.Contains(*rec.Error, errNoSnapshot.Error()) || !strings.Contains(*rec.Error, "Nothing of it was saved") {
+		t.Errorf("record error = %v, want the link as the reason", rec.Error)
+	}
+}
+
+// mountTable is a mountinfo with a mount at each of the points, in the form a
+// kernel writes it.
+func mountTable(points ...string) string {
+	var b strings.Builder
+	for i, p := range points {
+		fmt.Fprintf(&b, "%d 1 0:%d / %s rw,relatime shared:1 - ext4 /dev/sda1 rw\n", 20+i, 20+i, p)
+	}
+	return b.String()
+}
+
+// What ballast holds as its own is read from its settings: the folder of the
+// config file and a local destination are left out like the secrets, a
+// destination on a server is not, and the mount table decides the rest only for a
+// ballast that runs in a container.
+func TestLeftOutPathsAreBallastsOwn(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		to   string                       // what /srv/app leads to, by its path on ballast's side
+		set  func(h *linkedHost, d *Deps) // the settings of the run
+		left bool
+	}{
+		{name: "the folder of the config file", to: "own/conf", left: true,
+			set: func(h *linkedHost, d *Deps) { d.Config.File = h.path("own/conf/ballast.yml") }},
+		{name: "a file in the folder of the config file", to: "own/conf/ballast.yml", left: true,
+			set: func(h *linkedHost, d *Deps) { d.Config.File = h.path("own/conf/ballast.yml") }},
+		{name: "the config file, given with a path that is not clean", to: "own/conf", left: true,
+			set: func(h *linkedHost, d *Deps) { d.Config.File = h.path("own/x/../conf/./ballast.yml") }},
+		{name: "a config file at the top of the file system, which is not all of it ballast's own", to: "repos",
+			set: func(h *linkedHost, d *Deps) { d.Config.File = "/ballast.yml" }},
+		{name: "a config file nobody gave", to: "own/conf",
+			set: func(h *linkedHost, d *Deps) {}},
+		{name: "a local destination", to: "repos", left: true,
+			set: func(h *linkedHost, d *Deps) {
+				d.Config.Destinations["local"] = config.Destination{URL: h.path("repos")}
+			}},
+		{name: "a local destination with local:", to: "repos", left: true,
+			set: func(h *linkedHost, d *Deps) {
+				d.Config.Destinations["local"] = config.Destination{URL: "local:" + h.path("repos")}
+			}},
+		{name: "a destination that is a server", to: "repos",
+			set: func(h *linkedHost, d *Deps) {
+				d.Config.Destinations["local"] = config.Destination{URL: "sftp:backup@" + h.path("repos")}
+			}},
+		{name: "the settings of the state in the config and not in the run", to: "own/state", left: true,
+			set: func(h *linkedHost, d *Deps) { d.StateDir, d.Config.StateDir = "", h.path("own/state") }},
+
+		// The image is ballast's own only in a container, and only when the table
+		// can be read.
+		{name: "the image, in a container", to: "img", left: true,
+			set: func(h *linkedHost, d *Deps) {
+				d.InContainer, d.MountInfo = true, h.file("mountinfo", mountTable("/", h.path("vol")))
+			}},
+		{name: "the image, not in a container", to: "img",
+			set: func(h *linkedHost, d *Deps) { d.MountInfo = h.file("mountinfo", mountTable("/", h.path("vol"))) }},
+		{name: "the image, in a container with no table to read", to: "img",
+			set: func(h *linkedHost, d *Deps) { d.InContainer, d.MountInfo = true, h.path("no-such-table") }},
+		{name: "a folder that is mounted at the same path", to: "vol",
+			set: func(h *linkedHost, d *Deps) {
+				d.InContainer, d.MountInfo = true, h.file("mountinfo", mountTable("/", h.path("vol")))
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newLinkedHost(t)
+			h.file("own/conf/ballast.yml", "x")
+			h.file("own/state/f", "x")
+			h.file("repos/config", "x")
+			h.file("img/etc", "x")
+			h.file("vol/data", "x")
+			h.link("srv/app", h.path(tc.to))
+			eng := leftRepo()
+			_, d := h.run(eng, "/srv/app")
+			tc.set(h, &d)
+			spec, d := h.discover(d, "/srv/app")
+			err := RunBackup(context.Background(), spec, d)
+			if err == nil || !strings.Contains(err.Error(), "/srv/app") {
+				t.Fatalf("RunBackup = %v, want a failure that names the link", err)
+			}
+			want := []string{h.path("srv/app"), h.path("srv/other")}
+			if tc.left {
+				want = want[1:]
+			}
+			if len(eng.backups) != 1 || !reflect.DeepEqual(eng.backups[0].Paths, want) {
+				t.Errorf("backed up %+v, want %v", eng.backups, want)
+			}
+			if got := strings.Contains(err.Error(), "Nothing of it was saved"); got != tc.left {
+				t.Errorf("the error %q says nothing was saved: %v, want %v", err, got, tc.left)
+			}
+			if len(eng.deleted) != 0 {
+				t.Errorf("deleted %v in a run that failed", eng.deleted)
+			}
+		})
+	}
+}
+
+func TestLocalPath(t *testing.T) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for url, want := range map[string]string{
+		"/repos":              "/repos",
+		"/repos/../backups/x": "/backups/x",
+		"local:/repos":        "/repos",
+		"repos/x":             filepath.Join(cwd, "repos/x"),
+		"":                    "",
+		"local:":              "",
+		"s3:https://h/bucket": "",
+		"sftp:u@h:/repos":     "",
+		"rest:http://h:8000/": "",
+		"rclone:remote:path":  "",
+	} {
+		if got, ok := localPath(url); got != want || ok != (want != "") {
+			t.Errorf("localPath(%q) = %q, %v, want %q", url, got, ok, want)
+		}
 	}
 }
