@@ -995,8 +995,10 @@ func TestLineWriterKeepsAtMostMaxOfALine(t *testing.T) {
 // 64 MB of stderr from a restic that fails take less than 5 MB of heap, and the check
 // still has its verdict, which comes at the end. Its message is the start of the
 // stderr. The heap is the most that is live while the command runs, above what was
-// live before, after a collection every 20 ms. What was allocated in all is only
-// logged: under -race the regexp pools drop what they hold, and it varies.
+// live before, after a collection every 20 ms. It is also what the reading makes
+// into garbage, which has to stay small: a collection that runs while garbage is
+// made counts what is made during it as live, so a regexp over every line, which
+// makes some KB each, put the heap at 4 to 24 MB, for 1 MB of stderr as for 64.
 func TestCheckTakesNoMemoryForItsStderr(t *testing.T) {
 	const size = 64 << 20
 	bin, _ := scriptRestic(t, `i=0; while [ $i -lt 3 ]; do echo 'List(data) failed: first lines'; i=$((i+1)); done >&2
@@ -1043,5 +1045,9 @@ exit 1`)
 	t.Logf("64 MB of stderr: heap grew by %d bytes at most, %d bytes were allocated", grew, made)
 	if grew >= limit {
 		t.Errorf("the heap grew by %d bytes while 64 MB of stderr came in, want less than %d", grew, limit)
+	}
+	const garbage = 16 << 20
+	if made >= garbage {
+		t.Errorf("%d bytes were allocated while 64 MB of stderr came in, want less than %d", made, garbage)
 	}
 }

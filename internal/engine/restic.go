@@ -226,7 +226,9 @@ type summaryScan struct {
 }
 
 func (s *summaryScan) line(text []byte) {
-	if s.found {
+	// restic writes the word as it is, so a line without it is no summary, and most
+	// lines of a long backup are not, which makes them not worth a decode.
+	if s.found || !bytes.Contains(text, []byte(`"summary"`)) {
 		return
 	}
 	var msg resticBackupMessage
@@ -406,6 +408,15 @@ var (
 	// checkFatal is any other end. Up to the verdict, restic says Fatal only about a
 	// repository it could not open.
 	checkFatal = regexp.MustCompile(`^Fatal: `)
+)
+
+// checkStarts is how each pattern above begins, so a line that begins with none of
+// them matches none of them. signalWords is in every line that signalReceived
+// matches.
+var (
+	checkStarts = [][]byte{[]byte("Fatal: "), []byte("pack "), []byte("error for tree "), []byte("snapshot error "),
+		[]byte("config file has zero size"), []byte("unable to create lock in backend: "), []byte("failed to refresh stale lock: ")}
+	signalWords = []byte("received, cleaning up")
 )
 
 // checkState says what a failed restic check found out about the repository, from
@@ -642,21 +653,38 @@ func (s *stderrScan) end() { s.lines.end() }
 
 // line takes one line. A finding counts only if it is in front of the first line that
 // has a signal or a lost lock in it, and in that line only in front of the words.
+//
+// Nearly every line of a long stderr is a retry that none of the patterns is after,
+// and a regexp over each of them costs more than reading them does, in time and in
+// garbage. So a pattern is tried only on a line that can match it.
 func (s *stderrScan) line(line []byte) {
 	stop := len(line)
-	if at := signalReceived.FindIndex(line); at != nil {
-		s.signal, stop = true, at[0]
+	if bytes.Contains(line, signalWords) {
+		if at := signalReceived.FindIndex(line); at != nil {
+			s.signal, stop = true, at[0]
+		}
 	}
-	if at := checkLockLost.FindIndex(line); at != nil {
-		s.lockLost, stop = true, min(stop, at[0])
-	}
-	if !s.stopped {
-		s.finding = s.finding || checkFinding.Match(line[:stop])
+	if hasAnyPrefix(line, checkStarts) {
+		if at := checkLockLost.FindIndex(line); at != nil {
+			s.lockLost, stop = true, min(stop, at[0])
+		}
+		if !s.stopped {
+			s.finding = s.finding || checkFinding.Match(line[:stop])
+		}
+		s.verdict = s.verdict || checkVerdict.Match(line)
+		s.noLock = s.noLock || checkNoLock.Match(line)
+		s.fatal = s.fatal || checkFatal.Match(line)
 	}
 	s.stopped = s.signal || s.lockLost
-	s.verdict = s.verdict || checkVerdict.Match(line)
-	s.noLock = s.noLock || checkNoLock.Match(line)
-	s.fatal = s.fatal || checkFatal.Match(line)
+}
+
+func hasAnyPrefix(line []byte, prefixes [][]byte) bool {
+	for _, p := range prefixes {
+		if bytes.HasPrefix(line, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // message is what of the stderr goes into an error, without the user and password
