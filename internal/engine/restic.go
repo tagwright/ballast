@@ -4,7 +4,6 @@
 package engine
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -168,9 +167,12 @@ func (r *Restic) Backup(ctx context.Context, req BackupRequest) (BackupResult, e
 		args = append(args, req.Paths...)
 	}
 
-	res, runErr := r.run(ctx, req.Repo, stdin, args...)
+	var summary summaryScan
+	out := &lineWriter{max: maxLine, each: summary.line}
+	_, runErr := r.runTo(ctx, req.Repo, stdin, out, args...)
+	out.end()
 
-	// Parse stdout for a summary message even when runErr is set: for a
+	// Use the summary message even when runErr is set: for a
 	// --stdin backup, restic reads its stdin through an OS pipe, which has
 	// no way to signal "the writer errored" to the reading end, only a
 	// plain close indistinguishable from a clean end of input (see
@@ -182,17 +184,17 @@ func (r *Restic) Backup(ctx context.Context, req BackupRequest) (BackupResult, e
 	// error (instead of discarding it as BackupResult{}) is what lets a
 	// caller find and delete the snapshot restic wrote despite the failure,
 	// rather than losing track of it.
-	result, parseErr := parseBackupSummary(res.Stdout)
-	if parseErr != nil {
+	result, found := summary.result, summary.found
+	if !found {
 		// No summary in stdout: nothing was written, or runErr already
-		// explains why there's no output to parse. Report whichever error
-		// is more informative, preferring runErr since a parse failure with
+		// explains why there's no output to read. Report whichever error
+		// is more informative, preferring runErr since a missing summary with
 		// no runErr (a summary-shaped restic invocation produced no summary
 		// line) still needs to surface as a backup failure.
 		if runErr != nil {
 			return BackupResult{}, fmt.Errorf("engine: backup: %w", runErr)
 		}
-		return BackupResult{}, fmt.Errorf("engine: backup: %w", parseErr)
+		return BackupResult{}, fmt.Errorf("engine: backup: %w", errNoSummary)
 	}
 	if runErr != nil {
 		return result, fmt.Errorf("engine: backup: %w", runErr)
@@ -203,7 +205,7 @@ func (r *Restic) Backup(ctx context.Context, req BackupRequest) (BackupResult, e
 // resticBackupMessage is the shape of one line of `restic backup --json`
 // output that matters to Ballast: the final "summary" message. restic also
 // emits "status", "verbose_status", and "error" messages on the way there,
-// which are parsed and discarded.
+// which are read and dropped as they come.
 type resticBackupMessage struct {
 	MessageType         string  `json:"message_type"`
 	SnapshotID          string  `json:"snapshot_id"`
@@ -214,42 +216,38 @@ type resticBackupMessage struct {
 	TotalFilesProcessed uint64  `json:"total_files_processed"`
 }
 
-// parseBackupSummary scans the newline-delimited JSON restic backup --json
-// writes to stdout and extracts the "summary" message.
-func parseBackupSummary(stdout []byte) (BackupResult, error) {
-	scanner := bufio.NewScanner(bytes.NewReader(stdout))
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+var errNoSummary = errors.New("no summary message in restic backup output")
 
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		if len(line) == 0 {
-			continue
-		}
+// summaryScan takes the first "summary" message out of the lines of restic backup
+// --json, wherever it is and whatever restic prints after it.
+type summaryScan struct {
+	found  bool
+	result BackupResult
+}
 
-		var msg resticBackupMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			// Not every line is guaranteed to unmarshal into this shape;
-			// skip anything that doesn't rather than fail the whole backup
-			// on an informational line we don't care about.
-			continue
-		}
-		if msg.MessageType != "summary" {
-			continue
-		}
-
-		return BackupResult{
-			SnapshotID:     msg.SnapshotID,
-			BytesAdded:     msg.DataAdded,
-			FilesNew:       msg.FilesNew,
-			Duration:       time.Duration(msg.TotalDuration * float64(time.Second)),
-			BytesProcessed: msg.TotalBytesProcessed,
-			FilesProcessed: msg.TotalFilesProcessed,
-		}, nil
+func (s *summaryScan) line(text []byte) {
+	if s.found {
+		return
 	}
-	if err := scanner.Err(); err != nil {
-		return BackupResult{}, fmt.Errorf("read backup output: %w", err)
+	var msg resticBackupMessage
+	if err := json.Unmarshal(text, &msg); err != nil {
+		// Not every line is guaranteed to unmarshal into this shape;
+		// skip anything that doesn't rather than fail the whole backup
+		// on an informational line we don't care about.
+		return
 	}
-	return BackupResult{}, errors.New("no summary message in restic backup output")
+	if msg.MessageType != "summary" {
+		return
+	}
+	s.found = true
+	s.result = BackupResult{
+		SnapshotID:     msg.SnapshotID,
+		BytesAdded:     msg.DataAdded,
+		FilesNew:       msg.FilesNew,
+		Duration:       time.Duration(msg.TotalDuration * float64(time.Second)),
+		BytesProcessed: msg.TotalBytesProcessed,
+		FilesProcessed: msg.TotalFilesProcessed,
+	}
 }
 
 // PlanForget asks restic what the policy would delete. It takes no lock, so it
@@ -382,65 +380,60 @@ func (r *Restic) Check(ctx context.Context, repo Repo, readData bool) error {
 		return nil
 	}
 	if rerr := (*resticError)(nil); errors.As(err, &rerr) {
-		rerr.state = checkState(rerr.exitCode, string(res.Stderr))
+		rerr.state = checkState(rerr.exitCode, res.Stderr)
 	}
 	return fmt.Errorf("engine: check: %w", err)
 }
 
-// What restic check prints on stderr.
+// What restic check prints on stderr. A pattern is matched against one line at a time,
+// so ^ is where the line begins.
 var (
 	// checkVerdict is its verdict, which it gives only when nothing cut the check
 	// off.
-	checkVerdict = regexp.MustCompile(`(?m)^Fatal: repository contains errors`)
+	checkVerdict = regexp.MustCompile(`^Fatal: repository contains errors`)
 	// checkFinding is one damaged pack, tree or snapshot, or a damaged key or config
 	// file. restic cannot open a repository with one of the last two, so it says so
 	// in place of a verdict.
-	checkFinding = regexp.MustCompile(`(?m)^(?:pack [0-9a-f]{64}(?:: | contains | has )|error for tree |snapshot error ` +
+	checkFinding = regexp.MustCompile(`^(?:pack [0-9a-f]{64}(?:: | contains | has )|error for tree |snapshot error ` +
 		`|Fatal: LoadRaw\(<key/[0-9a-f]+>\): invalid data returned|Fatal: config or key [0-9a-f]+ is damaged|Fatal: config cannot be loaded: invalid data in config file|config file has zero size)`)
 	// checkNoLock is a lock that could not be made, for another reason than a lock
 	// someone else holds. One is a damaged lock file, which says nothing about the
 	// backups.
-	checkNoLock = regexp.MustCompile(`(?m)^(?:Fatal: invalid lock file: |unable to create lock in backend: )`)
+	checkNoLock = regexp.MustCompile(`^(?:Fatal: invalid lock file: |unable to create lock in backend: )`)
 	// checkLockLost is a lock that restic could not refresh for more than 20 minutes,
 	// after which it cancels its own work.
-	checkLockLost = regexp.MustCompile(`(?m)^(?:Fatal: failed to refresh lock in time|failed to refresh stale lock: )`)
+	checkLockLost = regexp.MustCompile(`^(?:Fatal: failed to refresh lock in time|failed to refresh stale lock: )`)
 	// checkFatal is any other end. Up to the verdict, restic says Fatal only about a
 	// repository it could not open.
-	checkFatal = regexp.MustCompile(`(?m)^Fatal: `)
+	checkFatal = regexp.MustCompile(`^Fatal: `)
 )
 
 // checkState says what a failed restic check found out about the repository, from
-// its exit code and all of its stderr. nil means that the exit code, or a signal,
-// tells.
+// its exit code and what stderrScan saw in all of its stderr. nil means that the
+// exit code, or a signal, tells.
 //
 // The exit code alone does not. restic exits 1 for damage and for a backend it
 // cannot reach, and a check that is cut off after it named a damaged pack exits
 // 130. What it names once it has been told to stop does not count: the listing of
 // the packs is cut off too then, and restic calls the ones it did not get to
 // missing.
-func checkState(exitCode int, stderr string) error {
-	before := stderr
-	for _, stop := range []*regexp.Regexp{signalReceived, checkLockLost} {
-		if at := stop.FindStringIndex(before); at != nil {
-			before = before[:at[0]]
-		}
-	}
+func checkState(exitCode int, seen *stderrScan) error {
 	switch {
-	case checkVerdict.MatchString(stderr), checkFinding.MatchString(before):
+	case seen.verdict, seen.finding:
 		return ErrCheckErrors
-	case signalReceived.MatchString(stderr):
+	case seen.signal:
 		return nil
-	case checkLockLost.MatchString(stderr):
+	case seen.lockLost:
 		return errLockLost
 	}
 	switch exitCode {
 	case exitNoExit, exitOK, exitCrashed, exitNoRepository, exitLocked, exitWrongPassword, exitInterrupted:
 		return nil
 	case exitFailure:
-		if checkNoLock.MatchString(stderr) {
+		if seen.noLock {
 			return errNotLocked
 		}
-		if checkFatal.MatchString(stderr) {
+		if seen.fatal {
 			return ErrNotOpened
 		}
 	}
@@ -535,9 +528,12 @@ func (r *Restic) List(ctx context.Context, repo Repo, snapshotID, dir string, ea
 }
 
 // lineWriter calls each with every line written to it that is not blank, so
-// output of any length can be read as it comes.
+// output of any length can be read as it comes. Of a line longer than max it keeps
+// the first max bytes and drops the rest.
 type lineWriter struct {
 	each func([]byte)
+	max  int    // the longest line that is kept, 0 for any length
+	raw  bool   // each gets the line as it is, and not without the space around it
 	rest []byte // the start of a line that has not ended yet
 }
 
@@ -546,18 +542,28 @@ func (w *lineWriter) Write(p []byte) (int, error) {
 	for {
 		i := bytes.IndexByte(p, '\n')
 		if i < 0 {
-			w.rest = append(w.rest, p...)
+			w.add(p)
 			return n, nil
 		}
-		w.rest = append(w.rest, p[:i]...)
+		w.add(p[:i])
 		w.end()
 		p = p[i+1:]
 	}
 }
 
+func (w *lineWriter) add(p []byte) {
+	if w.max > 0 {
+		p = p[:max(0, min(len(p), w.max-len(w.rest)))]
+	}
+	w.rest = append(w.rest, p...)
+}
+
 // end closes the line that is open.
 func (w *lineWriter) end() {
 	if line := bytes.TrimSpace(w.rest); len(line) > 0 {
+		if w.raw {
+			line = w.rest
+		}
 		w.each(line)
 	}
 	w.rest = w.rest[:0]
@@ -585,10 +591,89 @@ func (r *Restic) Restore(ctx context.Context, req RestoreRequest) error {
 // unbounded error message.
 const maxStderrInError = 4096
 
+const (
+	// maxLine is the longest line of restic's output that is read, and
+	// maxStderrKept is how much of the start of stderr is kept for the message.
+	// Anything past them is dropped as it comes, so restic can say as much as it
+	// likes and ballast's memory stays the same.
+	maxLine       = 64 << 10
+	maxStderrKept = 64 << 10
+)
+
 // runResult is the captured output of one restic invocation.
 type runResult struct {
 	Stdout []byte
-	Stderr []byte
+	Stderr *stderrScan
+}
+
+// stderrScan reads the stderr of one restic command as it comes. It keeps the
+// first maxStderrKept bytes for the message, and for each thing that decides what
+// a failed check found out, whether any line said it. The stderr is not kept.
+type stderrScan struct {
+	lines lineWriter
+	head  []byte
+	cut   bool // more came than head holds
+
+	signal   bool // a signalReceived line
+	lockLost bool // a checkLockLost line
+	verdict  bool // a checkVerdict line
+	finding  bool // a checkFinding line before the first signal or lost lock
+	noLock   bool // a checkNoLock line
+	fatal    bool // a checkFatal line
+
+	stopped bool // a signal or a lost lock came in an earlier line
+}
+
+func newStderrScan() *stderrScan {
+	s := &stderrScan{}
+	s.lines = lineWriter{each: s.line, max: maxLine, raw: true}
+	return s
+}
+
+func (s *stderrScan) Write(p []byte) (int, error) {
+	room := maxStderrKept - len(s.head)
+	s.head = append(s.head, p[:max(0, min(len(p), room))]...)
+	s.cut = s.cut || len(p) > room
+	return s.lines.Write(p)
+}
+
+// end says that the stderr is complete, so its last line counts without a newline.
+func (s *stderrScan) end() { s.lines.end() }
+
+// line takes one line. A finding counts only if it is in front of the first line that
+// has a signal or a lost lock in it, and in that line only in front of the words.
+func (s *stderrScan) line(line []byte) {
+	stop := len(line)
+	if at := signalReceived.FindIndex(line); at != nil {
+		s.signal, stop = true, at[0]
+	}
+	if at := checkLockLost.FindIndex(line); at != nil {
+		s.lockLost, stop = true, min(stop, at[0])
+	}
+	if !s.stopped {
+		s.finding = s.finding || checkFinding.Match(line[:stop])
+	}
+	s.stopped = s.signal || s.lockLost
+	s.verdict = s.verdict || checkVerdict.Match(line)
+	s.noLock = s.noLock || checkNoLock.Match(line)
+	s.fatal = s.fatal || checkFatal.Match(line)
+}
+
+// message is what of the stderr goes into an error, without the user and password
+// of a URL. They are hidden before the text is cut to maxStderrInError, so the cut
+// does not leave half of them.
+func (s *stderrScan) message() string {
+	head := s.head
+	if s.cut {
+		// What came after the end of head could hold the end of a URL's
+		// password, and its "@" with it. Where head ends in a URL, nothing of it
+		// after "://" is kept.
+		word := head[bytes.LastIndexAny(head, " \t\r\n\f\"<>")+1:]
+		if at := bytes.Index(word, []byte("://")); at >= 0 {
+			head = append(slices.Clip(head[:len(head)-len(word)+at+3]), "***@"...)
+		}
+	}
+	return truncateOutput(HideURLCredentials(string(head)), maxStderrInError)
 }
 
 // resticError describes a restic invocation that exited non-zero. Its
@@ -612,7 +697,7 @@ type resticError struct {
 
 // signalReceived is what restic prints on stderr when it gets a signal, before it
 // acts on it. What it says and which code it exits with after that depends on
-// what it was doing.
+// what it was doing. It is matched against one line at a time.
 var signalReceived = regexp.MustCompile(`signal [a-z ]+ received, cleaning up`)
 
 // restic's documented exit codes. exitFailure is any failure without a code of its
@@ -775,9 +860,9 @@ func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, stdout
 	cmd.WaitDelay = termGrace
 	cmd.Env = env
 
-	var stderr bytes.Buffer
+	stderr := newStderrScan()
 	cmd.Stdout = stdout
-	cmd.Stderr = &stderr
+	cmd.Stderr = stderr
 
 	var stdinPipe io.WriteCloser
 	if stdin != nil {
@@ -806,7 +891,8 @@ func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, stdout
 		}
 	}
 
-	res := runResult{Stderr: stderr.Bytes()}
+	stderr.end()
+	res := runResult{Stderr: stderr}
 	if runErr == nil {
 		return res, nil
 	}
@@ -822,8 +908,8 @@ func (r *Restic) runOnce(ctx context.Context, repo Repo, stdin io.Reader, stdout
 	return res, &resticError{
 		command:   strings.Join(args, " "),
 		exitCode:  exitCode,
-		signalled: signalReceived.Match(res.Stderr),
-		stderr:    truncateOutput(HideURLCredentials(string(res.Stderr)), maxStderrInError),
+		signalled: stderr.signal,
+		stderr:    stderr.message(),
 		cause:     runErr,
 		ctxErr:    ctx.Err(),
 	}

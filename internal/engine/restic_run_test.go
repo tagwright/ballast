@@ -4,6 +4,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -644,5 +646,402 @@ func TestHideURLCredentialsAnyPassword(t *testing.T) {
 	}
 	if valid == 0 || invalid == 0 {
 		t.Fatalf("%d valid and %d invalid URLs, want some of each", valid, invalid)
+	}
+}
+
+// What restic check prints, as restic 0.20.0 does.
+const (
+	testPackGone    = "pack 46f74c8cae1c57d06d12b5bb89e5dda618c0885149cc47b72db317587f54dd8b: does not exist"
+	testPackDamaged = "pack a93752ff9702782c6cb0ae61d409a6d67acd74dcfe562805271a3ae192d434c7 contains 1 errors: [blob 8e403d12: ciphertext verification failed]"
+	testGotTerm     = "\rsignal terminated received, cleaning up "
+	testRefused     = "unexpected HTTP response (403): 403 Forbidden"
+	testLockLost    = "Fatal: failed to refresh lock in time"
+	testVerdict     = "Fatal: repository contains errors"
+)
+
+// checkStateCases is every way a failed check has ended in the tests of the check
+// package, and the edges of reading a stream: no newline at the end, a line that is
+// too long, bytes that are not UTF-8, and an end in the middle of a line. Each has
+// what restic printed on stderr, its exit code (-1 for a kill), and what ballast
+// finds out of it.
+var checkStateCases = []struct {
+	name   string
+	exit   int
+	stderr string
+	want   error
+}{
+	{"a pack is gone", 1, say(testPackGone, "", testVerdict), ErrCheckErrors},
+	{"a key file is damaged", 1, say("Fatal: LoadRaw(<key/a5a45bf701>): invalid data returned"), ErrCheckErrors},
+	{"the config file is damaged", 1, say("Fatal: config or key d91e6e598f44 is damaged: ciphertext verification failed"), ErrCheckErrors},
+	{"the config file is empty", 1, say("config file has zero size, invalid repository?", "main.runCheck"), ErrCheckErrors},
+	{"the backend goes in the middle", 1, say("List(data) failed: "+testRefused, testRefused, testPackGone, testVerdict), ErrCheckErrors},
+	{"a backend that refuses", 1, say("Stat(<config/>) failed: "+testRefused, "Fatal: unable to open config file: "+testRefused, "rest:https://backup.example.invalid/"), ErrNotOpened},
+	{"a backend that refuses the config", 1, say("Fatal: config cannot be loaded: " + testRefused), ErrNotOpened},
+	{"a backend that refuses the keys", 1, say("Load(<key/8695ccdd05>, 0, 0) failed: "+testRefused, "Fatal: "+testRefused), ErrNotOpened},
+	{"a host that does not answer", 1, say("Fatal: unable to open repository at sftp:nas:/repo: unable to start the sftp session, error: EOF"), ErrNotOpened},
+	{"a backend that takes no lock", 1, say("Save(<lock/16e0becbd3>) failed: "+testRefused, "unable to create lock in backend: "+testRefused), errNotLocked},
+	{"a lock file is damaged", 1, say("Fatal: invalid lock file: LoadRaw(<lock/0123456789>): invalid data returned"), errNotLocked},
+	{"a backend that goes before the check begins", 1, say("List(snapshot) failed: "+testRefused, testRefused), errNoVerdict},
+	{"an exit code of a later restic", 13, say("Fatal: something new"), errNoVerdict},
+	{"the lock is lost", 130, say("unable to refresh lock: "+testRefused, testLockLost, "context canceled"), errLockLost},
+	{"the lock is lost, and then packs are missing", 130, say("failed to refresh stale lock: "+testRefused, testPackGone, "context canceled"), errLockLost},
+	{"a damaged pack, then the lock is lost", 130, say(testPackDamaged, testLockLost, "context canceled"), ErrCheckErrors},
+	{"the lock is lost, and then the verdict", 1, say("failed to refresh stale lock: "+testRefused, testVerdict), ErrCheckErrors},
+	{"no repository", 10, say("Fatal: repository does not exist: unable to open config file: stat /repo/config: no such file or directory"), nil},
+	{"locked", 11, say("unable to create lock in backend: repository is already locked by PID 541 on db by root (UID 0, GID 0)"), nil},
+	{"wrong password", 12, say("Fatal: wrong password or no key found"), nil},
+	{"no memory", 2, say("fatal error: failed to reserve page summary memory", "", "runtime stack:"), nil},
+	{"killed", -1, "", nil},
+	{"interrupted by someone else", 130, say("\rsignal interrupt received, cleaning up ", "context canceled"), nil},
+	{"interrupted while it opens the key", 12, say("\rsignal interrupt received, cleaning up ", "Fatal: wrong password or no key found"), nil},
+	{"interrupted while it reads the config", 1, say("\rsignal interrupt received, cleaning up ", "Fatal: unable to open config file: context canceled"), nil},
+	{"interrupted without a word", 130, "", nil},
+	{"cancelled while it reads the config", 1, say(testGotTerm, "Fatal: unable to open config file: context canceled"), nil},
+	{"cancelled while it lists the packs", 130, say(testGotTerm, "context canceled", testPackGone, "context canceled"), nil},
+	{"a damaged pack, then cancelled", 130, say(testPackDamaged, testGotTerm, "context canceled"), ErrCheckErrors},
+	{"a damaged tree, then out of time", 130, say("error for tree 6c95fbdd:", "  id 6c95fbdd8dcc not found in repository", testGotTerm, "context canceled"), ErrCheckErrors},
+	{"a damaged snapshot, then killed", -1, say("snapshot error b093264e4dec: failed to load snapshot b093264e: invalid data returned"), ErrCheckErrors},
+	{"its verdict comes as the signal does", 1, say(testGotTerm, testVerdict), ErrCheckErrors},
+	{"an exit of its own as the time runs out", 1, say("Fatal: config cannot be loaded: invalid data in config file, too short"), ErrCheckErrors},
+	{"many errors", 1, strings.Repeat(testPackGone+"é\n", 200), ErrCheckErrors},
+	{"many tries", 1, strings.Repeat("Stat(<config/>) returned error, retrying after 60s: connection refused\n", 200) +
+		"Fatal: unable to open config file: connection refused\n", ErrNotOpened},
+
+	// The order inside a line: a finding in front of the signal counts, and one after it does not.
+	{"a damaged pack in the line of the signal", 130, testPackGone + testGotTerm + "\n", ErrCheckErrors},
+	{"a damaged pack after the signal in its line", 130, testGotTerm + testPackGone + "\n", nil},
+	{"a damaged pack, a signal and a verdict on one line", 1, testPackGone + testGotTerm + testVerdict + "\n", ErrCheckErrors},
+	{"a signal, and later the verdict", 1, say(testGotTerm, "context canceled", testPackGone, testVerdict), ErrCheckErrors},
+	{"a signal, and the lock lost later", 130, say(testGotTerm, testLockLost), nil},
+	{"the lock lost, and a signal later", 130, say(testLockLost, testGotTerm, testPackGone), nil},
+
+	// The edges of a stream.
+	{"the verdict has no newline", 1, strings.TrimSuffix(say(testPackGone, testVerdict), "\n"), ErrCheckErrors},
+	{"the lost lock has no newline", 130, strings.TrimSuffix(say("context canceled", testLockLost), "\n"), errLockLost},
+	{"CRLF line ends", 1, strings.ReplaceAll(say(testPackGone, testVerdict), "\n", "\r\n"), ErrCheckErrors},
+	{"the stream ends in the middle of a finding", 1, say("List(data) failed: "+testRefused) + testPackGone[:30], errNoVerdict},
+	{"the stream ends in the middle of the verdict", 1, say(testPackGone) + testVerdict[:20], ErrCheckErrors},
+	{"the stream ends in the middle of the words of the end", 1, say("List(data) failed: "+testRefused) + "Fatal: unable to op", ErrNotOpened},
+	{"the words after a carriage return are not a new line", 1, say("\r" + testVerdict), errNoVerdict},
+	{"a finding that is indented is none", 1, say("  " + testPackGone), errNoVerdict},
+	{"a line over 64 KiB, and then the verdict", 1, say(strings.Repeat("x", 3*maxLine+5), testVerdict), ErrCheckErrors},
+	{"a line over 64 KiB with a finding at its start", 1, say(testPackGone + strings.Repeat(" x", maxLine)), ErrCheckErrors},
+	{"a line over 64 KiB, and then a signal", 130, say(strings.Repeat("y", maxLine+1), testGotTerm, testPackGone), nil},
+	{"a line over 64 KiB without a newline", 1, say(testPackGone) + strings.Repeat("x", 2*maxLine), ErrCheckErrors},
+	{"bytes that are not UTF-8 around a finding", 1, "error for tree 6c95fbdd:\n\xff\xfe\xc3 id \x80 not found\nFatal: repository contains errors \xe9\n", ErrCheckErrors},
+	{"a finding with bytes that are not UTF-8", 1, "pack " + strings.Repeat("a", 64) + ": caf\xe9 \xff\n", ErrCheckErrors},
+	{"a message that is not UTF-8", 1, "Fatal: caf\xe9\n", ErrNotOpened},
+}
+
+// say is lines, each with a newline at its end.
+func say(lines ...string) string { return strings.Join(lines, "\n") + "\n" }
+
+// chunk is a MiB of lines of n bytes each that say nothing a check decides on,
+// such as restic prints while a backend is slow.
+func chunk(n int, head string) []byte {
+	tail := ""
+	if head == "" {
+		head = "Load(<data/0123456789>, 0, 4194304) returned error, retrying after 1.5s: dial tcp 192.0.2.1:443: i/o timeout "
+	} else {
+		tail = `"]}`
+	}
+	line := []byte(head)
+	for len(line) < n-1-len(tail) {
+		line = append(line, 'x')
+	}
+	line = append(line, tail...)
+	return bytes.Repeat(append(line, '\n'), (1<<20)/n)
+}
+
+// writeBefore writes about size bytes of lines of n bytes to w, each of which begins
+// with head, or with a line of restic's about a slow backend.
+func writeBefore(t testing.TB, w io.Writer, size, n int, head string) {
+	t.Helper()
+	block := chunk(n, head)
+	for written := 0; written < size; written += len(block) {
+		if _, err := w.Write(block); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// writeIn writes text to w in pieces of size bytes, or all at once for 0.
+func writeIn(t testing.TB, w io.Writer, text string, size int) {
+	t.Helper()
+	for text != "" {
+		n := len(text)
+		if size > 0 {
+			n = min(size, n)
+		}
+		if _, err := w.Write([]byte(text[:n])); err != nil {
+			t.Fatal(err)
+		}
+		text = text[n:]
+	}
+}
+
+// stateOfStderr is what checkState says of a stderr that is text, after size bytes
+// of other lines, written in pieces.
+func stateOfStderr(t testing.TB, exit, size, piece int, text string) error {
+	t.Helper()
+	s := newStderrScan()
+	writeBefore(t, s, size, 4096, "")
+	writeIn(t, s, text, piece)
+	s.end()
+	return checkState(exit, s)
+}
+
+// Every case reads the same whole, in pieces, and after 64 MB of other lines. Where
+// restic said what it found does not change what ballast finds, wherever it is in
+// the stream.
+func TestCheckStateFromAStream(t *testing.T) {
+	for _, tc := range checkStateCases {
+		for _, how := range []struct {
+			name         string
+			before, size int
+		}{
+			{"whole", 0, 0},
+			{"in pieces of 7 bytes", 0, 7},
+			{"after 64 MB of other lines, in pieces of 13 bytes", 64 << 20, 13},
+		} {
+			if got := stateOfStderr(t, tc.exit, how.before, how.size, tc.stderr); got != tc.want {
+				t.Errorf("%s, %s: state = %v, want %v", tc.name, how.name, got, tc.want)
+			}
+		}
+	}
+}
+
+// A real child for every case: the state and the message are what they were when
+// all of stderr was kept.
+func TestCheckKeepsItsStateAndMessage(t *testing.T) {
+	sentinels := []error{ErrCheckErrors, ErrNotOpened, errNotLocked, errLockLost, errNoVerdict}
+	for _, tc := range checkStateCases {
+		body := `cat "$(dirname "$0")/stderr.txt" >&2; exit ` + strconv.Itoa(tc.exit)
+		if tc.exit < 0 {
+			body = `cat "$(dirname "$0")/stderr.txt" >&2; kill -9 $$`
+		}
+		bin, _ := scriptRestic(t, body)
+		if err := os.WriteFile(filepath.Join(filepath.Dir(bin), "stderr.txt"), []byte(tc.stderr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := NewRestic(bin).Check(context.Background(), testRepo(), false)
+		if err == nil {
+			t.Errorf("%s: no error", tc.name)
+			continue
+		}
+		for _, sentinel := range sentinels {
+			if got := errors.Is(err, sentinel); got != (sentinel == tc.want) {
+				t.Errorf("%s: errors.Is(err, %v) = %v, want %v", tc.name, sentinel, got, !got)
+			}
+		}
+		if words := truncateOutput(HideURLCredentials(tc.stderr), maxStderrInError); words != "" {
+			if want := fmt.Sprintf(": exit %d: %s", tc.exit, words); !strings.HasSuffix(err.Error(), want) || !strings.HasPrefix(err.Error(), "engine: check: restic check") {
+				t.Errorf("%s: error = %.200q, want it to end with %.200q", tc.name, err.Error(), want)
+			}
+		}
+	}
+	// One of them whole, as a reader sees it.
+	bin, _ := scriptRestic(t, `printf 'pack %s: does not exist\nFatal: repository contains errors\n' "$(printf 'a%.0s' $(seq 64))" >&2; exit 1`)
+	err := NewRestic(bin).Check(context.Background(), testRepo(), false)
+	const want = "engine: check: restic check: exit 1: pack aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: does not exist\nFatal: repository contains errors"
+	if err == nil || err.Error() != want {
+		t.Errorf("error = %v, want %q", err, want)
+	}
+}
+
+// The user and password of a URL are out of the message whatever the stderr is,
+// also when the URL lies across the 4096 bytes that the message keeps, across the
+// 64 KiB that ballast keeps, or has a password that is longer than that.
+func TestErrorHidesCredentialsAcrossTheCuts(t *testing.T) {
+	const url = " https://backup:hunter2@rest.example.invalid/app: 403 Forbidden"
+	for _, tc := range []struct{ name, stderr string }{
+		{"over 4096", strings.Repeat("x", maxStderrInError-20) + url},
+		{"over 4096, and a lot more after it", strings.Repeat("x", maxStderrInError-20) + url + strings.Repeat(" y", maxStderrKept)},
+		{"over 64 KiB", strings.Repeat("x", maxStderrKept-20) + url},
+		{"over 64 KiB, with a lot more after it", strings.Repeat("x", maxStderrKept-20) + url + strings.Repeat(" y", maxStderrKept)},
+		{"a password of 70 KiB", "unable to open repository at rest:https://backup:hunter2" + strings.Repeat("x", maxStderrKept+1000) + "@rest.example.invalid/app"},
+		{"a password of 70 KiB, after other words", "Fatal: first " + "sftp://backup:hunter2" + strings.Repeat("x", 2*maxStderrKept) + "@host.example.invalid//srv"},
+		{"over 64 KiB in a line that is cut there", strings.Repeat("x", 2*maxLine-20) + url + "\n"},
+	} {
+		bin, _ := scriptRestic(t, `cat "$(dirname "$0")/stderr.txt" >&2; exit 1`)
+		if err := os.WriteFile(filepath.Join(filepath.Dir(bin), "stderr.txt"), []byte(tc.stderr), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := NewRestic(bin).Snapshots(context.Background(), testRepo())
+		if err == nil {
+			t.Fatalf("%s: no error", tc.name)
+		}
+		if strings.Contains(err.Error(), "hun") || strings.Contains(err.Error(), "backup:") {
+			t.Errorf("%s: the user or the password is in the error: %.200q", tc.name, err.Error()[max(0, len(err.Error())-300):])
+		}
+		if !strings.HasPrefix(tc.name, "a password") && len(err.Error()) < maxStderrInError/2 {
+			t.Errorf("%s: the error is %d bytes, so what it keeps is gone", tc.name, len(err.Error()))
+		}
+	}
+}
+
+// restic backup --json: the summary is what a backup gives back, wherever it is in
+// the stream and whatever is around it.
+func TestBackupSummaryFromAStream(t *testing.T) {
+	const (
+		first  = `{"message_type":"summary","files_new":3,"data_added":2048,"total_files_processed":10,"total_bytes_processed":4096,"total_duration":1.5,"snapshot_id":"abc123"}`
+		second = `{"message_type":"summary","snapshot_id":"def456"}`
+		status = `{"message_type":"status","percent_done":0.5,"total_files":10,"files_done":5,"current_files":["/data/a"]}`
+		noSum  = "engine: backup: no summary message in restic backup output"
+
+		statusHead = `{"message_type":"status","current_files":["/data/`
+	)
+	want := BackupResult{SnapshotID: "abc123", BytesAdded: 2048, FilesNew: 3, Duration: 1500 * time.Millisecond, BytesProcessed: 4096, FilesProcessed: 10}
+	long := `{"message_type":"status","current_files":["/` + strings.Repeat("d", 3*maxLine) + `"]}`
+	for _, tc := range []struct {
+		name   string
+		stdout string
+		want   string // "" is a summary
+	}{
+		{"only the summary", first + "\n", ""},
+		{"a status first", say(status, status, first), ""},
+		{"restic says more after it", say(status, first, status, `{"message_type":"error","error":{"message":"x"}}`, status), ""},
+		{"two summaries", say(first, second), ""},
+		{"no newline at the end", say(status) + first, ""},
+		{"a half line after it", say(first) + `{"message_type":"stat`, ""},
+		{"CRLF and space", "  " + first + "\r\n" + status + "\r\n", ""},
+		{"lines that are not messages", say("restic: a note", "[1,2]", "null", `"summary"`, "7", "{", first, "}"), ""},
+		{"a line over 64 KiB first", say(long, first), ""},
+		{"a line over 64 KiB after it", say(first, long, status), ""},
+		{"a line over 64 KiB with no newline after it", say(first) + long, ""},
+		{"bytes that are not UTF-8 around it", "{\"message_type\":\"status\",\"x\":\"\xff\xfe\"}\n\xc3\n" + first + "\n\x80\xe9\n", ""},
+
+		{"no summary", say(status, status), noSum},
+		{"nothing", "", noSum},
+		{"the stream ends in the middle of the summary", say(status) + first[:60], noSum},
+		{"a summary of another message", say(`{"message_type":"summary_x"}`, `{"message":"summary"}`), noSum},
+	} {
+		check := func(how string, got BackupResult, found bool) {
+			t.Helper()
+			if found != (tc.want == "") {
+				t.Errorf("%s, %s: found a summary = %v", tc.name, how, found)
+			} else if found && got != want {
+				t.Errorf("%s, %s: result = %+v, want %+v", tc.name, how, got, want)
+			}
+		}
+		// A real child.
+		bin, _ := scriptRestic(t, `cat "$(dirname "$0")/stdout.txt"`)
+		if err := os.WriteFile(filepath.Join(filepath.Dir(bin), "stdout.txt"), []byte(tc.stdout), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := NewRestic(bin).Backup(context.Background(), BackupRequest{Repo: testRepo(), Paths: []string{"/d"}})
+		if tc.want == "" && err != nil || tc.want != "" && (err == nil || err.Error() != tc.want) {
+			t.Errorf("%s: Backup error = %v, want %q", tc.name, err, tc.want)
+		}
+		check("a child", got, err == nil)
+
+		// The stream, whole, in pieces, and with 64 MB of other lines before or after it.
+		for _, how := range []struct {
+			name                string
+			before, after, size int
+		}{
+			{"whole", 0, 0, 0},
+			{"in pieces of 7 bytes", 0, 0, 7},
+			{"after 64 MB of other lines", 64 << 20, 0, 0},
+			{"before 64 MB of other lines", 0, 64 << 20, 0},
+		} {
+			var sum summaryScan
+			w := &lineWriter{each: sum.line, max: maxLine}
+			writeBefore(t, w, how.before, 4096, "")
+			writeIn(t, w, tc.stdout, how.size)
+			if how.after > 0 {
+				w.Write([]byte("\n"))
+				writeBefore(t, w, how.after, 4096, "")
+			}
+			w.end()
+			check(how.name, sum.result, sum.found)
+		}
+	}
+}
+
+// 64 MB of status lines before the summary and 64 MB after it, from a real child.
+func TestBackupSummaryBetween64MBOfStatusLines(t *testing.T) {
+	const status = `{"message_type":"status","percent_done":0.5,"current_files":["/data/some/file"]}`
+	bin, _ := scriptRestic(t, "yes '"+status+"' | head -c 67108864\necho\necho '{\"message_type\":\"summary\",\"snapshot_id\":\"abc123\"}'\nyes '"+status+"' | head -c 67108864")
+	got, err := NewRestic(bin).Backup(context.Background(), BackupRequest{Repo: testRepo(), Paths: []string{"/d"}})
+	if err != nil || got.SnapshotID != "abc123" {
+		t.Errorf("Backup = %+v, %v, want the snapshot abc123", got, err)
+	}
+}
+
+// A line is kept up to max bytes, and what is past it is dropped, with the lines
+// after it still whole.
+func TestLineWriterKeepsAtMostMaxOfALine(t *testing.T) {
+	const text = "one\n \r two \r\n\n" + "0123456789abcdef\nxy\nlast\r"
+	for _, tc := range []struct {
+		raw  bool
+		want []string
+	}{
+		{false, []string{"one", "two", "0123456789", "xy", "last"}},
+		{true, []string{"one", " \r two \r", "0123456789", "xy", "last\r"}},
+	} {
+		for size := 1; size <= len(text); size++ {
+			var got []string
+			w := &lineWriter{each: func(line []byte) { got = append(got, string(line)) }, max: 10, raw: tc.raw}
+			writeIn(t, w, text, size)
+			w.end()
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("raw %v, writes of %d bytes: %q, want %q", tc.raw, size, got, tc.want)
+			}
+		}
+	}
+}
+
+// 64 MB of stderr from a restic that fails take less than 5 MB of heap, and the check
+// still has its verdict, which comes at the end. Its message is the start of the
+// stderr. The heap is the most that is live while the command runs, above what was
+// live before, after a collection every 20 ms. What was allocated in all is only
+// logged: under -race the regexp pools drop what they hold, and it varies.
+func TestCheckTakesNoMemoryForItsStderr(t *testing.T) {
+	const size = 64 << 20
+	bin, _ := scriptRestic(t, `i=0; while [ $i -lt 3 ]; do echo 'List(data) failed: first lines'; i=$((i+1)); done >&2
+yes 'Load(<data/0123456789>, 0, 4194304) returned error, retrying after 1.5s: dial tcp 192.0.2.1:443: i/o timeout' | head -c `+strconv.Itoa(size)+` >&2
+echo >&2; echo 'Fatal: repository contains errors' >&2
+exit 1`)
+	r := NewRestic(bin)
+
+	runtime.GC()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	stop, peaked := make(chan struct{}), make(chan uint64, 1)
+	go func() {
+		var peak uint64
+		var m runtime.MemStats
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer tick.Stop()
+		for {
+			select {
+			case <-stop:
+				peaked <- peak
+				return
+			case <-tick.C:
+				runtime.GC() // what is left is live, not garbage that has not been collected yet
+				runtime.ReadMemStats(&m)
+				peak = max(peak, m.HeapAlloc)
+			}
+		}
+	}()
+	err := r.Check(context.Background(), testRepo(), false)
+	close(stop)
+	peak := <-peaked
+	runtime.ReadMemStats(&after)
+	peak = max(peak, after.HeapAlloc)
+
+	if !errors.Is(err, ErrCheckErrors) {
+		t.Fatalf("Check error = %.200v, want the verdict at the end of 64 MB", err)
+	}
+	if want := "engine: check: restic check: exit 1: List(data) failed: first lines\nList(data) failed: first lines\n"; !strings.HasPrefix(err.Error(), want) {
+		t.Errorf("error = %.200q, want it to start with %q", err.Error(), want)
+	}
+	const limit = 5 << 20
+	grew, made := int64(peak)-int64(before.HeapAlloc), after.TotalAlloc-before.TotalAlloc
+	t.Logf("64 MB of stderr: heap grew by %d bytes at most, %d bytes were allocated", grew, made)
+	if grew >= limit {
+		t.Errorf("the heap grew by %d bytes while 64 MB of stderr came in, want less than %d", grew, limit)
 	}
 }
